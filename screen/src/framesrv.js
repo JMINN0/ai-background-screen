@@ -243,6 +243,26 @@ export async function start({ displayId, width, height, port, mirror } = {}) {
     servers.delete(displayId);
   }
 
+  /* **设备侧查重，不能只查进程内的 Map**（2026-11-29 实测抓到泄漏）。
+   *
+   * 现象：设备上堆了 7-8 个 framesrv 进程，全在伺候同一个 displayId，
+   * 结果那块屏被搞成 state OFF，用户看到纯黑浮窗（亮度 1.0）。
+   *
+   * 根因：`servers` 是**进程内 Map**。daemon 一重启 Map 就空了，
+   * 但设备上旧进程还在跑 —— 于是每重启一次就多堆一个。
+   *
+   * 修法：起新的之前，先把设备上同 displayId 的旧进程杀干净。
+   * 代价是一次 pkill（约 20ms），换来不泄漏。
+   */
+    const target0 = await adbTarget();
+  try {
+    await run('adb', ['-s', target0, 'shell',
+      `pkill -9 -f 'framesrv.Main --display=${displayId} ' 2>/dev/null; true`],
+      { timeout: 8000 });
+    await new Promise((r) => setTimeout(r, 150));
+  } catch { /* 杀不掉就继续，下面的端口探测会兜底 */ }
+  
+
   const target = await adbTarget();
   const pushed = await pushDex(target);
   if (!pushed.ok) return pushed;

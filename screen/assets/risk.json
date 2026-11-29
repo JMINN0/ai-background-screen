@@ -301,6 +301,50 @@
     "com.android.chrome": {
       "level": 1,
       "name": "Chrome 浏览器"
+    },
+    "com.android.calculator2": {
+      "level": 0,
+      "name": "计算器"
+    },
+    "com.android.calendar": {
+      "level": 0,
+      "name": "日历"
+    },
+    "com.android.gallery3d": {
+      "level": 0,
+      "name": "相册"
+    },
+    "com.android.camera": {
+      "level": 0,
+      "name": "相机"
+    },
+    "com.android.messaging": {
+      "level": 0,
+      "name": "短信"
+    },
+    "com.android.contacts": {
+      "level": 0,
+      "name": "联系人"
+    },
+    "com.android.deskclock": {
+      "level": 0,
+      "name": "时钟"
+    },
+    "zte.com.cn.alarmclock": {
+      "level": 0,
+      "name": "闹钟"
+    },
+    "cn.zte.music": {
+      "level": 0,
+      "name": "音乐"
+    },
+    "com.zte.videoplayer": {
+      "level": 0,
+      "name": "视频播放器"
+    },
+    "cn.nubia.filebrowser": {
+      "level": 0,
+      "name": "文件管理"
     }
   },
   "rules": {

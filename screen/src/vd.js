@@ -1005,7 +1005,31 @@ export async function stop({ forceStopApps = false } = {}) {
   const scid = state.scid;
   if (scid) await shell(`pkill -f '${scid}' 2>/dev/null`);
   // 清掉本次用的 adb forward：以前从不清，复核实测攒了 9 条残留。
-  if (state.port) await adb(['forward', '--remove', `tcp:${state.port}`], 10000).catch(() => {});
+  /* **不只清自己的端口，清掉所有指向 scrcpy 的 forward。**
+   *
+   * 2026-11-29 实测抓到：设备上残留了 5 条 scrcpy forward，
+   * 全是 daemon 重启后 state.port 丢失导致的孤儿。
+   * 后果极严重：新 daemon 连到旧端口 → socket 已死 → 建屏失败，
+   * 报「server 起来了但没等到新屏出现」，而且清理不掉（因为不认识）。
+   * 隔壁「逆向 app」对话的 AI 就撞在这个上，误判成「僵尸屏」。
+   *
+   * 这里按 `localabstract:scrcpy_` 前缀匹配 —— 只清 scrcpy 的，
+   * 不碰 web_* 的 CDP forward（那是别的插件的）。
+   */
+  try {
+    const out = await adb(['forward', '--list'], 8000);
+    const txt = String((out && (out.out || out.stdout)) || '');
+    const stale = [];
+    for (const line of txt.split('\n')) {
+      if (!line.includes('localabstract:scrcpy_')) continue;
+      const m = line.match(/tcp:(\d+)/);
+      if (m) stale.push(m[1]);
+    }
+    for (const pt of stale) {
+      await adb(['forward', '--remove', `tcp:${pt}`], 8000).catch(() => {});
+    }
+    if (stale.length) console.error('[vd] 清了 ' + stale.length + ' 条残留 scrcpy forward');
+  } catch { /* 清不掉不影响主流程 */ }
   // 不能用 --remove-all：那会删掉别的插件（比如 web_* 的 CDP）的 forward。只删自己那条。
   for (const sk of state.sockets || []) { try { sk?.destroy(); } catch { /* ignore */ } }
   if (state.child) { try { state.child.kill('SIGKILL'); } catch { /* ignore */ } }
