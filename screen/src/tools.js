@@ -1133,7 +1133,28 @@ export async function input(args) {
     : '';
   // changed 必须透传：false 表示"动作发出去了但画面没变"，这是有效信息，
   // 不是"注入失败"。早期把它包成"注入失败"会让调用方以为工具坏了。
-  if (r.changed === false && r.hint) return { text: `${r.hint}\n（display=${r.displayId}，${kind} 已发出）${shotInfo}` + _riskWarn + _l3Warn };
+  /* **主屏有没有被顶掉**（2026-11-29 加，11-30 修位置）。
+   *
+   * 场景：虚拟屏上点日历里的「天气」卡片，那个 App 会 startActivity
+   * 且 Intent 不带 display flag —— 系统默认把它送到主屏。
+   * Android 固有行为，插件拦不住，但必须告诉调用方。
+   *
+   * **必须放在所有提前 return 之前**：外部 Intent 把主屏顶掉时，
+   * 虚拟屏往往一点没变（changed=false），走的是下面那条提前 return。
+   * 第一版把它写在了最后的正常 return 上，最该提示的场景反而不提示。
+   */
+  const _mainTip = (() => {
+    try {
+      if (r.mainChanged !== true) return "";
+      const mf = r.mainFocusAfter;
+      if (!mf) return "";
+      return "\n提示：主屏当前焦点是 " + mf
+        + "。如果这不是用户原本在用的，可能是刚才那一下触发了外部 Intent"
+        + "（Android 会把它送到主屏）。";
+    } catch { return ""; }
+  })();
+
+  if (r.changed === false && r.hint) return { text: `${r.hint}\n（display=${r.displayId}，${kind} 已发出）${shotInfo}` + _riskWarn + _l3Warn  + _mainTip };
   /* **被拦截 ≠ 注入失败。**
    *
    * 2026-11-28 审查指出：blocked 走 ok:false 那条分支会被显示成
@@ -1148,7 +1169,7 @@ export async function input(args) {
       displayId: r.displayId,
     };
   }
-  if (!r.ok && r.hint) return { text: `注入失败：${r.hint}` + _riskWarn + _l3Warn };
+  if (!r.ok && r.hint) return { text: `注入失败：${r.hint}` + _riskWarn + _l3Warn + _mainTip };
   const tail = r.out ? `（${r.out}）` : '';
   /* **每次注入都带一句风控状态。**
    * 2026-11-26：隔壁 AI 操作拼多多 85 次，一次 vdisplay_risk 都没调，
@@ -1172,7 +1193,7 @@ export async function input(args) {
       return "\n[" + parts.join(" · ") + "]";
     } catch { return ""; }
   })();
-  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn };
+  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip };
 }
 
 export async function shot(args) {

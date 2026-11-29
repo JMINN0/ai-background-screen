@@ -38,7 +38,9 @@
     "cordis.patch.yml",
     "dsh.plugin.json",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "LICENSE-APACHE-2.0",
+    "THIRD-PARTY.md"
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0"

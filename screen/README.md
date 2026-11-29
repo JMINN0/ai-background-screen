@@ -3,7 +3,7 @@
 在手机上开一块**独立的虚拟屏**，App 跑在那块屏上，Agent 可以点击、滑动、输入、截图，你的主屏和键盘完全不受影响。不是镜像主屏 —— 是另一块真正独立的显示设备。
 
 ```bash
-# 从 npm 装（推荐，当前 0.3.0）
+# 从 npm 装（推荐，当前 0.6.0）
 dsh plugin --profile web add ai-background-screen
 
 # 或者从本地仓库装（要改源码时）
@@ -29,6 +29,35 @@ Android 上「造虚拟屏」有两条路，差别是生死攸关的：
 代价：多占约 0.28 个核（基线 0.52 → 0.80 秒/秒），比 overlay 那条路便宜一个数量级。
 
 ## 前提
+
+### ① adb 必须先连上（**新用户 100% 卡在这里**）
+
+插件通过 adb 操作手机，默认连 `127.0.0.1:5555`。装完第一条命令前先做这一步：
+
+```bash
+# 手机开「无线调试」，配对一次
+adb pair <手机IP>:<配对端口>
+adb connect 127.0.0.1:5555
+
+# 验证
+adb -s 127.0.0.1:5555 shell echo ok
+```
+
+> **为什么是 `127.0.0.1:5555`**：无线调试默认绑在 WiFi 网卡上，WiFi 一断就没。
+> 先跑一次 `adb tcpip 5555` 之后固定走回环，**关 WiFi、开飞行模式都不断**。
+
+如果 adb 连的是别的目标（模拟器、USB），设环境变量：
+
+```bash
+export ADB_TARGET=emulator-5554
+```
+
+> ⚠️ 插件**不会自动发现设备**。连不上时报 `device '127.0.0.1:5555' not found` —— 那就是没连上。
+
+### ② 需要 `ADD_TRUSTED_DISPLAY` 权限
+
+需要 `com.android.shell` 拥有 `ADD_TRUSTED_DISPLAY` 权限。一部分机型有（Redmi/红魔/部分三星），没有的话虚拟屏会创建失败。
+
 
 需要 `com.android.shell` 拥有 `ADD_TRUSTED_DISPLAY` 权限。一部分机型有（这台 nubia 有），Pixel 和部分 Android 15 没有（见 scrcpy issue #5523）。插件启动时会先检查，没有就明确报错，不会硬撑。
 
@@ -81,9 +110,9 @@ vdisplay（CLI）──HTTP──> vdisplayd（常驻，持有虚拟屏）
 
 查看守护进程：`vdisplay daemon`；让它退出：`vdisplay daemon stop`。
 
-## 工具（40 个）
+## 工具（44 个）
 
-本包注册 **40 个工具**（按 `src/tool-spec.js` 实际导出的 spec 数）。
+本包注册 **44 个工具**（按 `src/tool-spec.js` 实际导出的 spec 数；MCP 暴露其中 42 个）。
 下表是最常用的 8 个，**完整清单和参数**见主仓库
 [README.md](https://github.com/JMINN0/ai-background-screen/blob/main/README.md) 第六节。
 
@@ -91,7 +120,7 @@ vdisplay（CLI）──HTTP──> vdisplayd（常驻，持有虚拟屏）
 |---|---|
 | `screen_modes` | 列出四种操作方式（shell / browser / vdisplay / watch）和各自代价 |
 | `vdisplay_start` | 建私有虚拟屏，返回 displayId 与能力标志。支持 `orientation: 'landscape'/'portrait'` 自动调整宽高 |
-| `vdisplay_launch` | 把 App 投到虚拟屏（先 force-stop，避免把主屏的旧任务拉前台） |
+| `vdisplay_launch` | 把 App 投到虚拟屏（默认接管已有实例，不 force-stop；mode:"fresh" 才重启任务拉前台） |
 | `vdisplay_input` | 往虚拟屏定向注入 tap / swipe / text / key / **paste** |
 | `vdisplay_shot` | 截虚拟屏，返回本地路径，可直接当图片读 |
 | `screen_shot_main` | 截主屏（只读），用来核对有没有影响用户 |

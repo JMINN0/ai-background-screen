@@ -263,7 +263,7 @@ async function sfIds() {
  *
  * 修法：把 displayId/sfId/scid 写盘，模块加载时读回来。
  */
-const VD_STATE_FILE = join(homedir(), '.dsh', 'plugin-screen', 'vdisplay.json');
+const VD_STATE_FILE = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen', 'vdisplay.json');
 let _vdRestored = false;
 
 function loadPersistedState() {
@@ -866,7 +866,7 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     }
   }
   if (!state.displayId) {
-    await stop();
+    await stop({ ownPortOnly: true });
     return { ok: false, hint: 'server 起来了但没等到新屏出现。常见原因：socket 名没带下划线、客户端没连上、或者权限不足。' };
   }
 
@@ -964,7 +964,7 @@ export function restoreHwcSync() {
 }
 
 /** 销毁虚拟屏。 */
-export async function stop({ forceStopApps = false } = {}) {
+export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) {
   const pkgList = [...(state.launchedPkgs || [])];
   const killed = [];
   // 默认**不杀**投过的 App：里面有可能是 DSH、Shizuku、微信这类不能随便杀的。
@@ -1016,20 +1016,64 @@ export async function stop({ forceStopApps = false } = {}) {
    * 这里按 `localabstract:scrcpy_` 前缀匹配 —— 只清 scrcpy 的，
    * 不碰 web_* 的 CDP forward（那是别的插件的）。
    */
-  try {
-    const out = await adb(['forward', '--list'], 8000);
-    const txt = String((out && (out.out || out.stdout)) || '');
-    const stale = [];
-    for (const line of txt.split('\n')) {
-      if (!line.includes('localabstract:scrcpy_')) continue;
-      const m = line.match(/tcp:(\d+)/);
-      if (m) stale.push(m[1]);
+  /* **清理孤儿 scrcpy forward。**
+   *
+   * 背景（2026-11-29 实测）：设备上残留 5 条 forward，
+   * 都是 daemon 重启后 state.port 丢失留下的孤儿。
+   * 新 daemon 连到旧端口 → socket 已死 → 建屏报
+   * 「server 起来了但没等到新屏出现」，而且清不掉。
+   *
+   * **只在自己有端口时清，且跳过自己的端口**（2026-11-30 修）：
+   * `pool.create` 用 `vd.newContext()` 建新上下文，里面 port 是 null。
+   * 那种情况一条都不能清 —— 否则会把别的屏正在用的 forward 清掉。
+   *
+   * 按 `localabstract:scrcpy_` 前缀匹配，不碰 web_* 的 CDP forward。
+   */
+  /* **ownPortOnly**: start() 失败时调 stop 用它。
+   *
+   * 那种情况下 state.port 是**刚建的这块屏**的，
+   * 但设备上还有其他屏的 forward 在正常用。
+   * 做「孤儿扫描」会把它们全清掉 → 别的屏断连。
+   *
+   * 所以：失败清理只清自己那条。
+   */
+  /* **清自己的 forward，和孤儿扫描分开做**（2026-11-30 修）。
+   *
+   * 上一版把「清自己」写在孤儿扫描的 block 里，而那个 block 的条件是
+   * `!ownPortOnly` —— 于是 `stop({ownPortOnly:true})`（建屏失败时调）
+   * 进来什么都不清，自己那条 forward 就漏了。语义和实现正好相反。
+   *
+   * 现在的结构：
+   *   1. 自己那条：**无论如何都清**（它是我建的，我负责）
+   *   2. 孤儿扫描：只在 `!ownPortOnly` 时做（那可能是别的屏正在用的）
+   */
+  if (state.port) {
+    const mine = `tcp:${state.port}`;
+
+    /* ① 清自己那条。失败了不影响主流程。 */
+    await adb(['forward', '--remove', mine], 8000).catch(() => {});
+
+    /* ② 孤儿扫描：`pool.create` 那种新上下文（port 为 null）不会进这里；
+     *    `ownPortOnly` 时也跳过 —— 那说明是建屏失败清理，别动别人的。 */
+    if (!ownPortOnly) {
+      try {
+        const out = await adb(['forward', '--list'], 8000);
+        const txt = String((out && (out.out || out.stdout)) || '');
+        const stale = [];
+        for (const line of txt.split('\n')) {
+          if (!line.includes('localabstract:scrcpy_')) continue;
+          if (line.includes(mine)) continue;
+          const m = line.match(/tcp:(\d+)/);
+          if (m) stale.push(m[1]);
+        }
+        for (const pt of stale) {
+          await adb(['forward', '--remove', `tcp:${pt}`], 8000).catch(() => {});
+        }
+        if (stale.length) console.error('[vd] 清了 ' + stale.length + ' 条孤儿 scrcpy forward');
+      } catch { /* 清不掉不影响主流程 */ }
     }
-    for (const pt of stale) {
-      await adb(['forward', '--remove', `tcp:${pt}`], 8000).catch(() => {});
-    }
-    if (stale.length) console.error('[vd] 清了 ' + stale.length + ' 条残留 scrcpy forward');
-  } catch { /* 清不掉不影响主流程 */ }
+  }
+
   // 不能用 --remove-all：那会删掉别的插件（比如 web_* 的 CDP）的 forward。只删自己那条。
   for (const sk of state.sockets || []) { try { sk?.destroy(); } catch { /* ignore */ } }
   if (state.child) { try { state.child.kill('SIGKILL'); } catch { /* ignore */ } }
@@ -3335,6 +3379,11 @@ export async function input(kind, a = {}) {
    */
   // tick 已经在分派之前采好了（见上面的注释）
   // SET_CLIPBOARD 那条路 cmd 是 null（server 已经自己粘过，不能再发 keyevent）
+  /* **注入前拍一次主屏焦点**（2026-11-30）。
+   * 和注入后那次对比，才知道这次操作有没有把用户主屏顶掉。
+   * 只拍一次的话，用户本来在看 B 站也会被误报成「外部 Intent 顶掉的」。
+   */
+  const _mainBefore = await mainFocus().catch(() => null);
   const out = cmd ? await shell(cmd) : '（SET_CLIPBOARD 已连带粘贴）';
   if (!verify) return withL3(withTactic({ ok: true, displayId: d, out: out.trim(), changed: null }));
 
@@ -3381,12 +3430,50 @@ export async function input(kind, a = {}) {
     }
   }
 
+  /* **这次注入有没有把用户主屏顶掉**（2026-11-29 实测确认）。
+   *
+   * 场景：虚拟屏上点日历里的「天气」卡片，
+   * 日历用 startActivity 打开天气 App，那个 Intent **不带 display flag**，
+   * 系统默认把它送到主屏 display 0 —— 用户正在看的视频被顶掉。
+   *
+   * 这是 Android 固有行为，插件拦不住。但**必须告诉调用方**，
+   * 否则用户只会觉得「这插件把我屏幕搞乱了」。
+   *
+   * 只在画面确实变了时查（变了才可能跳 Activity），省一次 dumpsys。
+   * mainFocus() 实测约 44ms，可接受。
+   */
+  /* **总是查，不只在画面变化时查。**
+   *
+   * 2026-11-29 实测抓到一个漏判：在虚拟屏上启动外部 Intent，
+   * 主屏被顶掉了，但虚拟屏本身一点没变（changed=false），
+   * 于是这个检测根本没触发。
+   *
+   * 代价：每次 input 多一次 mainFocus()（实测 44ms）。
+   * 换来的是「主屏被顶」这件事一定能被发现。
+   */
+/* **拍前后两次，比对之后才知道主屏有没有被"顶掉"**（2026-11-29 修订）。
+*
+* 第一版只拍一次，看到主屏焦点是某个 App 就提示 —— 误报率太高：
+* 用户本来就在看 B 站，每次点击都会被告知「可能是外部 Intent 顶掉的」。
+*
+* 正确判据是「**变了**」：注入前拍一次，注入后拍一次，
+* 两者不同才说明这次操作把主屏顶掉了。
+*
+* 代价：两次 mainFocus()，各约 44ms，共 88ms。
+*/
+  /* **注入后**拍一次。注入前那次在下面第 3338 行之前。 */
+  const _mainNow = await mainFocus().catch(() => null);
+
+
   return withL3(withTactic({
     /* **把实际用的手段带给上层**：tools.js 会转成可读文本给 AI。
      * 没有它，AI 不知道这次用的是什么参数，也没法向用户解释为什么慢。 */
     tactic,
     ok: changed !== false,          // 轮询完还是没变，才算这次操作大概率没生效
     displayId: d,
+    mainFocusAfter: _mainNow,
+    mainFocusBefore: _mainBefore,   // 注入前的，用于对比
+    mainChanged: _pkgChanged(_mainBefore, _mainNow),
     changed,
     probe,                          // 用哪条路判断的：video-packets / screencap / screencap-fallback
     hint: changed === false
@@ -3719,3 +3806,23 @@ export async function mainFocus() {
 
 // **模块加载时恢复上次的屏**，这样新进程不会重复建屏。
 try { loadPersistedState(); } catch { /* ignore */ }
+
+
+/** 从 `pkg/Activity` 里取包名。取不到返回空串。
+ *
+ * 为什么需要：`mainChanged` 不能比较完整字符串。
+ * 用户在刷 B 站，视频播完自动切下一个 Activity，
+ * 同包不同 Activity，字符串就变了 —— 但主屏并没有被顶掉。
+ * 只有**跨 App** 才是外部 Intent 的迹象。
+ */
+function _pkgOf(s) {
+  const m = String(s || "").match(/^([\w.]+)\//);
+  return m ? m[1] : "";
+}
+
+/** 主屏包名有没有变（换 App 才算变）。 */
+function _pkgChanged(before, after) {
+  const a = _pkgOf(before);
+  const b = _pkgOf(after);
+  return Boolean(a) && Boolean(b) && a !== b;
+}

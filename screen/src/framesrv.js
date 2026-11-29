@@ -469,7 +469,7 @@ export async function markTap(nx, ny, displayId) {
       const { readFile } = await import('node:fs/promises');
       const { homedir } = await import('node:os');
       const { join } = await import('node:path');
-      const raw = await readFile(join(homedir(), '.dsh', 'plugin-screen', 'stream.json'), 'utf8');
+      const raw = await readFile(join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen', 'stream.json'), 'utf8');
       const j = JSON.parse(raw);
       if (j && j.port && (j.backend === 'imagereader')) port = Number(j.port);
     } catch { /* 读不到就算了 */ }
