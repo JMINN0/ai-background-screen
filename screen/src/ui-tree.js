@@ -179,6 +179,19 @@ export function parseTopDump(raw, displayId) {
  */
 export function renderElements(elements, opts = {}) {
   const limit = opts.limit || 60;
+  /* **带上归一化坐标**（2026-11-30 用户实测要求）。
+   *
+   * 用户观察：AI 在计算器上连续点错两次 ——
+   * 「我把『4』当成第 4 列，而它其实在第 1 列」。
+   *
+   * 根因：这里只给像素 `(111,1068)`，而 `vdisplay_input` 推荐的是
+   * `nx`/`ny`（0..1）。AI 得自己除以 720x1592 —— 它算错了。
+   *
+   * 现在同时给两种：`nx=0.154 ny=0.671` 和像素 `(111,1068)`。
+   * AI 不用做任何算术就能把 nx/ny 原样粘进 vdisplay_input。
+   */
+  const vw = Number(opts.vw) || 0;
+  const vh = Number(opts.vh) || 0;
   let list = elements;
   if (opts.onlyClickable) list = list.filter((e) => e.clickable);
   const shown = list.slice(0, limit);
@@ -190,7 +203,13 @@ export function renderElements(elements, opts = {}) {
     const tag = marks.length ? ' [' + marks.join(',') + ']' : '';
     const idPart = e.id ? ' #' + e.id : '';
     const titlePart = e.title ? ' "' + String(e.title).replace(/\s+/g, ' ').slice(0, 24) + '"' : '';
-    return `${String(e.i).padStart(3)} ${'  '.repeat(Math.min(e.depth, 6))}${e.cls}${idPart}${titlePart}${tag} (${e.cx},${e.cy}) ${e.w}x${e.h}`;
+      /* 归一化坐标：AI 能直接传给 vdisplay_input，不用自己算 */
+      const nxPart = (vw > 0 && vh > 0 && Number.isFinite(e.cx) && Number.isFinite(e.cy))
+        ? ` nx=${(e.cx / vw).toFixed(3)} ny=${(e.cy / vh).toFixed(3)}`
+        : '';
+      const cxy = Number.isFinite(e.cx) ? ` (${e.cx},${e.cy})` : '';
+      const sz = (Number.isFinite(e.w) && Number.isFinite(e.h)) ? ` ${e.w}x${e.h}` : '';
+      return `${String(e.i).padStart(3)} ${'  '.repeat(Math.min(e.depth, 6))}${e.cls}${idPart}${titlePart}${tag}${nxPart}${cxy}${sz}`;
   });
 
   if (list.length > limit) {

@@ -982,14 +982,22 @@ export async function ui(args = {}) {
     };
   }
 
+  /* **必须传屏幕尺寸**，否则算不出 nx/ny。
+   * 2026-11-30：用户实测 AI 在计算器上连续点错，
+   * 因为它得自己拿像素除以屏幕宽度，算错了。
+   * 现在直接给 nx/ny，AI 原样粘贴即可。
+   */
+  const _vw = Number(st && st.width) || 720;
+  const _vh = Number(st && st.height) || 1592;
   const r = U.renderElements(parsed.elements, {
+    vw: _vw, vh: _vh,
     limit: Number(args?.limit) || 60,
     onlyClickable: Boolean(args?.onlyClickable),
   });
 
   const head = [
     `屏 ${disp} 上的 activity：${parsed.activity}`,
-    `可见控件 ${r.total} 个，列出 ${r.shown} 个（坐标是中心点，可直接当 x/y 用）`,
+    `可见控件 ${r.total} 个，列出 ${r.shown} 个（nx/ny 可直接传给 vdisplay_input；括号里是像素和尺寸）`,
     '',
   ].join('\n');
   return { text: head + r.text };
