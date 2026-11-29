@@ -1374,7 +1374,16 @@ export async function focusedApp() {
 export async function status() {
   const ids = await displayIds();
   const sf = await sfIds();
-  const app = state.displayId ? await shell(`dumpsys window displays 2>/dev/null | sed -n "/mDisplayId=${state.displayId}/,/mDisplayId=/p" | grep -E "mCurrentFocus|mFocusedApp"`) : '';
+  const rawApp = state.displayId ? await shell(`dumpsys window displays 2>/dev/null | sed -n "/mDisplayId=${state.displayId}/,/mDisplayId=/p" | grep -E "mCurrentFocus|mFocusedApp" 2>/dev/null`) : "";
+  /* **shell 失败时返回的是错误字符串，不能当成数据用。**
+   *
+   * 2026-11-30 实测抓到：focusedApp 拿到了
+   * `"Command failed: adb -s 127.0.0.1:5555 shell dumpsys window ..."`，
+   * 然后 syncRiskLevel 的正则从里面抓出 "dev" 当包名 ——
+   * 于是「计算器」永远对不上，风控等级一直是未评估。
+   */
+  const _rawErr = /^Command failed|^error:|^adb: error/i.test(String(rawApp || '').trim());
+  const app = _rawErr ? '' : String(rawApp || '');
   return {
     running: await alive(),
     displayId: state.displayId,
@@ -2411,6 +2420,14 @@ export function setRiskAssessment(a = {}) {
   /* **op 要一起带上**：AI 给的操作方式（只读观察/先问用户）必须显示出来，
    * 不能被这次重置冲掉 —— 否则浮窗永远显示「待机」。 */
   _riskCache = { at: 0, pkg: '', lv: '', op: String(a.mode || '').trim().slice(0, 20) || '待机' };
+  /* **立刻同步到浮窗，不要等 5 秒那次定时。**
+   *
+   * 2026-11-30 用户实测抓到：launch 传了 L0，
+   * 但浮窗显示的仍是上一次的「未评估」。
+   * 原因是 `syncRiskLevel` 有 5 秒缓存，
+   * 而 launch 到下一次定时之间用户已经看到了错误值。
+   */
+  try { void syncRiskLevel(); } catch { /* 同步失败不影响记录 */ }
   return { ok: true, level: _riskAssessment.level, hint: `已记录 ${pkg} → ${level || '?'}` };
 }
 
@@ -2430,7 +2447,18 @@ export function getRiskAssessment() {
  */
 export async function syncRiskLevel() {
   try {
-    if (Date.now() - _riskCache.at < 5000 && _riskCache.lv) {
+    /* **缓存有效的判据要更严**（2026-11-30 修）。
+     *
+     * 原来只检查 `at < 5000 && lv` 非空。
+     * 问题：`setRiskAssessment` 把 at 设成 0 之后，
+     * 如果 5 秒内又跑了一次 syncRiskLevel，
+     * at 会被刷新成当前时间，而 lv 还是旧值 ——
+     * 于是新设的等级要再等 5 秒才生效，用户看到的是旧值。
+     *
+     * 现在：缓存里的 pkg 必须和当前评估的 pkg 一致才算命中。
+     */
+    const _cachePkgOk = _riskCache.pkg && _riskAssessment && _riskCache.pkg === _riskAssessment.pkg;
+    if (Date.now() - _riskCache.at < 5000 && _riskCache.lv && _cachePkgOk) {
       /* **缓存命中也要写完整三段。**
        * 2026-11-22 实机踩到：原来这里只写 `L2` 一段，而重算路径写 `L2|注入·tap|699` 三段，
        * 浮窗就在「风控 中」和「风控 中 · 注入·tap · 屏699」之间来回切，
@@ -2442,7 +2470,15 @@ export async function syncRiskLevel() {
       return _riskCache.lv;
     }
     const st = await status();
-    const m = String(st.focusedApp || '').match(/([a-zA-Z][\w.]*)\//);   // 允许无点的包名（如 system 的 android）
+    /* **只从合法格式里取包名**（2026-11-30 修）。
+     *
+     * 原来用 `/([a-zA-Z][\w.]*)\//`，太宽松：
+     * 错误字符串 "Command failed: adb ..." 里也能抓出 "dev"。
+     *
+     * 现在要求前面有 `u0 ` / `u999 ` 这种用户前缀，
+     * 那是 dumpsys 输出里 ActivityRecord 的固定格式。
+     */
+    const m = String(st.focusedApp || '').match(/u\d+\s+([a-zA-Z][\w.]*)\//);
     const pkg = m ? m[1] : '';
     let lv = '';
     /* **优先用 AI 的评估；没评估过就显示「未评估」，不再默认 L3。**
@@ -2472,7 +2508,18 @@ export async function syncRiskLevel() {
        * 不写 '?' 也不写 '?·L3' —— 浮窗只认 L0..L5 和 '?'，
        * 其它值会落到默认分支显示不对。
        * 用户看到 L3 就是真的在按 L3 跑，一致。 */
-      lv = 'L3';   // 未评估 = 按 L3 保守档执行，显示也写 L3
+      /* **显示真实的未评估状态，不要伪装成 L3。**
+       *
+       * 2026-11-30 用户实测抓到：浮窗在计算器上显示「L3 严格」，
+       * 用户以为计算器是高危 App —— 实际只是 AI 没定级。
+       * 上一版为了让「显示和执行一致」把 `?` 显示成 L3，
+       * 结果把「未知」说成了「高风险」，比原来更误导。
+       *
+       * 现在显示 `?`：用户看到「未评估」会催 AI 定级，
+       * 看到「L3」只会以为插件判错了。
+       * 执行层仍按 L3 保守档跑（tactics.js 兜底），那是行为，不用显示。
+       */
+      lv = _riskAssessment.level || '?';   // 用 AI 定的等级；它传 '?' 就显示 ?
     } else {
       /* **显示实际执行的档位，不要显示和实际不一致的东西。**
        *
@@ -2491,18 +2538,42 @@ export async function syncRiskLevel() {
        * 不写 '?' 也不写 '?·L3' —— 浮窗只认 L0..L5 和 '?'，
        * 其它值会落到默认分支显示不对。
        * 用户看到 L3 就是真的在按 L3 跑，一致。 */
-      lv = 'L3';   // 未评估 = 按 L3 保守档执行，显示也写 L3
+      /* **显示真实的未评估状态，不要伪装成 L3。**
+       *
+       * 2026-11-30 用户实测抓到：浮窗在计算器上显示「L3 严格」，
+       * 用户以为计算器是高危 App —— 实际只是 AI 没定级。
+       * 上一版为了让「显示和执行一致」把 `?` 显示成 L3，
+       * 结果把「未知」说成了「高风险」，比原来更误导。
+       *
+       * 现在显示 `?`：用户看到「未评估」会催 AI 定级，
+       * 看到「L3」只会以为插件判错了。
+       * 执行层仍按 L3 保守档跑（tactics.js 兜底），那是行为，不用显示。
+       */
+      lv = '?';
     }
     /* 写 `等级|操作方式|屏号` 三段。浮窗那边三个都要显示：
      * 用户 2026-11-21 明确要求「风控等级、操作方式、和后台屏编号」都要有。
      * 用竖线分隔，浮窗 split 后逐段解析，缺哪段就跳过哪段。 */
-    const _op = (_riskCache.op || '待机');
+    /* **操作方式有时效**（2026-11-30 用户实测抓到）。
+     *
+     * 用户抱怨：「操作时显示待机」。
+     *
+     * 根因：`_riskCache.op` 是上一次 input 留下的值，
+     * 而 `syncRiskLevel` 每 5 秒把那个值重写一遍 ——
+     * 于是 AI 用 `adb shell input` 绕过插件时，
+     * op 一直是初始值「待机」，明明在操作却显示待机。
+     *
+     * 现在：op 超过 3 秒就显示「待机」。
+     * 语义变成「最近 3 秒内有没有通过插件操作」，不说谎。
+     */
+    const _opAge = Date.now() - (_riskCache.opAt || 0);
+    const _op = (_opAge < 3000 && _riskCache.op) ? _riskCache.op : '待机';
     const _dn = state.displayId ? String(state.displayId) : '-';
     markOpMode(lv + '|' + _op + '|' + _dn);
     /* **必须保留 op**：原来这里只存 {at,pkg,lv}，把声明里的 op 丢了（见文件上方
      * `let _riskCache = { at: 0, pkg: '', lv: '', op: '待机' }`），
      * 于是 `_riskCache.op || '待机'` 永远是「待机」，浮窗从来不显示真正的操作方式。 */
-    _riskCache = { at: Date.now(), pkg, lv, op: _op };
+    _riskCache = { at: Date.now(), pkg, lv, op: _op, opAt: _opAge < 3000 ? (_riskCache.opAt || Date.now()) : 0 };
     return lv;
   } catch { return ''; }
 }
@@ -2875,6 +2946,7 @@ export function markOpMode(text) {
 function _setOpNow(op) {
   try {
     _riskCache.op = op;
+    _riskCache.opAt = Date.now();   // 记录时间，syncRiskLevel 据此判断是否过时
     _riskCache.at = 0;
     const p = syncRiskLevel();
     if (p && typeof p.catch === 'function') p.catch(() => {});
@@ -3027,6 +3099,18 @@ export async function input(kind, a = {}) {
           _setOpNow('注入·' + kind);
         }
       } else {
+        /* **不等待的等级也要写操作方式**（2026-11-30 用户实测抓到）。
+         *
+         * 用户的抱怨：「操作时显示待机」。
+         *
+         * 根因：`_setOpNow` 只在 `_willWait` 为真时调用。
+         * L0（计算器、设置这类）不等待，于是走 else 分支，
+         * 什么都不写 —— 浮窗永远显示「待机」。
+         *
+         * 现在不等待也写一次。代价：每次 L0 点击多一次
+         * 文件写入（非阻塞，和注入并行）。换来的是浮窗能反映真实状态。
+         */
+        _setOpNow('注入·' + kind);
         tactic.waitedMs = await ta.waitFor(tactic.level);
       }
     }
