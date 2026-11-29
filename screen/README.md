@@ -121,6 +121,8 @@ vdisplay（CLI）──HTTP──> vdisplayd（常驻，持有虚拟屏）
 | `screen_modes` | 列出四种操作方式（shell / browser / vdisplay / watch）和各自代价 |
 | `vdisplay_start` | 建私有虚拟屏，返回 displayId 与能力标志。支持 `orientation: 'landscape'/'portrait'` 自动调整宽高 |
 | `vdisplay_launch` | 把 App 投到虚拟屏（默认接管已有实例，不 force-stop；mode:"fresh" 才重启任务拉前台） |
+| `vdisplay_tap_id` | 按控件 ID 点击，**不用算任何坐标**（配 `vdisplay_ui` 用，图标/字形界面首选） |
+| `vdisplay_tap_text` | 按文字找并点击（有文字的界面） |
 | `vdisplay_input` | 往虚拟屏定向注入 tap / swipe / text / key / **paste** |
 | `vdisplay_shot` | 截虚拟屏，返回本地路径，可直接当图片读 |
 | `screen_shot_main` | 截主屏（只读），用来核对有没有影响用户 |

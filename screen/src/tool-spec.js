@@ -212,14 +212,19 @@ export function inputSpec() {
       shotAfter: { type: 'boolean', description: '动作后顺手截一张并返回路径（省掉单独调 vdisplay_shot 的一轮往返）。默认 false。' },
       width: { type: 'integer', description: 'shotAfter 时的截图宽度，默认 540。' },
       text: { type: 'string', description: 'kind:"text" 要注入的 ASCII 文字；或 kind:"paste" 要粘贴的文字（**支持中文**，插件会先写剪贴板再粘）。paste 不带 text 时粘现有剪贴板内容。注意剪贴板是系统全局的，写它会覆盖用户自己的剪贴板。' },
-      x: { type: 'integer', description: 'tap 的 x 像素坐标（和 nx 二选一）。' },
-      y: { type: 'integer', description: 'tap 的 y 像素坐标（和 ny 二选一）。' },
-      nx: { type: 'number', description: '归一化横坐标 0..1，按屏宽换算。比算像素省心，推荐用它。' },
+      x: { type: 'integer', description: '**屏幕像素**横坐标（和 nx 二选一）。'
+        + '就是 vdisplay_ui 输出的那个 (111,1068) 里的 111，不用换算。'
+        + '但更推荐 nx/ny，或者干脆用 vdisplay_tap_id 按名字点。' },
+      y: { type: 'integer', description: '**屏幕像素**纵坐标（和 ny 二选一）。'
+        + '就是 vdisplay_ui 输出的 (111,1068) 里的 1068，不用换算。' },
+      nx: { type: 'number', description: '归一化横坐标 0..1（占整个屏幕宽的比例）。'
+        + '**直接抄 vdisplay_ui / vdisplay_text 输出里的 nx= 值，不要自己算。**'
+        + '如果你有控件 ID，用 vdisplay_tap_id 更省事。' },
       ny: { type: 'number', description: '归一化纵坐标 0..1，按屏高换算。' },
-      x1: { type: 'integer', description: 'swipe 起点 x。' },
-      y1: { type: 'integer', description: 'swipe 起点 y。' },
-      x2: { type: 'integer', description: 'swipe 终点 x。' },
-      y2: { type: 'integer', description: 'swipe 终点 y。' },
+      x1: { type: 'integer', description: 'swipe 起点 x（屏幕像素）。' },
+      y1: { type: 'integer', description: 'swipe 起点 y（屏幕像素）。' },
+      x2: { type: 'integer', description: 'swipe 终点 x（屏幕像素）。' },
+      y2: { type: 'integer', description: 'swipe 终点 y（屏幕像素）。' },
       key: { type: 'string', description: 'kind=key 时的按键名，例如 KEYCODE_BACK。' },
     },
     output: out('注入结果。'),

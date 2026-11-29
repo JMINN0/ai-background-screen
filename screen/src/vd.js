@@ -3228,13 +3228,23 @@ export async function input(kind, a = {}) {
      */
     if (a[nxKey] !== undefined && a[nxKey] !== null) return Math.round(Number(a[nxKey]) * state.width);
     if (a[xKey] === undefined || a[xKey] === null) return null;
-    return Math.round(offX + Number(a[xKey]) * scaleX);
+    /* **x 当屏幕像素用，不乘任何比例**（2026-11-30 修）。
+     *
+     * 审查抓到：原来 x 被当成「上次截图里的像素」，
+     * 乘了 baseW/imgW（720/540 = 1.333）。
+     * 纵向误差 356px ≈ 2 行按钮 —— 正好是「点 4 出 +」。
+     *
+     * 现在 x/y 就是屏幕坐标，和 vdisplay_ui 给的完全一致，
+     * 不用任何人做换算。截图尺寸不再影响注入。
+     */
+    return Math.round(Number(a[xKey]));
   };
   const mapY = (nyKey, yKey) => {
     /* ny 同理：占整屏高度的比例，不受 region 影响。 */
     if (a[nyKey] !== undefined && a[nyKey] !== null) return Math.round(Number(a[nyKey]) * state.height);
     if (a[yKey] === undefined || a[yKey] === null) return null;
-    return Math.round(offY + Number(a[yKey]) * scaleY);
+    /* y 同理：屏幕像素，不缩放。 */
+    return Math.round(Number(a[yKey]));
   };
 
   const toX = () => mapX('nx', 'x') ?? 0;

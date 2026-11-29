@@ -10,7 +10,7 @@
 1. `vdisplay_start { pkg: "<包名>" }` —— 一步建屏、起浮窗、投 App、自检。**不要用 `screen_new`。**
 2. 读最后一行：`创建完成并自检通过 ✅` 才算成功。有 `❌` 就按报的那项修（§2.1）。
 3. `vdisplay_risk { pkg, level:"L0..L5 或 ?", mode, reason }` —— 定级。不定级浮窗一直显示「未评估」，而且**每一次** `vdisplay_input` 的返回里都会提醒你。
-4. 操作三件套：`vdisplay_tap_text { text }` 点文字（最准）；`vdisplay_input { kind:"paste", text }` 输文字（中文走这条）；`vdisplay_input { kind:"swipe", ... }` 滑动。
+4. 操作三件套：`vdisplay_tap_id { id }` 按控件 ID 点（**最省事，不用算坐标**，配 `vdisplay_ui` 用）；`vdisplay_tap_text { text }` 点文字（有文字的界面最准）；`vdisplay_input { kind:"paste", text }` 注入文字
 5. 做完看结果：`vdisplay_wait_for { until:"text_appears", text:"..." }` → `vdisplay_shot`；出问题时第一时间调 `vdisplay_status`（它会直接告诉你「僵尸态」还是「没有 App」）。
 
 **五条铁律**：不碰主屏 · 不用 `screen_new` · 先定风控等级 · 中文只走 `paste` · `nx/ny` 是 0–1。
@@ -241,11 +241,12 @@ screen_release_app {}                     // 拿过租约就还
 ```
 vdisplay_ui { onlyClickable: true, limit: 60 }
 → 屏 699 上的 activity：com.xunmeng.pinduoduo/.MainFrameActivity
-  可见控件 12 个，列出 12 个（坐标是中心点，可直接当 x/y 用）
+  可见控件 12 个，列出 12 个（nx/ny 可直接传给 vdisplay_input；括号里是像素和尺寸）
   ...
 ```
 
-- 返回的坐标**就是中心点**，原样传给 `vdisplay_input` 的 `x`/`y`，不用算。
+- 返回的 **`nx/ny` 可以直接传给 `vdisplay_input`**，不用换算（2026-11-30 改：以前只给像素，AI 得自己除以屏宽，实测因此在计算器上连点错两次）
+- 有控件 ID 时**优先用 `vdisplay_tap_id`** —— 连坐标都不用给
 - 返回「没找到 activity / 没解析到可见控件」→ 立刻退到 `vdisplay_text` 或 `vdisplay_shot`，别反复调。
 - `displayId` 不传就用当前活动虚拟屏。走 `dumpsys activity top`，不需要无障碍权限。
 
