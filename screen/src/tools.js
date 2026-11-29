@@ -2279,6 +2279,70 @@ export async function findText(args) {
  * 点之前记一个屏指纹，点之后等一会儿再取一次，不同就算成功。
  * 这个判据慢一点（多一次 OCR），但它判断的是「页面确实变了」，不是「像素闪了一下」。
  */
+/** **按控件 ID 点击**（2026-11-30 加）。
+ *
+ * 为什么需要：AI 在计算器上连续点错两次，因为它得自己算坐标。
+ * `vdisplay_ui` 会给 `#digit_4` 这样的资源 ID，但当时没有工具能
+ * 「按这个名字点」—— AI 只能自己把像素换算成 nx/ny，算错了。
+ *
+ * 这个工具完全绕开坐标系：给 ID，我查控件树拿中心点，直接注入。
+ *
+ * **什么时候用**：
+ *   · 界面是原生控件（`vdisplay_ui` 能读到 `#id`）
+ *   · 按钮上没有文字或文字认不准（计算器、图标栏、游戏 HUD）
+ *
+ * **什么时候不能用**：
+ *   · 自绘 UI / 游戏 SurfaceView —— 控件树里没有 ID
+ *   · 那时退回 `vdisplay_tap_text`（有文字）或 `vdisplay_input`（自己给坐标）
+ */
+export async function tapId(args) {
+  const want = String(args?.id || '').replace(/^#/, '').trim();
+  if (!want) return { text: '要给 id，比如 id:"digit_4"（vdisplay_ui 输出里 # 后面那个）' };
+
+  const st = await vd.status().catch(() => null);
+  const disp = Number(args?.displayId || (st && st.displayId) || 0);
+  if (!disp) return { text: '还没有虚拟屏。先调 vdisplay_start。' };
+
+  let raw = '';
+  try {
+    raw = await vd.shell(`dumpsys activity -d ${disp} top 2>/dev/null`);
+  } catch (e) {
+    return { text: '读控件树失败：' + String(e?.message || e).slice(0, 80) };
+  }
+
+  const U = await import('./ui-tree.js');   // 和 ui() 一样，动态导入
+  const parsed = U.parseTopDump(raw, disp);
+  if (!parsed.elements.length) {
+    return {
+      text: '控件树是空的（这个界面可能是自绘 UI 或游戏）。'
+        + '\n改用 vdisplay_text 看有没有文字，或者 vdisplay_shot 看图自己判断位置。',
+    };
+  }
+
+  /* 先精确匹配，再后缀匹配（AI 可能只记得 `digit_4` 而实际是 `com.android.calculator2:id/digit_4`） */
+  let hit = parsed.elements.find((e) => e.id === want);
+  if (!hit) hit = parsed.elements.find((e) => e.id && e.id.endsWith('/' + want));
+  if (!hit) hit = parsed.elements.find((e) => e.id && e.id.endsWith(want));
+  if (!hit) {
+    const near = parsed.elements.filter((e) => e.id).map((e) => '#' + e.id).slice(0, 12);
+    return {
+      text: `没找到 id 为「${want}」的控件。\n`
+        + `这个界面有的 id：${near.join(' ')}\n`
+        + '（用 vdisplay_ui 看完整列表）',
+    };
+  }
+  if (!hit.clickable) {
+    return { text: `找到了 #${hit.id}，但它不可点击（可能是容器或纯展示控件）。` };
+  }
+
+  const nx = hit.cx / (st.width || 720);
+  const ny = hit.cy / (st.height || 1592);
+  const r = await input({ ...args, kind: 'tap', nx, ny, x: undefined, y: undefined });
+  const head = `点了 #${hit.id}（中心 nx=${nx.toFixed(3)} ny=${ny.toFixed(3)}，像素 ${hit.cx},${hit.cy}）`;
+  return { text: head + '\n' + String(r.text || ''), clicked: true, id: hit.id };
+}
+
+
 export async function tapText(args) {
   try { vd.touchWorking(); void vd.flushAutoEdge('working')?.catch?.(() => {}); } catch { /* ignore */ }
   const r = await findText(args);

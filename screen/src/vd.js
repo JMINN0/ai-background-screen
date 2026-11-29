@@ -3217,12 +3217,22 @@ export async function input(kind, a = {}) {
 
   /** 取某个坐标字段的映射结果；nx 优先，其次像素 */
   const mapX = (nxKey, xKey) => {
-    if (a[nxKey] !== undefined && a[nxKey] !== null) return Math.round(offX + Number(a[nxKey]) * baseW);
+    /* **nx/ny 永远按整屏算**（2026-11-30 修 region 污染）。
+     *
+     * 审查抓到：`baseW` 在用过 `vdisplay_shot({region})` 之后
+     * 会变成 region.w，于是后续所有 nx/ny 都按那块局部区域换算 ——
+     * 实测偏 485px，比原始 bug 还严重，而且是**静默的**。
+     *
+     * nx 是「占整个屏幕的比例」，跟上次截了什么图无关。
+     * 只有 x/y（图内像素）才该用 region 基准。
+     */
+    if (a[nxKey] !== undefined && a[nxKey] !== null) return Math.round(Number(a[nxKey]) * state.width);
     if (a[xKey] === undefined || a[xKey] === null) return null;
     return Math.round(offX + Number(a[xKey]) * scaleX);
   };
   const mapY = (nyKey, yKey) => {
-    if (a[nyKey] !== undefined && a[nyKey] !== null) return Math.round(offY + Number(a[nyKey]) * baseH);
+    /* ny 同理：占整屏高度的比例，不受 region 影响。 */
+    if (a[nyKey] !== undefined && a[nyKey] !== null) return Math.round(Number(a[nyKey]) * state.height);
     if (a[yKey] === undefined || a[yKey] === null) return null;
     return Math.round(offY + Number(a[yKey]) * scaleY);
   };

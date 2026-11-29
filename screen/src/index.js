@@ -16,7 +16,7 @@ import {
   // 感知层（2026-11-16）：常驻解码、实时帧、等稳定、自动 ROI、黑屏探针
   liveSpec, liveShotSpec, waitStableSpec, roiSpec, probeSecureSpec,
   // 按文字找/点（2026-11-19）：消掉模型自己算坐标的 点空率
-  findTextSpec, tapTextSpec, keepAliveSpec,
+  findTextSpec, tapTextSpec, tapIdSpec, keepAliveSpec,
   findImageSpec, tapImageSpec, fingerprintSpec, screenDiffSpec, probeScreenSpec,
   findColorSpec, tapColorSpec, chooseMethodSpec,
   waitForSpec,
@@ -187,6 +187,7 @@ export async function apply(ctx) {
               // 按文字找/点（2026-11-19）：消掉模型自己算坐标的 点空率
               [findTextSpec, (a) => T.findText(a)],
               [tapTextSpec, (a) => T.tapText(a)],
+              [tapIdSpec, (a) => T.tapId(a)],
               // 后台屏生命周期（2026-11-19）：让 AI 按任务预估空闲超时
               [keepAliveSpec, (a) => T.keepAlive(a)],
               // 视觉方法（2026-11-19）：模板/指纹/差分/探测，全部基于常驻 OpenCV

@@ -873,6 +873,66 @@ export function findTextSpec() {
 }
 
 /** 找到文字并点击 —— 一步完成，模型不碰坐标。 */
+/** **按控件 ID 点击**（2026-11-30 加）。
+ *
+ * 用户实测：AI 在计算器上连续点错两次，因为它得自己把像素换算成 nx/ny。
+ * 这个工具完全绕开坐标 —— 给个 ID 就行。
+ */
+export function tapIdSpec() {
+  const out = () => ({
+    type: 'object',
+    additionalProperties: true,
+    properties: {
+      text: { type: 'string' },
+      clicked: { type: 'boolean' },
+      id: { type: 'string' },
+    },
+  });
+  return {
+    name: 'vdisplay_tap_id',
+    description: [
+      '**按控件 ID 点击 —— 不需要算任何坐标。**',
+      '',
+      '`vdisplay_ui` 输出里有 `#digit_4`、`#clr` 这种 ID，把这个名字传进来就行。',
+      '工具自己查控件树、取中心点、注入点击。',
+      '',
+      '**什么时候用这个（优先于 vdisplay_input）**：',
+      '· 按钮是图标或字形，OCR 认不出来（计算器、播放器、图标栏）',
+      '· 你已经用 `vdisplay_ui` 看到 ID 了',
+      '· 不想自己算 nx/ny —— **算坐标是主要的点空来源**',
+      '',
+      '**例子**：',
+      '```',
+      'vdisplay_ui({onlyClickable: true})     → 看到 #digit_4',
+      'vdisplay_tap_id({id: "digit_4"})       → 点中它',
+      '```',
+      '',
+      '**什么时候不能用**：',
+      '· 游戏 / Flutter / 自绘 UI —— 控件树里没有 ID',
+      '· 那种情况退回 `vdisplay_tap_text`（有文字）或 `vdisplay_input`（自己给坐标）',
+    ].join('\n'),
+    parameters: {
+      type: 'object',
+      additionalProperties: true,
+      required: ['id'],
+      properties: {
+        id: {
+          type: 'string',
+          description: '控件 ID，比如 "digit_4"。可以带 # 也可以不带。'
+            + '来源是 vdisplay_ui 输出里 # 后面那段。',
+        },
+        displayId: { type: 'number', description: '可选。不传用当前虚拟屏。' },
+        intent: {
+          type: 'string',
+          enum: ['read', 'write', 'pay', 'login', 'face'],
+          description: '这次动作的意图。不传时按 write 处理；有 forbid 的包会被拦。',
+        },
+      },
+    },
+    output: out(),
+  };
+}
+
 export function tapTextSpec() {
   return {
     name: 'vdisplay_tap_text',
