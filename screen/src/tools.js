@@ -1191,6 +1191,27 @@ export async function input(args) {
    *   ② AI 能向用户解释「我在用 L2 拟人化，所以每一步多等 1.6 秒」
    *   ③ 出问题时有据可查
    */
+  /* **把 changed 交出去**（2026-12-01 加）。
+   *
+   * 子代理审查抓到：`vd.input()` 每次都算了 changed，
+   * 但 tools.js 只在 changed===false 时才提，成功的路径
+   * 一个字都不带 —— 于是 `changed:true` 和 `changed:null`
+   * 在 AI 眼里完全一样。
+   *
+   * 后果：AI 不知道这一下到底生效了没，只能再调 vdisplay_shot
+   * 或 vdisplay_text 去看，每次多一轮 6-9 秒的模型往返。
+   *
+   * 三态必须分开说：
+   *   true  → 画面确实变了，可以继续
+   *   false → 没变（但已经过了轮询），可能没生效
+   *   null  → 没能判断（verify:false 或检测通道不可用）
+   */
+  const _changedText = (() => {
+    if (r.changed === true) return " · 画面已变";
+    if (r.changed === false) return " · 画面没变";
+    return " · 没测变化（verify 关着）";
+  })();
+
   const _tac = (() => {
     try {
       const t = r.tactic;
@@ -1201,7 +1222,7 @@ export async function input(args) {
       return "\n[" + parts.join(" · ") + "]";
     } catch { return ""; }
   })();
-  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip };
+  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _changedText };
 }
 
 export async function shot(args) {
@@ -3137,7 +3158,9 @@ export async function waitFor(args) {
       if (h === lastHash) { stableCount += 1; } else { stableCount = 0; lastHash = h; }
       if (stableCount >= (Number(args?.stableTimes) || 2)) return ok('画面已稳定');
     } else if (until === 'diff_gt') {
-      const d = await V.diff(path, path);   // 占位，下面用 baseHash 判
+      /* **不再先跑一次自己比自己的 diff**（2026-12-01 修）。',
+       * 原来是 `V.diff(path, path)` —— 结果恒为 0，纯浪费一次计算。
+       * 真正的比较在下面 `V.diff(p0, path)`。 */
       if (baseHash && h !== baseHash) {
         const d2 = await V.diff(p0, path);
         if (d2.ok && (d2.maxCell >= (Number(args?.threshold) || 0.15))) return ok(`变化 ${d2.maxCell} 超过阈值`);
