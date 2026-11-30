@@ -1912,6 +1912,22 @@ int dx = (int)(e.getRawX() - downX);
                      * 从不刷 label —— 用户在那块屏上换了 App，L 等级一直停在旧值，
                      * 除非手动收起再展开。等级是用来判断能不能这么操作的，
                      * 显示过期值比不显示更糟。 */
+                    /* **窗口被系统藏了就加回来**（2026-11-30 加）。
+                     *
+                     * App 弹权限请求时，PermissionController 的窗口带
+                     * SYSTEM_FLAG_HIDE_NON_SYSTEM_OVERLAY_WINDOWS，
+                     * 会强制隐藏所有 TYPE_APPLICATION_OVERLAY 窗口。
+                     *
+                     * 原来的 tick 只做 refreshLabel / 转屏 / pollStatus，
+                     * 没有一项检查「窗口还在不在」—— 被藏掉就永远不回来。
+                     */
+                    try {
+                        if (root != null && root.getWindowToken() == null) {
+                            try { wm.removeView(root); } catch (Throwable t) { }
+                            if (lp != null) { try { wm.addView(root, lp); } catch (Throwable t) { } }
+                        }
+                    } catch (Throwable t) { /* 重加失败就等下一轮 */ }
+
                     refreshLabel();
                     /* **主动比对屏幕尺寸 —— 这是转屏检测的主路径。**
                      *

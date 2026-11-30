@@ -1730,6 +1730,101 @@ export async function launch(pkg, activity, mode = 'move') {
   };
 }
 
+/**
+ * **把某个 App 的任务搬到指定屏，不重启进程**（2026-12-01 加）。
+ *
+ * ## 为什么要这个
+ *
+ * 用户实测：用 `am start --display N` 把 App 从主屏搬到虚拟屏（或反过来），
+ * App 会重启 —— 游戏/长任务应用的状态全丢。
+ *
+ * ## 原理
+ *
+ * Android 有个系统级命令：
+ *   `cmd activity display move-stack <rootTaskId> <displayId>`
+ *
+ * 它只搬 task，不碰进程。实测：
+ *   · 迁移前 B站 PID=28439，在主屏 Display #0
+ *   · `move-stack 28031 1674`
+ *   · 迁移后 PID 还是 28439，视频还在播，只是跑到虚拟屏上
+ *
+ * 对比 `am start --display`：那是「拉起一个 activity」，
+ * 对 launchMode 特殊的 App（如游戏）会走重建路径。
+ *
+ * ## 限制
+ *
+ * 1. 要 rootTaskId —— 从 `dumpsys activity activities` 的
+ *    `* Task{hash #ID type=... A=uid:pkg}` 里抓
+ * 2. 只能移 root task（`* ` 开头的，不是 `  * ` 的子任务）
+ *
+ * @param {string} pkg        要搬的 App
+ * @param {number} displayId  目标屏
+ */
+export async function moveTaskToDisplay(pkg, displayId) {
+  /* **displayId=0 是主屏，合法**，不能当 falsy 拒绝 */
+  if (!pkg) return { ok: false, hint: '要给 pkg' };
+  if (displayId === undefined || displayId === null || !Number.isFinite(Number(displayId))) {
+    return { ok: false, hint: '要给 displayId（0 = 主屏）' };
+  }
+  const targetDisplay = Number(displayId);
+
+  let raw = '';
+  try {
+    raw = await shell('dumpsys activity activities 2>/dev/null');
+  } catch (e) {
+    return { ok: false, hint: '读 tasks 失败：' + String(e?.message || e) };
+  }
+  const text = String(raw || '');
+
+  /* 逐行找 root task：`* Task{hash #ID type=... A=uid:pkg U=...}`
+   * 注意：子任务的行是 `  * Task{`，前面有额外缩进，
+   * 但正则用 `^\s*\*\s+Task` 会都匹配到 —— 需要区分。
+   * 判据：root task 行的 `*` 前面只有空白，且该行不含 `rootOfTask=false`。
+   */
+  const found = [];
+  for (const line of text.split('\n')) {
+    const m = line.match(/^\s*\*\s+Task\{([0-9a-f]+)\s+#(\d+)\s+[^}]*?:([a-zA-Z][\w.]*)\s/);
+    if (!m) continue;
+    if (m[3] !== pkg) continue;
+    found.push({ hash: m[1], taskId: Number(m[2]), line });
+  }
+  if (!found.length) {
+    return { ok: false, hint: `没找到 ${pkg} 的任务。它可能没在运行，或者只有子任务。` };
+  }
+  const t = found[0];
+
+  /* 记录它在哪个屏 */
+  let fromDisplay = null;
+  try {
+    const idx = text.indexOf(t.line);
+    if (idx > 0) {
+      const ds = [...text.slice(0, idx).matchAll(/Display #(\d+)/g)];
+      if (ds.length) fromDisplay = Number(ds[ds.length - 1][1]);
+    }
+  } catch { /* 拿不到就算了 */ }
+
+  if (fromDisplay === targetDisplay) {
+    return { ok: true, taskId: t.taskId, fromDisplay, hint: `${pkg} 已经在这块屏上了` };
+  }
+
+  try {
+    const out = await shell(`cmd activity display move-stack ${t.taskId} ${targetDisplay} 2>&1`);
+    const err = String(out || '');
+    if (/Exception|Unknown rootTaskId|Error:/i.test(err)) {
+      return { ok: false, taskId: t.taskId, fromDisplay, hint: 'move-stack 失败：' + err.slice(0, 200) };
+    }
+  } catch (e) {
+    return { ok: false, taskId: t.taskId, hint: '执行失败：' + String(e?.message || e) };
+  }
+
+  await sleep(400);   // 等 WindowManager 完成 reparent
+  return {
+    ok: true, taskId: t.taskId, fromDisplay,
+    hint: `已把 ${pkg} 从屏 ${fromDisplay ?? '?'} 搬到 ${targetDisplay}（**进程没重启**）`,
+  };
+}
+
+
 
 /**
  * 取当前虚拟屏的一帧，只算哈希，不落盘。

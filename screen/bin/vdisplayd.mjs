@@ -527,6 +527,27 @@ const ACTIONS = {
     const T = await import('../src/tools.js');
     return T.input({ ...args, kind });   // kind 放最后，保证不被 args 覆盖
   },
+
+  /** **把 App 的任务搬到指定屏，不重启进程**（2026-12-01 加）。
+   *
+   * 用户实测：`am start --display N` 会把 App 重启（游戏状态全丢）。
+   * `move-stack` 只搬 task，实测 B站 PID 不变、视频继续播。
+   */
+  async moveTask(args) {
+    const pkg = String(args?.pkg || '').trim();
+    if (!/^[a-z][\w.]*$/i.test(pkg)) return { ok: false, hint: 'pkg 看起来不是合法包名' };
+    /* **0 是主屏，不能当 falsy 拒绝**（displayId=0 合法） */
+    const raw = args?.displayId;
+    if (raw === undefined || raw === null || raw === '') {
+      return { ok: false, hint: '要给 displayId（0 = 主屏）' };
+    }
+    const disp = Number(raw);
+    if (!Number.isFinite(disp) || disp < 0) {
+      return { ok: false, hint: 'displayId 要是非负整数（0 = 主屏）' };
+    }
+    return vd.moveTaskToDisplay(pkg, disp);
+  },
+
 };
 
 function send(res, code, obj) {
@@ -933,13 +954,23 @@ function startIdleWatch() {
       if (up) {
         streamFailStreak = 0;
       } else if (streamFailStreak >= 3) {
-        console.error('[vdisplayd] 推流连续 3 次拉不起来（port ' + port + '），停止重试');
-
-        /* **放弃重试时必须让用户看见。**
-         * 产品意图要求「状态能看出」。原来这里只写 stderr 就完事，
-         * 用户和 AI 都不知道推流已经断了（截图还走 screencap，看起来一切正常）。
-         * 写进 opmode 的第二段（操作方式），浮窗会显示出来。 */
-        try { vd.markOpMode("?|推流中断|" + (st.displayId || "-")); } catch { /* ignore */ }
+        /* **不再永久放弃，改成降频重试**（2026-11-30 修）。
+         *
+         * 原来的行为：连续 3 次（30 秒）探不到推流就只写日志 + 显示
+         * 「推流中断」，**再也不重试** —— 推流挂了就永久挂了，
+         * 用户看到浮窗一直转圈，只能手动重启或关掉。
+         *
+         * 现在的行为：继续重试，但降频到每 30 秒一次（用 tickNo 取模），
+         * 避免每 10 秒都起一次 framesrv 把 CPU 烧掉。
+         *
+         * 同时仍然显示「推流中断」，让用户知道当前状态。
+         */
+        try { vd.markOpMode("?|推流中断·重试中|" + (st.displayId || "-")); } catch { /* ignore */ }
+      
+        /* 降频：每 3 个 tick（约 30 秒）才真试一次 */
+        if (tickNo % 3 !== 0) return;
+        console.error('[vdisplayd] 推流连续 ' + streamFailStreak + ' 次拉不起来，降频重试（port ' + port + '）');
+      
       } else {
         /* **启动宽限期：刚起过推流就别急着判死。**
          *
