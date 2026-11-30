@@ -117,7 +117,8 @@ export async function create(o = {}) {
  * 切换当前活动屏。之后所有 vd.* 调用都作用在它上面。
  * @returns {{ok:boolean, hint?:string, displayId?:number}}
  */
-export function use(screenId) {
+export function use(a) {
+  const screenId = (typeof a === "string") ? a : String(a?.screenId || a?.screen || "").trim();
   const s = screens.get(screenId);
   if (!s) {
     return {
@@ -134,7 +135,10 @@ export function use(screenId) {
  *
  * 注意：**必须先把活动上下文切到它**，因为 vd.stop() 操作的是当前 state。
  */
-export async function destroy(screenId, o = {}) {
+/** **destroy / use 也从工具层调，签名要接受对象**（2026-11-30）。 */
+export async function destroy(a = {}, oo = {}) {
+  const screenId = (typeof a === "string") ? a : String(a.screenId || a.screen || "").trim();
+  const o = (typeof a === "string") ? oo : a;
   const s = screens.get(screenId);
   if (!s) return { ok: false, hint: `没有这块屏「${screenId}」` };
 
@@ -270,6 +274,90 @@ export function info() {
       }),
   };
 }
+
+/**
+ * **接管一块屏**（2026-11-30 加）。
+ *
+ * 用户的场景：「如果是僵尸屏太久没动也可以选择清理或者接管」。
+ *
+ * 规则：
+ *   · `active`（60 秒内动过）→ 拒绝，除非显式 `force: true`
+ *   · `idle`（1-10 分钟）→ 允许，但要 `force: true`（等于确认「我知道它在被用」）
+ *   · `stale`（超过 10 分钟）→ 直接允许
+ *
+ * **为什么 active 默认拒绝**：别的 AI 可能正在操作，
+ * 你抢过来会让它的点击落到你的屏上 —— 这正是要避免的。
+ *
+ * @param {string} screenId
+ * @param {object} [o]
+ * @param {string} [o.owner]  新主人（来自 __clientId）
+ * @param {boolean} [o.force] 跳过 active 检查
+ */
+export function claim(a = {}) {
+  const screenId = String(a.screenId || a.screen || "").trim();
+  const o = a;
+  const s = screens.get(screenId);
+  if (!s) {
+    return { ok: false, hint: `没有这块屏「${screenId}」。现有的：${[...screens.keys()].join(', ') || '（空）'}` };
+  }
+
+  const idle = Math.round((Date.now() - (s.lastOpAt || s.createdAt)) / 1000);
+  const st = idle < 60 ? 'active' : (idle < 600 ? 'idle' : 'stale');
+  const prevOwner = s.owner || 'unknown';
+
+  if (st === 'active' && o.force !== true) {
+    return {
+      ok: false,
+      state: st,
+      idleSec: idle,
+      owner: prevOwner,
+      hint: `${screenId} 正在被 ${prevOwner} 使用（${idle} 秒前还在操作）。`
+        + '\n如果确定要接管，传 force:true。但**先确认对方不是在跑任务** —— '
+        + '你抢过来会让它的操作落到你的屏上。',
+    };
+  }
+  if (st === 'idle' && o.force !== true) {
+    return {
+      ok: false,
+      state: st,
+      idleSec: idle,
+      owner: prevOwner,
+      hint: `${screenId} 属于 ${prevOwner}，已经 ${idle} 秒没动了（可能是暂时离开）。`
+        + '\n要接管就传 force:true；要清理就用 screen_close。',
+    };
+  }
+
+  s.owner = String(o.owner || o.__clientId || 'unknown').slice(0, 24);
+  s.lastOpAt = Date.now();
+  return {
+    ok: true,
+    screenId,
+    displayId: s.displayId,
+    prevOwner,
+    state: st,
+    idleSec: idle,
+    hint: `已接管 ${screenId}（原主人 ${prevOwner}，闲置 ${idle} 秒）`,
+  };
+}
+
+/**
+ * **主动释放一块屏**（2026-11-30 加）。
+ *
+ * 让别的 AI 知道「我用完了」。
+ * 不销毁 —— 销毁用 `destroy`。
+ */
+export function release(a = {}) {
+  const screenId = String(a.screenId || a.screen || "").trim();
+  const o = a;
+  const s = screens.get(screenId);
+  if (!s) return { ok: false, hint: `没有这块屏「${screenId}」` };
+  const prev = s.owner;
+  s.owner = null;
+  /* **时间往前拨，让它立刻可被接管。** */
+  s.lastOpAt = Date.now() - 601 * 1000;
+  return { ok: true, screenId, prevOwner: prev, hint: `已释放 ${screenId}（现在可被任何人接管）` };
+}
+
 
 /** 销毁全部（daemon 退出时用） */
 export async function destroyAll() {

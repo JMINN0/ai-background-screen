@@ -883,6 +883,60 @@ export function findTextSpec() {
  * 用户实测：AI 在计算器上连续点错两次，因为它得自己把像素换算成 nx/ny。
  * 这个工具完全绕开坐标 —— 给个 ID 就行。
  */
+/** **接管一块屏**（2026-11-30 加）。 */
+export function screenClaimSpec() {
+  const out = () => ({ type: 'object', additionalProperties: true,
+    properties: { ok: { type: 'boolean' }, text: { type: 'string' },
+      state: { type: 'string' }, hint: { type: 'string' } } });
+  return {
+    name: 'screen_claim',
+    description: [
+      '**接管一块别的 AI 正在用（或刚用过）的屏。**',
+      '',
+      '`screen_pool` 会告诉你每块屏的 `state`：',
+      '· `active` —— 60 秒内有人在操作，**默认拒绝接管**',
+      '· `idle`   —— 1-10 分钟没动，要 `force:true` 才接管',
+      '· `stale`  —— 超过 10 分钟没动，**直接可以接管**',
+      '',
+      '**什么时候用**：另一块屏的主人早就不在了，你不想重开一块。',
+      '',
+      '**什么时候别用**：对方还在跑任务。你抢过来会让它的点击',
+      '落到你的屏上 —— 双方都不会收到提示。',
+    ].join('\n'),
+    parameters: {
+      type: 'object', additionalProperties: true, required: ['screenId'],
+      properties: {
+        screenId: { type: 'string', description: '要接管的屏，比如 "sd-2"' },
+        force: { type: 'boolean', description: 'true = 即使对方正在用也接管（危险，先确认）' },
+        intent: { type: 'string', enum: ['read', 'write', 'pay', 'login', 'face'] },
+      },
+    },
+    output: out(),
+  };
+}
+
+/** **主动释放一块屏**（2026-11-30 加）。 */
+export function screenReleaseSpec() {
+  const out = () => ({ type: 'object', additionalProperties: true,
+    properties: { ok: { type: 'boolean' }, text: { type: 'string' } } });
+  return {
+    name: 'screen_release',
+    description: [
+      '**告诉别的 AI「这块屏我不用了」。**',
+      '',
+      '释放后别人可以立刻接管（不用等 10 分钟超时）。',
+      '**不销毁屏** —— 那用 `screen_close`。',
+      '',
+      '你干完活但想留着屏给别的时候用，就调这个。',
+    ].join('\n'),
+    parameters: {
+      type: 'object', additionalProperties: true, required: ['screenId'],
+      properties: { screenId: { type: 'string', description: '要释放的屏' } },
+    },
+    output: out(),
+  };
+}
+
 export function tapIdSpec() {
   const out = () => ({
     type: 'object',
