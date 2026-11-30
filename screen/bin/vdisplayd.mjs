@@ -406,11 +406,33 @@ const ACTIONS = {
         vdisplay_window: 'windowState',
         vdisplay_return: 'returnToMain',
         vdisplay_ui: 'ui',
+        /* **多屏池的工具名和 pool.js 导出对不上**（2026-11-30 修）。
+         * `screen_pool` 自动推导成 `pool`，但 pool.js 里叫 `info`。
+         * `screen_new` → `create`，`screen_use` → `use`，同理。
+         */
+        screen_pool: 'info',
+        screen_new: 'create',
+        screen_use: 'use',
+        screen_close: 'destroy',
+        screen_pool_list: 'list',
     };
     const bare = tool.replace(/^vdisplay_|^screen_/, '');
     const guess = bare.split('_').map((x, i) => (i === 0 ? x : x[0].toUpperCase() + x.slice(1))).join('');
     const fnName = MAP[tool] || guess;
-    const fn = T[fnName];
+    /* **先查 tools.js，再查 pool.js**（2026-11-30 修）。
+     *
+     * `screen_pool` 猜出的函数名是 `pool`，但 tools.js 里没有它 ——
+     * 实现在 pool.js 里。原来只查 T（tools.js），于是这个工具
+     * 永远返回「没有可执行实现」。
+     *
+     * 现在：T 里找不到就试 pool。
+     */
+    const fn = (typeof T[fnName] === 'function')
+      ? T[fnName]
+      : (await (async () => {
+          const P = await import('../src/pool.js');
+          return typeof P[fnName] === 'function' ? P[fnName] : null;
+        })());
     if (typeof fn !== 'function') return { hint: `工具「${tool}」没有可执行实现（找不到 ${fnName}）` };
 
     // ③ 执行。tools.js 的函数普遍返回 {text} 或 {ok,text}
@@ -522,6 +544,21 @@ async function handle(req, res) {
   let payload;
   try { payload = JSON.parse(raw || '{}'); } catch { return send(res, 400, { error: 'body 不是合法 JSON' }); }
 
+  /* **把客户端身份注入 args**（2026-11-30）。
+   *
+   * MCP server 每个进程一个 UUID（见 mcp-server.mjs 的 CLIENT_ID），
+   * 通过 `x-client-id` header 传过来。这里塞进 args.__clientId，
+   * 让 tools / pool / lease 都能拿到「这次请求是谁发的」。
+   *
+   * 不传的客户端（比如 CLI 直连）就标成 `cli`。
+   */
+  const _cid = String(req.headers['x-client-id'] || 'cli').slice(0, 24);
+  if (payload.args && typeof payload.args === 'object') {
+    payload.args.__clientId = _cid;
+  } else {
+    payload.args = { __clientId: _cid };
+  }
+  
   const fn = ACTIONS[payload.action];
   if (!fn) {
     return send(res, 400, { error: `不认识的 action「${payload.action}」`, available: Object.keys(ACTIONS) });
@@ -603,7 +640,7 @@ async function handle(req, res) {
     }
 }
 
-async function shutdown(reason) {
+async function shutdown(reason, { keepScreens = false } = {}) {
   /*
    * **退出前把所有东西收干净。**
    *
@@ -636,7 +673,19 @@ async function shutdown(reason) {
     await st.stop();
   } catch { /* ignore */ }
 
-  // ④ 销毁池里所有屏
+  /* **空闲退出时不销毁屏**（2026-11-30 用户需求）。
+   *
+   * 用户的场景：「AI 建了屏，去吃午饭，回来发现屏没了」。
+   * 原来 daemon 空闲 10 分钟就 `pool.destroyAll()`，
+   * 把别人正在用的屏一起销毁 —— 这是最隐蔽的「误清」。
+   *
+   * 现在：空闲退出保留屏（状态文件里有 displayId/sfId/scid，
+   * 下次启动能接管）；只有收到 SIGTERM/SIGINT 才真销毁。
+   *
+   * 代价：daemon 自杀后屏还在，需要有人（下一个 daemon 或用户）
+   * 决定要不要留。这比「一声不响把它清了」好。
+   */
+  if (!keepScreens) {
   try {
     const pool = await import('../src/pool.js');
     await pool.destroyAll();
@@ -649,6 +698,7 @@ async function shutdown(reason) {
   // 这里同步再兜一次，保证全局属性不留残。
   try { vd.restoreHwcSync(); } catch { /* ignore */ }
   await clearState();
+  }
   if (server) { try { server.close(); } catch { /* ignore */ } }
   process.exit(0);
 }
@@ -711,7 +761,7 @@ function startIdleWatch() {
           try { await vd.markLost(); } catch { /* 尽力而为 */ }
         }
         if (Date.now() - lastActive >= IDLE_EXIT_MS) {
-          await shutdown('idle');
+          await shutdown('idle', { keepScreens: true });
           return;
         }
         streamFailStreak = 0;

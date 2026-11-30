@@ -2966,6 +2966,20 @@ function _willWait(ta, level) {
   } catch { return false; }
 }
 
+  /* **告诉外界「这块屏刚被操作过」**（2026-11-30）。
+   *
+   * pool 用 lastOpAt 判断「多久没动」，
+   * 别的 AI 靠它区分「活跃的屏」和「僵尸屏」。
+   *
+   * 用全局钩子而不是直接 import pool —— vd.js 是底层，
+   * import pool 会形成循环依赖（pool 已经 import vd）。
+   */
+  try {
+    if (typeof globalThis.__vdOnOp === 'function') {
+      globalThis.__vdOnOp({ displayId: state.displayId, kind, at: Date.now() });
+    }
+  } catch { /* 钩子出错不影响注入 */ }
+  
 export async function input(kind, a = {}) {
   /* 先按「注入」写；tap / swipe 真正要等的时候，下面会先切成「等待·」再切回「注入·」。 */
   try { _riskCache.op = '注入·' + kind; _riskCache.at = 0; syncRiskLevel(); } catch { /* 不影响操作 */ }

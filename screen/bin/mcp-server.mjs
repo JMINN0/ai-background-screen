@@ -151,6 +151,22 @@ async function daemonPort() {
 }
 
 /** 调 daemon 的 /cmd */
+/* **每个 MCP server 进程一个身份**（2026-11-30）。
+ *
+ * 为什么要这个：daemon 是单进程，所有 AI 共用它。
+ * 原来 `owner` 默认值写死成 `'this-session'` 或 `'unknown'`，
+ * 于是**每个 AI 的身份都相同** —— B 去 claim 会走 `reused:true`
+ * 静默拿到 A 的租约，租约形同虚设。
+ *
+ * 现在：每个 MCP server 进程启动时生成一个 UUID，
+ * 每次请求都带上。不同客户端 = 不同的 MCP server 进程 = 不同身份。
+ *
+ * **为什么用 UUID 而不是 pid**：pid 会被复用，且用户看不懂。
+ * UUID 至少能在日志里区分「是同一个客户端吗」。
+ */
+const CLIENT_ID = (await import('node:crypto')).randomUUID().slice(0, 8);
+
+
 async function callDaemon(action, args) {
   const port = await daemonPort();
   if (!port) return { ok: false, hint: 'daemon 没在跑。先在设备上执行一次 `vdisplay start` 或 `vdisplay status` 把它拉起来。' };
@@ -158,7 +174,7 @@ async function callDaemon(action, args) {
     const fetch = globalThis.fetch;
     const r = await fetch(`http://127.0.0.1:${port}/cmd`, {
       method: 'POST',
-      headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/json', 'x-client-id': CLIENT_ID },
       body: JSON.stringify({ action, args: args || {} }),
       signal: AbortSignal.timeout(120000),
     });

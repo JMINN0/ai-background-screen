@@ -40,6 +40,24 @@ let nextDpiOffset = 0;
 
 const BASE_DPI = 320;
 
+/* **接住 vd 的操作通知，更新 lastOpAt**（2026-11-30）。
+ *
+ * vd.js 是底层，不能反过来 import pool（循环依赖），
+ * 所以用全局钩子的方式：vd 每次 input 都调它，
+ * 我们按 displayId 找回是哪块屏、更新最后操作时间。
+ *
+ * 这是「别的 AI 知道刚才有人在操作」的数据来源。
+ */
+globalThis.__vdOnOp = ({ displayId } = {}) => {
+  if (!displayId) return;
+  for (const [, s] of screens) {
+    if (String(s.displayId) === String(displayId)) {
+      s.lastOpAt = Date.now();
+      return;
+    }
+  }
+};
+
 /**
  * 建一块新屏。
  *
@@ -81,6 +99,15 @@ export async function create(o = {}) {
     displayId: r.displayId,
     sfId: r.sfId,
     createdAt: Date.now(),
+    /* **谁建的、最后谁动过**（2026-11-30 多 AI 隔离）。
+     *
+     * 用户的场景：「不同 AI 对话互相要知道有 AI 现在或刚才在操作虚拟屏」。
+     * 没这个信息，B 看到闲置的屏只会当僵尸。
+     *
+     * owner 来自 MCP server 的 UUID（daemon 注入 args.__clientId）。
+     */
+    owner: String(o.owner || o.__clientId || 'unknown').slice(0, 24),
+    lastOpAt: Date.now(),
   });
 
   return { ok: true, screenId, displayId: r.displayId, dpi, requestedDpi: dpi };
@@ -180,6 +207,10 @@ export async function list() {
       dpiCanary: s.dpi,
       alive,
       ageSec: Math.round((Date.now() - s.createdAt) / 1000),
+      /* **谁在用、多久没动了** —— 「互相知道」的关键 */
+      owner: s.owner || null,
+      lastOpAt: s.lastOpAt || s.createdAt,
+      idleSec: Math.round((Date.now() - (s.lastOpAt || s.createdAt)) / 1000),
     });
   }
   } finally {
@@ -212,11 +243,31 @@ export function info() {
   return {
     count: screens.size,
     active: activeId,
-    screens: [...screens.entries()].map(([id, s]) => ({
-      screenId: id,
-      displayId: s.displayId,
-      dpi: s.dpi,
-    })),
+      screens: [...screens.entries()].map(([id, s]) => {
+        /* **判定这块屏是「有人在用」还是「僵尸」**（2026-11-30）。
+         *
+         * 用户需求：「不同 AI 对话互相要知道有 AI 现在或刚才在操作虚拟屏，
+         * 并不是僵尸屏不需要清理，但如果是僵尸屏太久没动也可以选择清理或接管」。
+         *
+         * 三个状态：
+         *   active —— 60 秒内有人操作过，**绝对不能动**
+         *   idle   —— 60 秒到 10 分钟，可以用但应先问
+         *   stale  —— 超过 10 分钟，可以清理或接管
+         *
+         * 阈值依据：L3 风控一次操作最长等 9 秒，60 秒够覆盖；
+         * 10 分钟和 daemon 的空闲退出阈值一致。
+         */
+        const _idle = Math.round((Date.now() - (s.lastOpAt || s.createdAt)) / 1000);
+        const st = _idle < 60 ? 'active' : (_idle < 600 ? 'idle' : 'stale');
+        return {
+          screenId: id,
+          displayId: s.displayId,
+          dpi: s.dpi,
+          owner: s.owner || null,
+          idleSec: _idle,
+          state: st,
+        };
+      }),
   };
 }
 
