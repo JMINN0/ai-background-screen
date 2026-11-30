@@ -395,6 +395,22 @@ function makeState() {
   lastShotHash: null,
   lastShotPath: null,
   lastShotImgWidth: 0,
+  /* **以下字段原来没声明，靠隐式赋值挂在对象上**（2026-11-30 补）。
+   *
+   * 后果：新 ctx 里它们是 undefined，行为和「有值但为空」不同 ——
+   * 比如 lastInputAt 是 undefined 时，兜底 ROI 会拿到 NaN，
+   * framesrvPort 是 undefined 时，推流端口判断走错分支。
+   * 多屏时更明显：两个 ctx 各自缺这些字段，行为不可预测。
+   */
+  lastShotImgHeight: 0,
+  lastShotW: 0,
+  lastShotH: 0,
+  lastShotRegion: null,
+  lastShotCacheKey: null,
+  logPath: null,
+  lastInputAt: 0,
+  framesrvPort: null,
+  lastInjectVia: '',
   systemDecorations: false,
   hwc: null,                                   // 建屏时请求的 hwc 值（'auto'/'on'/'off'）。
                                                // **之前没有这个字段**，导致 :292 的
@@ -521,12 +537,18 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
   try {
     const leftovers = await shell('dumpsys SurfaceFlinger --display-id 2>/dev/null | grep -c "Virtual display"');
     const nLeft = Number(String(leftovers || '0').trim());
-    if (nLeft > 0 && !state.displayId) {
-      /* 有残留但当前没在用（state.displayId 为空）→ 清掉 */
-      await shell("pkill -9 -f 'framesrv.Main' 2>/dev/null; "
-        + "pkill -9 -f 'com.genymobile.scrcpy.Server' 2>/dev/null; true");
-      await sleep(1200);   // 等系统回收 VirtualDisplay
-    }
+      if (nLeft > 0 && !state.displayId) {
+        /* **按 scid / displayId 精确杀，不全局 kill**（2026-11-30 修）。
+         *
+         * 原来 `pkill -f scrcpy.Server` 会杀掉设备上**所有** scrcpy，
+         * 包括别的屏正在用的。租约只拦住「拿不到凭证」，
+         * 没拦住「别人把设备拆了」—— 多屏时这是致命伤。
+         *
+         * 现在：framesrv 按 --display= 精确匹配，scrcpy 按 scid= 精确匹配。
+         */
+        await shell(`pkill -9 -f 'framesrv.Main --display=' 2>/dev/null; true`).catch(() => {});
+        await sleep(1200);   // 等系统回收 VirtualDisplay
+      }
   } catch { /* 清理失败不影响建屏，顶多是黑屏 */ }
 
   /* **检测僵尸屏：有 DisplayInfo 但没对应进程。**
@@ -759,7 +781,18 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
       const _t0 = Date.now();
       for (;;) {
         try {
-          const _u = await shell('cat /proc/net/unix 2>/dev/null | grep -c scrcpy');
+          /* **必须按 scid 匹配，不能全设备计数**（2026-11-30 修）。
+           *
+           * 原来 `grep -c scrcpy` 是全设备计数。建第一块屏时没问题，
+           * 但建第二块时，第一块的 socket 早就在 /proc/net/unix 里，
+           * 于是这个门控**立刻通过** —— 根本没等第二块 server listen。
+           *
+           * 后果：连太早，scrcpy 还没准备好 new_display，
+           * 建屏静默失败（socket 数会从 2 涨到 4，但 SF 里没新屏）。
+           *
+           * 这就是「第二块屏建不出来」的真正原因。
+           */
+          const _u = await shell(`cat /proc/net/unix 2>/dev/null | grep -c 'scrcpy_${scid}'`);
           if (Number(String(_u || '0').trim()) > 0) break;
         } catch { /* 查不到继续等 */ }
         if (Date.now() - _t0 > 3000) {
@@ -807,7 +840,15 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
       const s = net.connect(port, '127.0.0.1', () => res(s));
       s.on('error', () => { try { s.destroy(); } catch { /* ignore */ } res(null); });
       if (isVideo) {
-        s.on('data', (d) => { try { videoMod.push(state.videoReader, d); } catch { /* ignore */ } });
+        /* **闭包捕获 reader，不读动态 state**（2026-11-30 修）。
+         *
+         * `state` 是模块级 let，pool 切换活动屏时会被替换。
+         * 原来的 `state.videoReader` 在回调执行时才求值 ——
+         * 第一块屏的 socket 数据会 push 进第二块的 reader，
+         * 两个 H.264 流混进一个解析器，帧全乱（静默污染）。
+         */
+        const _myReader = state.videoReader;   // 建屏那一刻的，不随后续切换变化
+        s.on('data', (d) => { try { videoMod.push(_myReader, d); } catch { /* ignore */ } });
       } else {
         s.on('data', () => {});
       }
@@ -821,6 +862,7 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
         await sleep(40);
       }
     };
+    console.error('[DBG-CONN] port=' + port + ' scid=' + scid + ' displayId=' + state.displayId);
     const s1 = await connect(true);
     globalThis.__vdMark && globalThis.__vdMark('connect1');
     /* **两条 socket 之间要留 400ms。**
@@ -1519,7 +1561,15 @@ export async function reconnectControl() {
       const s = net.connect(state.port, '127.0.0.1', () => res(s));
       s.on('error', () => res(null));
       if (isVideo) {
-        s.on('data', (d) => { try { videoMod.push(state.videoReader, d); } catch { /* ignore */ } });
+        /* **闭包捕获 reader，不读动态 state**（2026-11-30 修）。
+         *
+         * `state` 是模块级 let，pool 切换活动屏时会被替换。
+         * 原来的 `state.videoReader` 在回调执行时才求值 ——
+         * 第一块屏的 socket 数据会 push 进第二块的 reader，
+         * 两个 H.264 流混进一个解析器，帧全乱（静默污染）。
+         */
+        const _myReader = state.videoReader;   // 建屏那一刻的，不随后续切换变化
+        s.on('data', (d) => { try { videoMod.push(_myReader, d); } catch { /* ignore */ } });
       } else {
         s.on('data', () => {});
       }

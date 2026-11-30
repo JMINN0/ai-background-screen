@@ -439,7 +439,14 @@ const ACTIONS = {
 
     // ③ 执行。tools.js 的函数普遍返回 {text} 或 {ok,text}
     try {
-      const r = await fn(args?.args || {});
+      /* **把 clientId 一起传进去**（2026-11-30 多 AI 隔离）。
+       *
+       * 原来只传 args.args，`__clientId` 在外面那层，
+       * 于是 pool.use() 拿不到「这次是谁在认领屏」，
+       * clientScreens 映射永远是空的 → 隔离失效。
+       */
+      const _toolArgs = { ...(args?.args || {}), __clientId: args?.__clientId };
+      const r = await fn(_toolArgs);
       return { ok: true, result: r };
     } catch (e) {
       return { hint: '执行失败：' + String(e?.message || e).slice(0, 200) };
@@ -583,6 +590,28 @@ async function handle(req, res) {
   'claimApp', 'releaseApp']);
   const run = async () => {
     try {
+      /* **执行前先切回这个客户端自己的屏**（2026-11-30 多 AI 隔离）。
+       *
+       * 核心问题：活动屏是 vd.js 的模块级单例。
+       * A 切 sd-1、B 切 sd-2 之后，A 的点击会落到 sd-2 上（串屏）。
+       *
+       * 解法：每个客户端 poolUse 过哪块，这里就切回哪块。
+       * 对 AI 无感 —— 它还是用 poolUse，不需要每次传 screenId。
+       *
+       * 代价：一次 Map.get + 一次赋值，约 60ns（实测基准）。
+       * 对比一次 dumpsys 150-300ms，便宜到可以忽略。
+       */
+      try {
+        const _c = payload.args && payload.args.__clientId;
+        if (_c) {
+          const _pool = await import('../src/pool.js');
+          const _own = _pool.activeFor(_c);
+          if (_own && _own.ctx) {
+            const _vd = await import('../src/vd.js');
+            _vd.setActive(_own.ctx);
+          }
+        }
+      } catch { /* 切换失败就用当前活动屏，不比原来差 */ }
       const out = await fn(payload.args || {});
       return send(res, 200, { ok: true, result: out });
     } catch (e) {

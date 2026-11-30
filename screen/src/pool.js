@@ -38,6 +38,25 @@ let nextId = 1;
 /** dpi 金丝雀的下一个偏移。320 是基础值，每块屏 +1。 */
 let nextDpiOffset = 0;
 
+/** **每个客户端最后一次用的屏**（2026-11-30 多 AI 隔离）。
+ *
+ * 核心问题：活动屏是 `vd.js` 的模块级单例。
+ * A 调 poolUse(sd-1)、B 调 poolUse(sd-2)，A 再操作就落到 sd-2 上。
+ *
+ * 解法：记住每个 clientId 用的是哪块，每次请求进来先切回去。
+ * 这是「无感」的 —— AI 还是用 poolUse，不需要每次传 screenId。
+ */
+const clientScreens = new Map();   // clientId -> screenId
+
+/** 这个客户端最后用的是哪块屏（daemon 每次请求前调）。 */
+export function activeFor(clientId) {
+  const id = clientScreens.get(String(clientId || 'cli'));
+  if (!id) return null;
+  const s = screens.get(id);
+  return s || null;
+}
+
+
 const BASE_DPI = 320;
 
 /* **接住 vd 的操作通知，更新 lastOpAt**（2026-11-30）。
@@ -127,6 +146,14 @@ export function use(a) {
     };
   }
   vd.setActive(s.ctx);
+  /* **记住这个客户端用的是哪块**（多 AI 隔离） */
+  /* **记住这个客户端用的是哪块**（2026-11-30 多 AI 隔离）。
+   * 从 a 里取 clientId（daemon 注入的 args.__clientId）。
+   * 下次这个客户端发请求时，daemon 会先切回这块屏。
+   */
+  if (typeof a === 'object' && a && a.__clientId) {
+    clientScreens.set(String(a.__clientId), screenId);
+  }
   return { ok: true, displayId: s.displayId };
 }
 
