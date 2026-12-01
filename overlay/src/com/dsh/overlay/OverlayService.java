@@ -1922,7 +1922,7 @@ int dx = (int)(e.getRawX() - downX);
                      * 没有一项检查「窗口还在不在」—— 被藏掉就永远不回来。
                      */
                     try {
-                        if (root != null && root.getWindowToken() == null) {
+                        if (root != null && (root.getWindowToken() == null || root.getWindowVisibility() != View.VISIBLE)) {
                             try { wm.removeView(root); } catch (Throwable t) { }
                             if (lp != null) { try { wm.addView(root, lp); } catch (Throwable t) { } }
                         }

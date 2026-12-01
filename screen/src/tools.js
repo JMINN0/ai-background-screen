@@ -1703,8 +1703,14 @@ export async function verifyOverlayVisible(port) {
     if (w0 > 0 && w0 <= collapsedW + Math.round(8 * density)) {
       return {
         ok: true, state: 'collapsed',
-        evidence: '窗口存在但已收起（' + posStr + '，约 36dp）',
-        hint: '是最小化了，不是没建。点一下它展开。',
+        /* **文案要说清楚「它在哪、多大、怎么展开」**（2026-12-01 改）。
+         * 用户实测反馈「操作时怎么没看到浮窗」—— 它在，只是收起了，
+         * 而且只有屏幕宽的 4%，很容易被忽略。
+         */
+        evidence: '窗口存在但**已收起**（' + posStr
+          + '，缩略图约 ' + Math.round(117 / density) + 'dp 宽）',
+        hint: '这是正常的收起状态，不是没建。**在屏幕上点它一下就会展开**。',
+
       };
     }
 
