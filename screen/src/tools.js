@@ -85,12 +85,17 @@ async function _start(args) {
   // HWC 状态以真实属性为准（复用分支以前不返回 hwc，开着 HWC 的屏会被报成「会黑屏」）。
   // 配置和请求不一致必须说出来：复用一块活着的屏时不会按新配置重建，
   // 以前悄悄返回「已就绪」，调用方以为拿到了横屏/带装饰的屏，实际还是旧的。
-  const parts = [
-    `虚拟屏已就绪：displayId=${r.displayId}，SurfaceFlinger id=${r.sfId || '(未取到)'}`,
-    `能托管 App：${r.canHost ? '是 ✅' : '否（缺 OWN_CONTENT_ONLY 或 OWN_FOCUS）'}`,
-    `硬件合成（HWC）：${r.hwc ? '已开启 ✅ 3D 游戏可正常渲染' : '未开启（3D 游戏会黑屏，轻量 App 正常）'}`,
-    `标志位：${r.flags || '(无)'}`,
-  ];
+  /* **输出分两层**（2026-12-01 改，子代理反馈「不知道第一眼看哪行」）。
+   *
+   * 第一行只放结论；异常项才展开；排查用的细节压到最后。
+   */
+  const parts = [`✅ 虚拟屏就绪，displayId=${r.displayId}`];
+  if (r.canHost === false) {
+    parts.push('⚠️ 这块屏不能托管 App（缺 OWN_CONTENT_ONLY/OWN_FOCUS）—— 建屏参数可能不对');
+  }
+  if (r.hwc === false) {
+    parts.push('ℹ️ 硬件合成未开启：3D 游戏会黑屏，轻量 App 正常');
+  }
   if (r.configMismatch) {
     parts.push(`⚠️ 复用了已有的屏，配置和这次请求不一致：${r.configMismatch}。`
       + '要按新配置建屏，请先 vdisplay_stop 再 vdisplay_start。');
@@ -602,8 +607,23 @@ export async function selfCheck(args = {}) {
     }
   } catch { /* 不是 JSON 就交给下一行走失败 */ }
   const streamOk = /"running"\s*:\s*true/.test(statusText) && rightDisplay;
-  push('推流在监听', streamOk,
-    'port=' + port + (rightDisplay ? '' : ' ⚠️这个端口属于别的屏！') + ' ' + statusText.slice(0, 70));
+    /* **别把 JSON 截一半给读者**（2026-12-01 改）。
+     * 原来 `statusText.slice(0, 70)` 输出成
+     * `{"running":true,...,"width":400,"src` 这种断在半截的样子，
+     * 子代理反馈「后面没了，不知道是不是出错」。
+     * 改成只取需要看的字段。
+     */
+    let streamFacts = '';
+    try {
+      const sj = JSON.parse(statusText);
+      const bits = [];
+      if (sj.frames != null) bits.push(sj.frames + ' 帧');
+      if (sj.fps != null) bits.push(sj.fps + ' fps');
+      if (sj.displayId != null) bits.push('displayId=' + sj.displayId);
+      streamFacts = bits.length ? '（' + bits.join('，') + '）' : '';
+    } catch { /* 不是 JSON 就不展开 */ }
+    push('推流在监听', streamOk,
+      'port=' + port + streamFacts + (rightDisplay ? '' : ' ⚠️这个端口属于别的屏！'));
 
   // ③ 帧能取到且是合法 JPEG
   let jpgLen = 0;
@@ -662,8 +682,11 @@ export async function selfCheck(args = {}) {
     const okContrast = contrast >= 0 ? contrast > 6 : true;   // 算不出标准差就不卡这一条
     const why = !okBright ? '太暗（可能是黑屏）'
       : (!okContrast ? '几乎没有对比（全白/纯色页，可能是崩溃或错误页）' : '');
+    /* **证据里要带及格线**（2026-12-01 改，子代理反馈「只给数字，我不知道算不算及格」）。
+     * 之前只写「平均亮度=24 标准差=22」，读者无法判断 24 是高还是低。
+     */
     push('画面有内容', okBright && okContrast,
-      '平均亮度=' + bright + ' 标准差=' + (contrast >= 0 ? contrast : '未测') + (why ? ' ⚠️' + why : ''));
+      '平均亮度=' + bright + '(需>8) 标准差=' + (contrast >= 0 ? contrast + '(需>6)' : '未测') + (why ? ' ⚠️' + why : ''));
   } else {
     pushUnmeasured('画面有内容', '无法解码这一帧（PIL/curl 失败或超时）');
   }
@@ -723,7 +746,7 @@ export async function selfCheck(args = {}) {
         if (overlapW < 40 || overlapH < 40) continue;
       }
       winVisible = true;
-      winEvidence = '窗口数=' + winCount + '，位置(' + l + ',' + t + ') 尺寸' + w + 'x' + h;
+      winEvidence = '窗口数=' + winCount + '，位置(' + l + ',' + t + ') px，尺寸' + w + 'x' + h;
       break;
     }
     if (!winEvidence) winEvidence = '窗口数=' + winCount + '，但没解析到可见的窗口位置';
@@ -747,8 +770,13 @@ export async function selfCheck(args = {}) {
         { timeout: 8000 }).catch(() => ({ stdout: '' }));
       focus = String(r.stdout || '').trim();
     } catch { /* 查不到当失败 */ }
-    push('画面是预期的 App', focus.includes(String(args.expectPkg)),
-      '前台=' + (focus || '(空)') + ' 期望=' + args.expectPkg);
+      /* **证据只给包名，不给原始 dumpsys 行**（2026-12-01 改）。
+       * 原来输出 `前台=mCurrentFocus=Window{bc8ffc5 u0 com.android.settings/
+       * com.android.settings.Settings` 这种截断的原始行，看不出来对不对。
+       */
+      const _focused = (focus.match(/\s([a-zA-Z][\w.]*)\//) || [])[1] || '(没解析出来)';
+      push('画面是预期的 App', focus.includes(String(args.expectPkg)),
+        '前台=' + _focused + ' 期望=' + args.expectPkg);
   }
 
   const unmeasured = checks.filter(c => c.unmeasured).length;
@@ -1428,7 +1456,23 @@ export async function status() {
   return {
     text: `虚拟屏运行中：displayId=${st.displayId}，SF id=${st.sfId}，已运行 ${st.uptimeSec} 秒，${st.width}x${st.height} @ ${st.dpi}dpi`
       + `\n主屏焦点：${focus || '(未测到)'}`
-      + `\n所有屏：${Array.isArray(st.allDisplays) ? st.allDisplays.join(', ') : '(查询失败)'}`
+      /* **标出每块屏是什么**（2026-12-01 改）。
+       * 子代理反馈：「我只建了一块屏，`所有屏：0, 586, 1779, 1780`
+       * 里 1780 是哪来的没解释」。
+       *
+       * 现在标注：0=主屏，当前这块，其他叫「未识别」。
+       */
+      + (() => {
+        const all = Array.isArray(st.allDisplays) ? st.allDisplays : null;
+        if (!all) return '\n所有屏：(查询失败)';
+        const labeled = all.map((d) => {
+          const n = String(d);
+          if (n === '0') return '0(主屏)';
+          if (n === String(st.displayId)) return n + '(当前)';
+          return n + '(未识别)';
+        });
+        return '\n所有屏：' + labeled.join('  ');
+      })()
       + extra,
   };
 }

@@ -130,6 +130,31 @@ cat ~/.dsh/plugin-screen/cli-daemon.json
 D="127.0.0.1:$(python3 -c "import json;print(json.load(open('$HOME/.dsh/plugin-screen/cli-daemon.json'))['port'])")"
 ```
 
+**⚠️ 这个文件会过期。读完必须探活再用。**
+
+**2026-12-01 有人实测踩到**：`cli-daemon.json` 里写着 `pid=24176, port=39309`，
+但那个进程早就被 `kill -9` 杀了。照它去 curl → `exit 7`（连接被拒），
+看起来像「插件坏了」，其实只是文件没更新。
+
+**为什么会这样**：daemon 正常退出时会删掉这个文件，但被 `kill -9`
+杀掉时来不及删（SIGKILL 不可捕获）。所以文件里留着上一次的 pid/port。
+
+**正确用法（读完必须验证）：**
+
+```bash
+D="127.0.0.1:$(python3 -c "import json;print(json.load(open('$HOME/.dsh/plugin-screen/cli-daemon.json'))['port'])")"
+# 必须探活，别跳
+curl -s --noproxy '*' -m 3 -o /dev/null -w '%{http_code}\n' "http://$D/ping"
+```
+
+- `200` → 活着，可以用
+- 其他 → 文件过期，**删掉它**再重来：
+
+```bash
+rm -f ~/.dsh/plugin-screen/cli-daemon.json
+# 然后重新调一次 daemon（或者用 bin/vdisplay.mjs start，它会自己拉起来）
+```
+
 > ⚠️ **不要用 `/tmp/vd_addr.txt`。** 2026-11-26 实测：那个文件没有任何进程在写，
 > 内容会过期（实测记的是 34313，真实端口 35389）。拿旧端口调 = 返回空 + HTTP 000。
 
