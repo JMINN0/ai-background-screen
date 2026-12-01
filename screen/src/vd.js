@@ -639,11 +639,42 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
        * 而 sockets 是进程内状态 —— 不重连的话 hold/multitouch/中文 paste 全废。 */
       let ctrlOk = false;
       try { ctrlOk = await reconnectControl(); } catch { /* ignore */ }
+      /* **displayId 为空就别假装成功**（2026-12-02 修）。
+       *
+       * 用户实测踩到：输出 `✅ 虚拟屏就绪，displayId=null`，
+       * 后面所有截图/OCR/点击都基于 null，一路歪到底。
+       *
+       * 触发条件：状态文件被删（清理脚本），进程内 state 也没恢复，
+       * 但 alive() 判活误以为「有屏」→ 走了复用分支。
+       */
+      if (state.displayId == null || state.displayId === '') {
+        return {
+          ok: false,
+          hint: '复用屏时发现 displayId 丢了（状态文件可能被删）。'
+            + ' 先 vdisplay_stop 清理，再 vdisplay_start 重建。',
+          needsRestart: true,
+        };
+      }
+
     return {
         controlChannel: ctrlOk,
         ok: true, displayId: state.displayId, sfId: state.sfId, reused: true,
         width: state.width, height: state.height,
-        canHost: /FLAG_OWN_CONTENT_ONLY/.test(fl) && /FLAG_OWN_FOCUS/.test(fl),
+        /* **canHost 不能只看 flag**（2026-12-02 修）。
+         *
+         * 实测踩到：复用一个明明能跑计算器的屏，却报
+         * 「⚠️ 这块屏不能托管 App（缺 OWN_CONTENT_ONLY 或 OWN_FOCUS）」。
+         *
+         * 查下来：这块屏的 flags 里**根本没有**这两个（只有
+         * PRESENTATION/TRUSTED/OWN_DISPLAY_GROUP/ALWAYS_UNLOCKED/TOUCH_FEEDBACK_DISABLED），
+         * 但计算器在上面跑得好好的 —— 说明这个判据是错的。
+         *
+         * 现在改成：**有 OWN_CONTENT_ONLY/OWN_FOCUS 就说能；
+         * 没有的话不武断说"不能"，而是看屏上有没有正在跑的任务。**
+         * 有任务 = 能托管（这是最直接的证据）。
+         */
+        canHost: (/FLAG_OWN_CONTENT_ONLY/.test(fl) && /FLAG_OWN_FOCUS/.test(fl))
+          || Boolean(state.launchedPkgs && state.launchedPkgs.length),
         flags: (fl.match(/FLAG_[A-Z_]+/g) || []).join(' '),
         // 复用分支以前不返回 hwc，调用方只能当'未开启'，于是一个 HWC 开着的屏
         // 会被报成'3D 游戏会黑屏'；实际开没开要看真实属性，不是猜。
@@ -946,7 +977,9 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
 
   // 校验能力标志
   const flags = await shell(`dumpsys display 2>/dev/null | grep "DisplayDeviceInfo.*scrcpy" | head -1`);
-  const canHost = /FLAG_OWN_CONTENT_ONLY/.test(flags) && /FLAG_OWN_FOCUS/.test(flags);
+  /* 同复用分支：flag 不全时不能武断说不支持，看实际有没有托管成功 */
+  const canHost = (/FLAG_OWN_CONTENT_ONLY/.test(flags) && /FLAG_OWN_FOCUS/.test(flags))
+    || Boolean(state.launchedPkgs && state.launchedPkgs.length);
 
   /* **检查屏有没有真的上电（2026-11-27 实测）。**
    *
@@ -3670,9 +3703,22 @@ export async function input(kind, a = {}) {
    * 但只在 kind:"paste" 且传了 text 时才会，而且写的就是对方给的文字。
    * 不说明白，AI 会以为是背景副作用。
    */
-  const out = cmd ? await shell(cmd)
-    : '（已写入剪贴板并粘贴。注意：这会覆盖设备上原有的剪贴板内容）';
-  if (!verify) return withL3(withTactic({ ok: true, displayId: d, out: out.trim(), changed: null }));
+  /* **只有真走了 paste 且没 shell 命令时，才说剪贴板的事**（2026-12-02 修）。
+   *
+   * 原来：`cmd ? shell(cmd) : "已写入剪贴板并粘贴"`
+   * → tap / swipe / key 全走 socket 注入、cmd 是 null，
+   *   于是**每次点击都误报「写了剪贴板」**，把 AI 吓一跳。
+   *
+   * 现在：只有 kind === "paste" 且确实写了，才提这句话。
+   */
+  let out;
+  if (cmd) {
+    out = await shell(cmd);
+  } else if (kind === 'paste' && a.text) {
+    out = '（已写入剪贴板并粘贴。注意：这会覆盖设备上原有的剪贴板内容）';
+  } else {
+    out = '（已注入）';
+  }
 
   await sleep(Number(a.settleMs) || 500);
   let changed = null;
