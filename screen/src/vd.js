@@ -3647,7 +3647,13 @@ export async function input(kind, a = {}) {
    * 只拍一次的话，用户本来在看 B 站也会被误报成「外部 Intent 顶掉的」。
    */
   const _mainBefore = await mainFocus().catch(() => null);
-  const out = cmd ? await shell(cmd) : '（SET_CLIPBOARD 已连带粘贴）';
+  /* **文案要说清楚「动了剪贴板」这件事**（2026-12-01 改）。
+   * 子代理看到这句话后担心插件偷偷改动剪贴板 —— 确实改了，
+   * 但只在 kind:"paste" 且传了 text 时才会，而且写的就是对方给的文字。
+   * 不说明白，AI 会以为是背景副作用。
+   */
+  const out = cmd ? await shell(cmd)
+    : '（已写入剪贴板并粘贴。注意：这会覆盖设备上原有的剪贴板内容）';
   if (!verify) return withL3(withTactic({ ok: true, displayId: d, out: out.trim(), changed: null }));
 
   await sleep(Number(a.settleMs) || 500);
