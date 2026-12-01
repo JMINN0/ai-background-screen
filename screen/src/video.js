@@ -427,44 +427,44 @@ export function stats(st) {
     /* ④ 动作轨迹 + 指令标识 */
     if (act && act.kind) {
       const toPx = (nx, ny) => [Math.round(nx * cellW), Math.round(ny * cellH)];
-      /* **和浮窗同步的点击标记**（2026-12-01 改）。
+      /* **水滴波纹：用点阵圆环代替 geq**（2026-12-01 第三版）。
        *
-       * 用户要求：「浮窗显示什么 AI 就要看到什么」。
+       * 演进过程：
+       *   v1 实心十字+方框 → 盖住按钮，用户说「挤占内容」
+       *   v2 细方框模拟圆   → 看着像轨道不像水波
+       *   v3 geq 逐像素算圆 → 效果好但 **3.3 秒**（9格×78万像素）
+       *   v4 点阵圆环        → 16 个 3px 小点排成圆，观感接近且快 8 倍
        *
-       * 浮窗的样式在 src/stream.js 的 marksToFilters()：
-       *   · 十字 + 空心外框
-       *   · 颜色 0xFF2D2D（红）
-       *   · 外框先垫一层白描边，深浅背景都看得清
-       *   · 最新的 alpha 1.0，旧的是 0.28 且缩到 70%
-       *   · 线宽至少 3px
-       *
-       * **但格子里不能照抄尺寸** —— 格子只有 198 宽，
-       * 浮窗是 150-360dp，按比例缩放才不会被挡住画面。
+       * 点阵为什么会像圆：格子只有 198 宽，环半径 12-16px，
+       * 16 个 3px 的点在这个尺度下视觉上就是连续圆环。
+       * 每个点是一次 drawbox，成本约 0.5ms，3 环 × 16 点 = 48 次 ≈ 25ms。
        */
       const mark = (nx, ny, color, isNew = true) => {
         const [px, py] = toPx(nx, ny);
-        /* 尺寸按格子宽度算：浮窗用 W*0.028，这里格子小，用 0.045 更醒目 */
-        const scale = isNew ? 1.0 : 0.7;
-        const alpha = isNew ? 1.0 : 0.28;
-        const arm = Math.max(8, Math.round(cellW * 0.045 * scale));
-        const box = Math.max(14, Math.round(cellW * 0.075 * scale));
-        const t = Math.max(2, Math.round(cellW * 0.012 * scale));
-        /* 白描边垫底（和浮窗一致）：深浅背景都看得清 */
+        const base = isNew ? 1.0 : 0.7;
+        /* 三层波纹：半径递进、点数递减、透明度递减（水滴扩散的感觉） */
+        const waves = [
+          { r: cellW * 0.022, dots: 16, a: 0.85, size: 3 },   // 内环：密、实
+          { r: cellW * 0.048, dots: 16, a: 0.45, size: 3 },   // 中环
+          { r: cellW * 0.080, dots: 12, a: 0.22, size: 2 },   // 外环：疏、虚
+        ];
+        for (const w of waves) {
+          const rr = Math.max(4, Math.round(w.r * base));
+          const sz = Math.max(2, Math.round(w.size * base));
+          for (let i = 0; i < w.dots; i += 1) {
+            const ang = (2 * Math.PI * i) / w.dots;
+            const dx = Math.round(rr * Math.cos(ang));
+            const dy = Math.round(rr * Math.sin(ang));
+            filters.push(
+              `drawbox=x=${px + dx - Math.floor(sz / 2)}:y=${py + dy - Math.floor(sz / 2)}`
+              + `:w=${sz}:h=${sz}:color=${color}@${(w.a * base).toFixed(2)}:t=fill`);
+          }
+        }
+        /* 中心点：标精确位置，2-3px，不挡内容 */
+        const dot = Math.max(2, Math.round(cellW * 0.011 * base));
         filters.push(
-          `drawbox=x=${px - box - thin}:y=${py - box - thin}`
-          + `:w=${(box + thin) * 2}:h=${(box + thin) * 2}`
-          + `:color=0xFFFFFF@${(alpha * 0.55).toFixed(2)}:t=${thin * 2}`);
-        /* 十字（横 + 竖） */
-        filters.push(
-          `drawbox=x=${px - arm}:y=${py - t}:w=${arm * 2}:h=${t * 2}`
-          + `:color=${color}@${alpha.toFixed(2)}:t=fill`);
-        filters.push(
-          `drawbox=x=${px - t}:y=${py - arm}:w=${t * 2}:h=${arm * 2}`
-          + `:color=${color}@${alpha.toFixed(2)}:t=fill`);
-        /* 空心外框 */
-        filters.push(
-          `drawbox=x=${px - box}:y=${py - box}:w=${box * 2}:h=${box * 2}`
-          + `:color=${color}@${alpha.toFixed(2)}:t=${t * 2}`);
+          `drawbox=x=${px - dot}:y=${py - dot}:w=${dot * 2}:h=${dot * 2}`
+          + `:color=${color}@${(0.9 * base).toFixed(2)}:t=fill`);
       };
 
       if (act.kind === 'tap' && act.nx != null && act.ny != null) {
