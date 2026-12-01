@@ -18,6 +18,7 @@ import {
   // 按文字找/点（2026-11-19）：消掉模型自己算坐标的 点空率
   findTextSpec, tapTextSpec, tapIdSpec, keepAliveSpec,
   findImageSpec, tapImageSpec, fingerprintSpec, screenDiffSpec, probeScreenSpec,
+  screenClaimSpec, screenReleaseSpec,
   findColorSpec, tapColorSpec, chooseMethodSpec,
   waitForSpec,
 } from './tool-spec.js';
@@ -195,6 +196,9 @@ export async function apply(ctx) {
               [tapImageSpec, (a) => T.tapImage(a)],
               [fingerprintSpec, (a) => T.fingerprint(a)],
               [screenDiffSpec, (a) => T.screenDiff(a)],
+              // 多屏租约（2026-12-01 补注册：做完了但没接上）
+              [screenClaimSpec, (a) => T.screenClaim(a)],
+              [screenReleaseSpec, (a) => T.screenRelease(a)],
               [probeScreenSpec, (a) => T.probeScreen(a)],
               // 颜色检测 + 方法自动选择（2026-11-19）
               [findColorSpec, (a) => T.findColor(a)],

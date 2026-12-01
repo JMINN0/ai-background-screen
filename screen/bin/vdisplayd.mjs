@@ -416,8 +416,8 @@ const ACTIONS = {
         screen_close: 'destroy',
         screen_pool_list: 'list',
         vdisplay_burst: 'burstCapture',
-        screen_claim: 'claim',
-        screen_release: 'release',
+        screen_claim: 'screenClaim',
+        screen_release: 'screenRelease',
     };
     const bare = tool.replace(/^vdisplay_|^screen_/, '');
     const guess = bare.split('_').map((x, i) => (i === 0 ? x : x[0].toUpperCase() + x.slice(1))).join('');

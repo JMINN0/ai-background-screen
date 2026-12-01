@@ -3862,6 +3862,49 @@ export async function burstCapture(args) {
 }
 
 
+/** **接管一块别的 AI 用过的屏**（2026-12-01 加）。 */
+export async function screenClaim(args) {
+  const pool = await import('./pool.js');
+  const r = pool.claim({
+    screenId: String(args?.screenId || '').trim(),
+    force: args?.force === true,
+    __clientId: args?.__clientId,
+  });
+  if (r.ok) {
+    return {
+      text: r.hint || `已接管 ${r.screenId}`,
+      ok: true,
+      screenId: r.screenId,
+      displayId: r.displayId,
+      prevOwner: r.prevOwner,
+      idleSec: r.idleSec,
+    };
+  }
+  return {
+    text: r.hint || '接管失败',
+    ok: false,
+    state: r.state,
+    idleSec: r.idleSec,
+    owner: r.owner,
+  };
+}
+
+/** **主动释放一块屏**（2026-12-01 加）。 */
+export async function screenRelease(args) {
+  const pool = await import('./pool.js');
+  const r = pool.release({
+    screenId: String(args?.screenId || '').trim(),
+    __clientId: args?.__clientId,
+  });
+  return {
+    text: r.hint || '已释放',
+    ok: r.ok === true,
+    screenId: r.screenId,
+    prevOwner: r.prevOwner,
+  };
+}
+
+
 export async function liveShot(args) {
   const r = await vd.liveShot({
     dir: String(args?.dir || '/tmp'),
