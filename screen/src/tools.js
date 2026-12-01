@@ -1300,7 +1300,17 @@ export async function shot(args) {
     if (region) lines.push('这是一张局部放大图，坐标请按这张图自己的像素给 x/y。');
     if (cropNote) lines.push(cropNote);
     lines.push('');
-    lines.push('想看"在动吗、往哪动"就传 frames=9 再调一次。');
+    /* **引导到 vdisplay_burst，不要引导 frames=9**（2026-12-01 改）。
+     *
+     * 子代理实测：`frames=9` 走 timeline.capture()，用 adb screencap 连拍，
+     * 只有 1.9-2.5fps，而且会被缓存帧坑 —— 画面在动也可能采到 9 张一样的。
+     * 它连续 4 次都报「只采到 1 个不同帧」，即使后台在重启 App。
+     *
+     * 真正能抓转场的是 vdisplay_burst：读视频缓冲（20-60fps），
+     * 一条 ffmpeg 解码，还能回溯「操作前」的帧。
+     */
+    lines.push('想看"刚才发生了什么"用 **vdisplay_burst**（读视频缓冲，能抓到转场，约 350ms）。');
+    lines.push('`frames=9` 这条老路只有 2fps，画面在动也可能采到重复帧 —— 不推荐。');
     return { text: lines.join('\n') };
   }
 
@@ -3721,7 +3731,7 @@ export async function leases() {
  * 为什么要单独一个工具：常驻解码器不启动的话，`vdisplay_live_shot` 只能走
  * 按需解码（244ms）；启动之后读帧是内存拷贝（<1ms）。
  */
-export async function live(args) {
+async function _liveImpl(args) {
   const action = String(args?.action || 'status');
   if (action === 'start') {
     const r = await vd.startLive({ quality: Number(args?.quality) || 5 });
@@ -3766,11 +3776,40 @@ export async function live(args) {
   };
 }
 
+/** **外层包装：保证返回 JSON 合法**（2026-12-01 加）。 */
+export async function live(args) {
+  return _cleanJson(await _liveImpl(args));
+}
+
 /* **上一次操作的记录**（2026-12-01 加）。
  *
  * 用途：`vdisplay_burst` 默认继承这里的信息，
  * 这样 AI 点完直接调 burst，图上就自动带轨迹和标签，不用重复传参。
  */
+
+/* **清掉返回对象里的 undefined**（2026-12-01 加）。
+ *
+ * 背景：子代理实测 vdisplay_live 报
+ * `value is not lossless JSON` —— DSH 插件层要求返回的每个字段
+ * 都能无损转成 JSON，而 `undefined` 不行（会变成 null 或直接丢）。
+ *
+ * 这个 helper 递归清掉 undefined，让返回值一定合法。
+ */
+function _cleanJson(o) {
+  if (o === undefined) return null;
+  if (o === null || typeof o !== 'object') {
+    if (typeof o === 'number' && !Number.isFinite(o)) return null;
+    return o;
+  }
+  if (Array.isArray(o)) return o.map(_cleanJson);
+  const out = {};
+  for (const [k, v] of Object.entries(o)) {
+    if (v === undefined) continue;
+    out[k] = _cleanJson(v);
+  }
+  return out;
+}
+
 let _lastAction = null;
 let _lastActionAt = 0;
 

@@ -530,7 +530,13 @@ export function stats(st) {
         return { ok: false, hint: `输出文件异常小（${sz} 字节）：${out}` };
       }
     } catch (e) {
-      return { ok: false, hint: `输出文件不存在：${out}（${e?.message || e}）` };
+      /* **带上 ffmpeg 的 stderr**：code 0 但文件不存在时，
+       * 唯一线索就是 stderr（可能是滤镜警告、或者输出被跳过）。 */
+      return {
+        ok: false,
+        hint: `输出文件不存在：${out}（${e?.message || e}）`
+          + (ffErr ? `；ffmpeg 输出：${ffErr.slice(0, 400)}` : '；ffmpeg 没有输出'),
+      };
     }
     return {
       ok: true,
