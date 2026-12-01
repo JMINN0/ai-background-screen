@@ -534,40 +534,18 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
   // 因为 scrcpy new_display 不直接支持旋转参数，只支持尺寸。
   // 旋转由 App 自己根据屏幕尺寸判断（横屏 App 看到宽>高的屏会自动横屏）。
   if (state.displayId) {
-    /* ══════════════════════════════════════════════════════════
-   * **建屏前先清残留，否则新屏会创建成 state OFF（黑屏）。**
-   *
-   * 2026-11-26/27 实测结论（三轮对照）：
-   *   · 干净环境（屏幕数 = 0）+ 重启 daemon → 建屏 3/3 都是 state ON
-   *   · 已有虚拟屏残留时再建 → 新屏 state OFF，App 渲染不出来，画面全黑
-   *   · 等 30 秒、注入触摸、screencap、keyevent 都救不回来
-   *
-   * 根因线索：高通显示驱动的注释写着
-   *   "Defer power-on for virtual display to first draw cycle"
-   * —— 虚拟屏要等「第一次绘制」才上电。而屏 OFF 时 App 画不出内容，
-   * 不画内容就永远没有第一次绘制 —— 死锁。
-   * 干净环境下不会踩到；有残留屏时资源竞争导致新屏一直不上电。
-   *
-   * 所以建屏前先扫一遍：有残留的 scrcpy/dsh-frames 就清掉。
-   * 代价是「多屏池」场景下会误清别的屏 —— 但多屏池本来就不在核心场景里
-   * （见 docs/产品意图.md），优先保证单屏可用。
-   * ══════════════════════════════════════════════════════════ */
-  try {
-    const leftovers = await shell('dumpsys SurfaceFlinger --display-id 2>/dev/null | grep -c "Virtual display"');
-    const nLeft = Number(String(leftovers || '0').trim());
-      if (nLeft > 0 && !state.displayId) {
-        /* **按 scid / displayId 精确杀，不全局 kill**（2026-11-30 修）。
-         *
-         * 原来 `pkill -f scrcpy.Server` 会杀掉设备上**所有** scrcpy，
-         * 包括别的屏正在用的。租约只拦住「拿不到凭证」，
-         * 没拦住「别人把设备拆了」—— 多屏时这是致命伤。
-         *
-         * 现在：framesrv 按 --display= 精确匹配，scrcpy 按 scid= 精确匹配。
-         */
-        await shell(`pkill -9 -f 'framesrv.Main --display=' 2>/dev/null; true`).catch(() => {});
-        await sleep(1200);   // 等系统回收 VirtualDisplay
-      }
-  } catch { /* 清理失败不影响建屏，顶多是黑屏 */ }
+    /* **旧版这里有一段「建屏前清残留」，已删除**（2026-12-02）。
+     *
+     * 它的结构有两个致命问题：
+     *   ① 条件 `nLeft > 0 && !state.displayId` 写在 `if (state.displayId)`
+     *      内部 → **恒为 false，从未执行过**（子代理审查 F1 记录）
+     *   ② 万一真的执行，`pkill -9 -f 'framesrv.Main --display='`
+     *      **会杀掉设备上所有 framesrv** —— 多屏场景下是灾难
+     *
+     * 真正要防的「新屏建出来是 state OFF」问题，
+     * 根源是「有别的虚拟屏在占用显示资源」，
+     * 应该在池子层面判断（pool 有几块屏），而不是无条件 pkill。
+     */
 
   /* **检测僵尸屏：有 DisplayInfo 但没对应进程。**
    *
@@ -948,7 +926,27 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     if (!now) { await sleep(300); continue; }   // 查询失败这一轮跳过，别误判成屏没出
     const added = [...now].filter((d) => !before.has(d));
     if (added.length) {
-      state.displayId = added[0];
+        /* **绝不能把主屏（0）当成新屏**（2026-12-02 修，子代理实测踩到）。
+         *
+         * 事故现场：两个隔离 daemon 同时建屏，其中一个 before 集合取空了，
+         * 于是 added = 所有屏，而 `dumpsys | sort -u` 把 0 排第一 →
+         * state.displayId = "0" → 后面的 framesrv 拿 --display=0 去镜像，
+         * **把用户桌面推到了 AI 的画面浮窗里**。
+         *
+         * 不只排除 0，还要排除任何「建屏前就存在」的固定屏。
+         * 这里用两层过滤：
+         *   ① 排除 "0"（主屏，永远不是我们的）
+         *   ② 只要有别的，优先选最大的 id（新屏的 id 总是更大）
+         */
+        const _cand = added.filter((d) => d !== '0' && d !== 0)
+          .map(Number).filter((n) => Number.isFinite(n) && n > 0)
+          .sort((a, b) => b - a);   // 降序：新屏 id 最大
+        if (!_cand.length) {
+          /* 只新增了 0 或者解析异常 —— 这一轮跳过，别把主屏当新屏 */
+          await sleep(300);
+          continue;
+        }
+        state.displayId = _cand[0];
       state.width = finalWidth; state.height = finalHeight;
       state.dpi = dpi;                          // 记录给池认身份用
       state.hwc = hwc;                          // 记下请求值，复用分支的差异对比要用
@@ -1172,9 +1170,29 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
         const out = await adb(['forward', '--list'], 8000);
         const txt = String((out && (out.out || out.stdout)) || '');
         const stale = [];
+        /* **别把「别人正在用的 forward」当孤儿清掉**（2026-12-02 修）。
+         *
+         * 用户实测：三个会话各自建屏，其中一个 stop 时把另外两个的
+         * forward 全清了，那两块屏瞬间失去推流 ——「屏还在但看不到」。
+         *
+         * 原判断只跳过自己那条端口，其余全当孤儿。
+         * 现改为：forward 对应的 scrcpy 进程还活着就不算孤儿。
+         */
+        let _aliveScids = new Set();
+        try {
+          const _ps = await shell('ps -A -o ARGS 2>/dev/null | grep scrcpy.Server');
+          for (const _s of String(_ps || '').split('\n')) {
+            const _mm = _s.match(/scid=([a-f0-9]+)/);
+            if (_mm) _aliveScids.add(_mm[1]);
+          }
+        } catch { _aliveScids = null; }   // null = 查不到，保守不清任何一条
         for (const line of txt.split('\n')) {
           if (!line.includes('localabstract:scrcpy_')) continue;
           if (line.includes(mine)) continue;
+          if (_aliveScids) {
+            const _sm = line.match(/scrcpy_([a-f0-9]+)/);
+            if (_sm && _aliveScids.has(_sm[1])) continue;   // 进程活着 = 有人在用
+          }
           const m = line.match(/tcp:(\d+)/);
           if (m) stale.push(m[1]);
         }
