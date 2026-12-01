@@ -328,10 +328,128 @@ export function stats(st) {
      * 现在：`fps=K` 让 ffmpeg 按时间均匀取 K 帧（K = 总帧数 / n），
      * 再由 tile 拼起来。不用知道确切帧数。
      */
-    const fpsNow = fps(st) || 22;
-    const spanSec = Math.max(0.5, st.packets.length / Math.max(1, fpsNow * 2));
-    /* 每 spanSec/n 秒取一帧 → 均匀覆盖整段 */
+    const fpsNow = Math.max(1, fps(st) || 22);
+    /* **总帧数**：packets 是包不是帧，用 fps × 时长估算更准。
+     * spanSec 取缓冲覆盖的时长（packets / fps / 2，因为一帧约 2 包）。 */
+    const spanSec = Math.max(0.6, st.packets.length / Math.max(1, fpsNow * 2));
     const sampleFps = n / spanSec;
+
+    /* ═══ 标注系统（2026-12-01 加）══════════════════════════
+     *
+     * 用户要求：要有「点击前/中/后」标注、时间点、动作轨迹、
+     * 以及「做了什么」的指令标识 —— 让 AI 知道全过程。
+     *
+     * ## 关键技术约束（都实测过）
+     *
+     * 1. `drawtext` 必须在 `select` **之前** —— select 之后帧号 n 会重置
+     * 2. 必须用 `-filter_script:v` 传滤镜 —— shell 会吃掉 `\:` 转义
+     * 3. 中文用 /system/fonts/NotoSansCJK-Regular.ttc
+     * 4. ffmpeg 没有 drawline，滑动轨迹用小方块连成虚线
+     */
+    const act = o.action || null;
+    const M = Number(o.atFrame) || 0;          // 点击时刻的帧号
+    const FONT = '/system/fonts/NotoSansCJK-Regular.ttc';
+    /* **字号要够大**：138 宽的格子里，11px 太小吃力。
+     * 实测 cellW/7 在 138 宽下是 20px，能看清。 */
+    const fs = Math.max(14, Math.round(cellW / 7));
+    const thin = Math.max(1, Math.round(cellW / 70));
+    const filters = [];
+
+    /* ① 时间标注：相对点击时刻的毫秒数 */
+    filters.push(
+      `drawtext=fontfile=${FONT}:text='%{eif\\:(n-${M})*1000/${fpsNow}\\:d}ms'`
+      + `:x=${thin * 3}:y=${thin * 3}:fontsize=${fs}:fontcolor=0x00FF88`
+      + `:box=1:boxcolor=black@0.65:boxborderw=${thin * 2}`);
+
+    /* ② 阶段标注：三段 enable 各管一段 */
+    const pre = Math.max(1, Math.round(fpsNow * 0.1));    // 100ms
+    const mid = Math.max(2, Math.round(fpsNow * 0.2));    // 200ms
+    const stages = [
+      ['点击前', `lt(n\\,${M - pre})`, '0x8888FF'],
+      ['点击中', `between(n\\,${M - pre}\\,${M + mid})`, '0xFFCC00'],
+      ['点击后', `gt(n\\,${M + mid})`, '0x00FF88'],
+    ];
+    for (const [txt, cond, color] of stages) {
+      filters.push(
+        `drawtext=fontfile=${FONT}:text='${txt}':enable='${cond}'`
+        + `:x=w-tw-${thin * 3}:y=${thin * 3}:fontsize=${fs}:fontcolor=${color}`
+        + `:box=1:boxcolor=black@0.65:boxborderw=${thin * 2}`);
+    }
+
+    /* ③ 序号：右上偏下一点，和第②行错开 */
+    filters.push(
+      `drawtext=fontfile=${FONT}:text='%{eif\\:n+1\\:d}/${n}'`
+      + `:x=w-tw-${thin * 3}:y=${thin * 3 + fs + thin * 2}:fontsize=${Math.max(9, fs - 3)}`
+      + `:fontcolor=0xAAAAAA:box=1:boxcolor=black@0.5:boxborderw=${thin}`);
+
+    /* ④ 动作轨迹 + 指令标识 */
+    if (act && act.kind) {
+      const toPx = (nx, ny) => [Math.round(nx * cellW), Math.round(ny * cellH)];
+      const mark = (nx, ny, color) => {
+        const [px, py] = toPx(nx, ny);
+        const r = Math.max(5, Math.round(cellW / 22));
+        filters.push(
+          `drawbox=x=${px - r}:y=${py - r}:w=${r * 2}:h=${r * 2}`
+          + `:color=${color}@0.95:t=${thin * 2}`);
+        filters.push(
+          `drawbox=x=${px - r * 2}:y=${py - thin}:w=${r * 4}:h=${thin * 2}`
+          + `:color=${color}@0.95:t=fill`);
+        filters.push(
+          `drawbox=x=${px - thin}:y=${py - r * 2}:w=${thin * 2}:h=${r * 4}`
+          + `:color=${color}@0.95:t=fill`);
+      };
+
+      if (act.kind === 'tap' && act.nx != null && act.ny != null) {
+        mark(act.nx, act.ny, '0xFF3344');
+      } else if (act.kind === 'swipe' && act.nx1 != null && act.nx2 != null) {
+        /* 虚线连起点到终点 */
+        const steps = 14;
+        for (let i = 0; i <= steps; i += 1) {
+          if (i % 2) continue;
+          const t = i / steps;
+          const nx = act.nx1 + (act.nx2 - act.nx1) * t;
+          const ny = act.ny1 + (act.ny2 - act.ny1) * t;
+          const [px, py] = toPx(nx, ny);
+          const q = Math.max(2, Math.round(cellW / 60));
+          filters.push(
+            `drawbox=x=${px - q}:y=${py - q}:w=${q * 2}:h=${q * 2}`
+            + `:color=0xFF3344@0.9:t=fill`);
+        }
+        mark(act.nx1, act.ny1, '0x00CCFF');    // 起点青
+        mark(act.nx2, act.ny2, '0xFF3344');    // 终点红
+      } else if (act.kind === 'text' && act.nx != null) {
+        mark(act.nx, act.ny, '0x00CCFF');
+      } else if (act.kind === 'key') {
+        /* 按键：没有坐标，只在格子中间下方标 */
+        filters.push(
+          `drawtext=fontfile=${FONT}:text='[按键]':x=(w-tw)/2:y=h-th-${thin * 3}`
+          + `:fontsize=${fs}:fontcolor=0x00CCFF:box=1:boxcolor=black@0.65`);
+      }
+    }
+
+    /* ⑤ 指令标识条：底部一条，写「这次做了什么」 */
+    if (act && act.label) {
+      const safe = String(act.label).replace(/[:'\\%]/g, ' ').slice(0, 18);
+      filters.push(
+        `drawtext=fontfile=${FONT}:text='${safe}':x=(w-tw)/2:y=h-th-${thin * 4}`
+        + `:fontsize=${Math.max(10, fs - 2)}:fontcolor=0xFFFFFF`
+        + `:box=1:boxcolor=0x000000@0.78:boxborderw=${thin * 2}`);
+    }
+
+    /* ⑥ 阶段边框：整格描边，颜色区分 */
+    const preN = M - pre;
+    const midN = M + mid;
+    filters.push(`drawbox=x=0:y=0:w=iw:h=ih:color=0x8888FF@0.85:t=${thin}:enable='lt(n\\,${preN})'`);
+    filters.push(`drawbox=x=0:y=0:w=iw:h=ih:color=0xFFCC00@0.95:t=${thin * 2}:enable='between(n\\,${preN}\\,${midN})'`);
+    filters.push(`drawbox=x=0:y=0:w=iw:h=ih:color=0x00FF88@0.85:t=${thin}:enable='gt(n\\,${midN})'`);
+
+    /* 最终链：标注 → 抽帧 → 缩放 → 拼接 */
+    const vf = filters.join(',')
+      /* **跳过开头若干帧**：缓冲最前面可能没有关键帧，解出来是黑的。
+       * 从第 15 帧起步（约 0.7 秒），足够覆盖点击前。 */
+      + `,select='gte(n\\,15)*not(mod(n\\,${Math.max(1, Math.round(fpsNow / sampleFps))}))'`
+      + `,scale=${cellW}:${cellH},tile=${cols}x${rows}`;
+    const vfPath = join(tmpdir(), `vd-burst-${Date.now()}.vf`);
 
     /* **直接精确缩放到 cellW x cellH**（2026-12-01 修）。
      *
@@ -342,10 +460,16 @@ export function stats(st) {
      * 现在直接 `scale=cellW:cellH`（ffmpeg 会拉伸，但源和目标比例一致，
      * 实际不变形），省掉 pad 一步，也更快。
      */
-    const vf = `fps=${sampleFps.toFixed(3)},scale=${cellW}:${cellH},tile=${cols}x${rows}`;
 
+    /* **必须用 filter_script 传滤镜**（2026-12-01 实测）：
+     * shell 转义会吃掉 drawtext 里的 `\:`，
+     * 导致 `Unterminated %{}` 报错。写文件绕过。
+     */
+    try { writeFileSync(vfPath, vf, 'utf8'); } catch (e) {
+      return { ok: false, hint: `写滤镜文件失败：${e?.message || e}` };
+    }
     const args = ['-hide_banner', '-loglevel', 'error', '-f', 'h264', '-i', tmpIn,
-      '-vf', vf, '-vsync', '0', '-frames:v', '1', '-y', out];
+    '-filter_script:v', vfPath, '-vsync', '0', '-frames:v', '1', '-y', out];
 
     let ffErr = '';
     const code = await new Promise((res) => {
@@ -355,9 +479,23 @@ export function stats(st) {
       p.on('close', (c) => res(c));
     });
     try { unlinkSync(tmpIn); } catch { /* ignore */ }
+    try { unlinkSync(vfPath); } catch { /* ignore */ }
 
     if (code !== 0) {
       return { ok: false, hint: `ffmpeg 失败（code ${code}）：${ffErr.slice(0, 160) || '未知'}` };
+    }
+    /* **验证输出文件真的存在**（2026-12-01 加）。
+     * 踩过的坑：ffmpeg 返回 0 但文件没写出来（路径问题/权限），
+     * 函数仍然报 ok:true，调用方拿到一个不存在的路径。
+     */
+    try {
+      const { statSync } = await import('node:fs');
+      const sz = statSync(out).size;
+      if (sz < 100) {
+        return { ok: false, hint: `输出文件异常小（${sz} 字节）：${out}` };
+      }
+    } catch (e) {
+      return { ok: false, hint: `输出文件不存在：${out}（${e?.message || e}）` };
     }
     return {
       ok: true,

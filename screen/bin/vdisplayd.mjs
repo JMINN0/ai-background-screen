@@ -549,18 +549,22 @@ const ACTIONS = {
   },
 
   /** **抓「点击前后」的帧序列拼成一张图**（2026-12-01 加）。 */
+  /** **抓「点击前后」的帧序列拼成一张带标注的图**（2026-12-01 加）。 */
   async burst(args) {
     const vdMod = await import('../src/vd.js');
     const videoMod = await import('../src/video.js');
     const st = vdMod.videoReader();
     if (!st) return { ok: false, hint: '视频流没接上 —— 先调 vdisplay_live({action:"start"})' };
-    const r = await videoMod.burstJpeg(st, {
+    return videoMod.burstJpeg(st, {
       cols: Number(args?.cols) || 3,
       rows: Number(args?.rows) || 3,
       cellWidth: Number(args?.cellWidth) || 138,
+      /* 动作信息：让图上能标出「点了哪儿、做了什么」 */
+      action: args?.action || null,
+      atFrame: args?.atFrame === undefined ? 0 : Number(args.atFrame),
     });
-    return r;
   },
+
 
 
 };
