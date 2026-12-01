@@ -276,8 +276,23 @@ export async function start({ displayId, width, height, port, mirror } = {}) {
   // mirror 参数：把这块屏镜像到 dsh-frames 虚拟屏（悬浮窗读它）
   // 不传就让 Java 侧自己建默认的镜像屏
   const mirrorArg = mirror ? ` --mirror=${mirror}` : '';
+  /* **推流宽度不能写死 400**（2026-12-01 修）。
+   *
+   * 用户实测：「展开后糊的要死根本看不清内容」。
+   *
+   * 根因：`--width=400` 是写死的，而浮窗展开后是 473px 宽 ——
+   * 400px 的视频被拉大到 473px 显示，放大 18%，必然糊。
+   * 而且 720 宽的虚拟屏只推 400 宽的流，信息已经损失了 44%。
+   *
+   * 现在：按虚拟屏真实宽度的 75% 推流（720 → 540），
+   * 浮窗放大到 473px 时是**缩小**而不是放大，清晰度够。
+   *
+   * 代价：带宽和内存增加（540²/400² = 1.8 倍）。
+   * 可接受 —— 用户明确要求看得清。
+   */
+  const streamW = Math.min(720, Math.max(400, Math.round((real.w || 720) * 0.75)));
   const cmd = `CLASSPATH=${REMOTE_DEX} app_process / com.dsh.framesrv.Main`
-    + ` --display=${displayId} --port=${usePort} --width=400 --size=${size}${mirrorArg}`;
+    + ` --display=${displayId} --port=${usePort} --width=${streamW} --size=${size}${mirrorArg}`;
 
   try {
     const child = spawn('adb', ['-s', target, 'shell', cmd], {

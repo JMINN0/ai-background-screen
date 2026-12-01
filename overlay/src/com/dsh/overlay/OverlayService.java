@@ -1879,6 +1879,34 @@ int dx = (int)(e.getRawX() - downX);
                 }
                 if (sizeChanged) ui.post(new Runnable() { public void run() { relayoutAuto(); } });
 
+                /* **把新宽度告诉推流服务，让它按浮窗大小出图**（2026-12-01 加）。
+                 *
+                 * 用户实测：「展开后糊的要死根本看不清内容」。
+                 * 根因：推流编码宽度是启动时定死的，浮窗放大到超过它就必然拉糊。
+                 *
+                 * 现在：浮窗尺寸一变就调 framesrv 的 /width 改编码宽度，
+                 * 让「浮窗越大越清晰」成立。
+                 *
+                 * 用 1.2 倍余量：编码比显示宽 20%，这样轻微放大时也不立刻糊。
+                 * 上限 1080（再高对手机解码是负担，肉眼也分辨不出）。
+                 */
+                if (sizeChanged && port > 0) {
+                    final int wantW = Math.min(1080, Math.max(320, Math.round(w * 1.2f)));
+                    new Thread(new Runnable() {
+                        public void run() {
+                            try {
+                                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                                        new java.net.URL("http://127.0.0.1:" + port + "/width?w=" + wantW)
+                                                .openConnection();
+                                c.setConnectTimeout(800);
+                                c.setReadTimeout(800);
+                                c.getResponseCode();
+                                c.disconnect();
+                            } catch (Throwable t) { /* 推流没起或已退出，不影响浮窗本身 */ }
+                        }
+                    }).start();
+                }
+
                 /* **真实尺寸确定后要重新排一次所有窗口。**
                  *
                  * 2026-11-22 实机抓到两个窗口都在 y=585 重叠：加窗口时还没有帧，

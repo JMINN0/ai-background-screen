@@ -61,7 +61,10 @@ public class Main {
     static final long createdAt = System.currentTimeMillis();
     static int displayId = 0;
     static int port = 38810;
-    static int outWidth = 400;
+    /* **volatile**：`/width` 端点在连接线程里改它，编码线程读它。
+     * 不加 volatile 的话改完要等 JVM 自己同步，可能几秒都不生效。
+     */
+    static volatile int outWidth = 400;
     static volatile int srcW = 720, srcH = 1592;   // volatile：/status 在连接线程里读
 
     static ImageReader reader;
@@ -1087,6 +1090,39 @@ public class Main {
                         out.flush();
                     } catch (Throwable t2) { }
                 }
+            } else if (path.startsWith("/width")) {
+                // /width?w=540  → 实时改编码宽度（浮窗放大缩小时调）
+                //
+                // **为什么需要**：用户放大浮窗后画面糊 —— 因为编码宽度
+                // 是启动时定的，浮窗放大到超过它就只能拉大，必然模糊。
+                // 现在浮窗那边尺寸一变就调这里，做到「浮窗越大越清晰」。
+                try {
+                    int qi = path.indexOf('?');
+                    int nw = 0;
+                    if (qi > 0) {
+                        String q = path.substring(qi + 1);
+                        for (String kv : q.split("&")) {
+                            String[] p2 = kv.split("=");
+                            if (p2.length == 2 && "w".equals(p2[0])) {
+                                nw = Integer.parseInt(p2[1]);
+                            }
+                        }
+                    }
+                    if (nw >= 240 && nw <= 1440) {
+                        outWidth = nw;
+                        // 立刻重编一帧，让新宽度马上生效（不等下一个关键帧）
+                        try { reencodeWithMark(); } catch (Throwable t) { }
+                        String body = "w=" + outWidth;
+                        out.write(("HTTP/1.1 200 OK\r\nContent-Length: " + body.length()
+                                + "\r\n\r\n" + body).getBytes());
+                    } else {
+                        out.write("HTTP/1.1 400 Bad\r\nContent-Length: 3\r\n\r\nbad".getBytes());
+                    }
+                } catch (Throwable t) {
+                    try { out.write("HTTP/1.1 400 Bad\r\nContent-Length: 3\r\n\r\nbad".getBytes()); } catch (Throwable t2) { }
+                }
+                out.flush();
+                s.close();
             } else if (path.startsWith("/mark")) {
                 // /mark?nx=0.5&ny=0.3  → 记下点击位置，下一帧画十字
                 try {
