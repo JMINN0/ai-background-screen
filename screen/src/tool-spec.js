@@ -211,6 +211,28 @@ export function inputSpec() {
       settleMs: { type: 'integer', description: '动作后等画面稳定的毫秒数，默认 500。' },
       shotAfter: { type: 'boolean', description: '动作后顺手截一张并返回路径（省掉单独调 vdisplay_shot 的一轮往返）。默认 false。' },
       width: { type: 'integer', description: 'shotAfter 时的截图宽度，默认 540。' },
+        then: {
+          type: 'object', additionalProperties: true,
+          description: [
+            '**点完直接等结果，省掉一轮模型往返（6-9 秒）。**',
+            '',
+            '不用传：点击 → 我思考 → 调 vdisplay_wait_for → 我再思考。',
+            '传了：点击 + 等待在一次调用里完成。',
+            '',
+            '例：点「确定」后等「成功」出现：',
+            'vdisplay_input({ kind:"tap", nx:0.5, ny:0.8,',
+            '  then:{ until:"text_appears", text:"成功", timeoutMs:5000 } })',
+            '',
+            'until 可选值同 vdisplay_wait_for。',
+          ].join('\\n'),
+          properties: {
+            until: { type: 'string', description: '等什么条件' },
+            text: { type: 'string', description: '要等的文字' },
+            timeoutMs: { type: 'integer', description: '最多等多久，默认 8000' },
+            pollMs: { type: 'integer', description: '轮询间隔，默认 150' },
+            threshold: { type: 'number', description: 'diff_gt 的阈值' },
+          },
+        },
       text: { type: 'string', description: 'kind:"text" 要注入的 ASCII 文字；或 kind:"paste" 要粘贴的文字（**支持中文**，插件会先写剪贴板再粘）。paste 不带 text 时粘现有剪贴板内容。注意剪贴板是系统全局的，写它会覆盖用户自己的剪贴板。' },
       x: { type: 'integer', description: '**屏幕像素**横坐标（和 nx 二选一）。'
         + '就是 vdisplay_ui 输出的那个 (111,1068) 里的 111，不用换算。'

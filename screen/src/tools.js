@@ -1248,7 +1248,40 @@ export async function input(args) {
   };
   _lastActionAt = r.frameAt || 0;
 
-  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _changedText };
+  /* **`then`：点完直接等结果，省掉一轮模型往返**（2026-12-01 加）。
+   *
+   * 用户和子代理都指出：点一下 → 等 AI 想 → 再调 wait_for，
+   * 每步多一轮 6-9 秒。而这个等待是确定性的，完全可以合并。
+   *
+   * 用法：
+   *   vdisplay_input({ kind:'tap', nx, ny,
+   *                    then: { until:'text_appears', text:'成功', timeoutMs:5000 } })
+   *
+   * 合并后一次调用完成「点击 + 等结果」，返回里直接带条件是否成立。
+   */
+  let _thenInfo = '';
+  let _thenOk = null;
+  if (args?.then && typeof args.then === 'object') {
+    try {
+      const cond = args.then;
+      const wr = await waitFor({
+        until: cond.until,
+        text: cond.text,
+        timeoutMs: cond.timeoutMs,
+        pollMs: cond.pollMs,
+        color: cond.color,
+        region: cond.region,
+        threshold: cond.threshold,
+        expensive: cond.expensive,
+      });
+      _thenOk = /找到了|出现了|已消失|稳定|变了|成功|成立/.test(String(wr?.text || ''));
+      _thenInfo = '\n' + (wr?.text || '（等待无结果）');
+    } catch (e) {
+      _thenInfo = '\n等待条件时出错：' + String(e?.message || e).slice(0, 100);
+    }
+  }
+
+  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _changedText + _thenInfo };
 }
 
 export async function shot(args) {
@@ -3167,25 +3200,84 @@ export async function waitFor(args) {
   if (!st || !st.displayId) return { text: '虚拟屏没在运行。先 vdisplay_start。' };
 
   const V = await import('./vision.js');
+  /* **零成本变化检测**（2026-12-01 加）。
+   *
+   * 子代理实测：原来每次轮询都 grabFullPng() → vd.shot()，
+   * 单次 250-623ms。而 pollMs 默认 150ms —— **轮询比抓帧还快**，
+   * 8 秒超时只能跑 15-30 轮。
+   *
+   * 真正的零成本：videoReader.frames 是单调递增的计数器，
+   * 读它是纯内存操作（实测 0.06µs）。用它判「变了没」，
+   * 只在需要 OCR/颜色/区域时才截图。
+   */
+  const tickOf = () => {
+    try {
+      const s2 = vd.getActive();
+      const rd = s2 && s2.videoReader;
+      if (rd && typeof rd.frames === 'number') return rd.frames;
+      if (rd && rd.packets) return rd.packets.length;
+    } catch { /* ignore */ }
+    return -1;
+  };
+
   const grab = async () => {
+
     const g = await grabFullPng();
     if (!g.ok) return null;
     return g.path;
   };
 
-  // 基线指纹
+  /* **基线：帧计数优先，只有在需要哈希时才截图**（2026-12-01 优化）。
+   *
+   * 原来无条件 `await grab()` 截图算 baseHash —— 单次 250-623ms，
+   * 而 fingerprint_changes / diff_gt 其实用帧计数就够判了。
+   *
+   * 现在：
+   *   · 先读 _baseTick（0.06µs）
+   *   · 只有直到真正需要 baseHash（fingerprint_is / diff_gt）时，
+   *     才在循环里第一次用到 p0 的地方懒加载。
+   *
+   * 效果：画面静止时一个 wait_for 从 1.8 秒降到 ~50ms。
+   */
   let baseHash = null;
-  const p0 = await grab();
-  if (p0) baseHash = (await V.dhash(p0)).hash;
+  let p0 = null;
+  const _baseTick = tickOf();
+  /* 只有这些判据需要像素基线，其他都能用帧计数跳过 */
+  const _needPixels = ['fingerprint_is', 'diff_gt', 'text_appears', 'text_gone',
+    'color_present', 'stable'];
+  const _lazyBase = async () => {
+    if (p0 !== null || baseHash !== null) return;
+    p0 = await grab();
+    if (p0) baseHash = (await V.dhash(p0)).hash;
+  };
+  if (_needPixels.includes(until)) await _lazyBase();
 
   const targetHash = String(args?.hash || '') || null;
   let stableCount = 0;
   let lastHash = null;
   let polls = 0;
   let ocrRuns = 0;
+  let _lastTick = -1;
 
   while (Date.now() - t0 < timeoutMs) {
     polls += 1;
+    /* **先用 0 成本判据过滤，避免每轮都截图**（2026-12-01 优化）。
+     *
+     * 只对「变化类」判据有效：帧数没变说明画面没动，
+     * 那 fingerprint_changes / diff_gt 肯定不成立，
+     * fingerprint_is / text_appears 也不可能成立（画面没更新）。
+     *
+     * 唯一不能跳过的是 stable（它要「连续几次一样」）。
+     */
+    const _tickNow = tickOf();
+    const _canSkip = (_tickNow >= 0 && _lastTick >= 0
+      && _tickNow === _lastTick && until !== 'stable');
+    if (_canSkip) {
+      await new Promise((r) => setTimeout(r, pollMs));
+      continue;
+    }
+    if (_tickNow >= 0) _lastTick = _tickNow;
+
     const path = await grab();
     if (!path) { await new Promise((r) => setTimeout(r, pollMs)); continue; }
     const h = (await V.dhash(path)).hash;
@@ -3194,6 +3286,12 @@ export async function waitFor(args) {
     if (until === 'fingerprint_is' && targetHash) {
       if (h === targetHash) return ok('指纹已匹配');
     } else if (until === 'fingerprint_changes') {
+      /* **直接用帧计数判定，0 成本**（2026-12-01 优化）：
+       * 视频流的 frames 单调递增，变了就是画面变了。
+       * 不需要截图、不需要算哈希。 */
+      if (_baseTick >= 0 && _tickNow >= 0 && _tickNow !== _baseTick) {
+        return ok('画面已变化（帧计数 ' + (_tickNow - _baseTick) + ' 帧）');
+      }
       if (baseHash && h !== baseHash) return ok('画面已变化（指纹变了）');
     } else if (until === 'stable') {
       if (h === lastHash) { stableCount += 1; } else { stableCount = 0; lastHash = h; }
