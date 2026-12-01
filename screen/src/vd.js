@@ -275,6 +275,10 @@ function loadPersistedState() {
       state.displayId = j.displayId;
       state.sfId = j.sfId || null;
       state.scid = j.scid || null;
+      /* **port 也要恢复**（2026-12-01 修）：没有它 reconnectControl 直接 return false，
+       * 控制通道连不上 → videoReader 不建 → burst 报「视频流没接上」。
+       */
+      state.port = j.port || null;
       if (j.width) state.width = j.width;
       if (j.height) state.height = j.height;
       state.startedAt = j.startedAt || 0;
@@ -290,6 +294,20 @@ function savePersistedState() {
      * 那个瞬间恰好被读到，就会误判「屏没了」。 */
     const data = JSON.stringify({
       displayId: state.displayId, sfId: state.sfId, scid: state.scid,
+      /* **port 必须持久化**（2026-12-01 修）。
+       *
+       * 原来漏了它，导致一个连锁故障：
+       *   1. 进程重启（引擎重启 / 插件热重载）
+       *   2. start() 走复用分支，读到 displayId 就返回
+       *   3. 调 reconnectControl() → 检查 `!state.port` → **直接 return false**
+       *   4. 控制通道没连上 → videoReader 没建 → vdisplay_burst 报
+       *      「视频流没接上（屏可能没起）」，但屏明明在跑
+       *
+       * 这个 bug 很难看出来，因为：
+       *   · reconnectControl 的失败被 try/catch 吞掉了
+       *   · 返回值里 controlChannel:false 也没人检查
+       */
+      port: state.port,
       width: state.width, height: state.height, startedAt: state.startedAt,
       at: Date.now(),
     });

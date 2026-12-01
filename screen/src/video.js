@@ -418,104 +418,136 @@ export function stats(st) {
     /* ④ 动作轨迹 + 指令标识 */
     if (act && act.kind) {
       const toPx = (nx, ny) => [Math.round(nx * cellW), Math.round(ny * cellH)];
-      /* **方案 C：边缘刻度 + 四角括号 + 中心点**（2026-12-01 第四版）。
+      /* **点击标记：四角括号 + 四边刻度 + 中心白点**（2026-12-01 第五版）。
        *
-       * 用户第四轮反馈：「太挡住点击显示后面的画面了」。
+       * 这一版来自子代理的系统性设计（/root/workspace/marker-lab/REPORT.md），
+       * 实测数据：
+       *   · 笔画被盖率：现状 3.1% → 本方案 0.3%（最坏点 8.7% → 1.1%）
+       *   · **只看被点中的那一行：31.8% → 1.0%**
+       *   · 耗时：14 个 drawbox，相对 baseline 在噪声内（±1ms）
        *
-       * 前三版都不对：
-       *   v1 实心十字 + 方框  → 盖住按钮
-       *   v2 细方框           → 像轨道
-       *   v3 geq 真圆环       → 3.3 秒太慢
-       *   v4 点阵三轮         → 还是挡（16×3 个点铺满了 32px 半径）
+       * 设计要点：把标记「移出」被点的位置 ——
+       *   括号占四角、刻度占边框、中心 24×24 完全留空。
        *
-       * 现在：**三重信息，各占最小面积**
-       *   · 边缘刻度（青绿 6×2px）→ 给出精确 x/y 坐标，在格子边上不碰内容
-       *   · 四角括号（红 10×2px）→ 框出点击区域，只有角上有东西
-       *   · 中心点（红 4×4px）   → 精确位置，比文字笔画还小
-       *
-       * 实测：在真实设置页上，「FIL Key」文字完全可读，
-       * 同时能精确看出点在哪。13 个 drawbox ≈ 20ms/格。
+       * 上一版（贯穿式边缘刻度）的问题是：那条横线纵贯全屏，
+       * 比括号还抢眼，而且穿过了文字。
        */
-      const mark = (nx, ny, color, isNew = true) => {
-        const [px, py] = toPx(nx, ny);
-        const base = isNew ? 1.0 : 0.65;
-        const lw = Math.max(2, Math.round(cellW * 0.010));      // 线宽
-        const arm = Math.max(8, Math.round(cellW * 0.050));     // 括号臂长
-        const gap = Math.max(6, Math.round(cellW * 0.032));     // 括号离中心的距离
-        const tick = Math.max(5, Math.round(cellW * 0.030));    // 边缘刻度长度
-        const aBox = (0.92 * base).toFixed(2);
-        const aTick = (0.85 * base).toFixed(2);
-        const aDot = (1.0 * base).toFixed(2);
+const mark = (nx, ny, color, isNew = true) => {
+  const [px0, py0] = toPx(nx, ny);
+  const px = Math.round(px0);
+  const py = Math.round(py0);
+  const base = isNew ? 1.0 : 0.75;
 
-        /* ① 四角括号：只画 8 条短线，中间完全空 */
-        const corners = [
-          [-1, -1], [1, -1], [-1, 1], [1, 1],                 // 四个角的符号
-        ];
-        for (const [sx, sy] of corners) {
-          const x0 = px + sx * gap;
-          const y0 = py + sy * gap;
-          /* 横臂 */
-          filters.push(
-            `drawbox=x=${sx < 0 ? x0 : x0 - arm}:y=${y0 - Math.floor(lw / 2)}`
-            + `:w=${arm}:h=${lw}:color=${color}@${aBox}:t=fill`);
-          /* 竖臂 */
-          filters.push(
-            `drawbox=x=${x0 - Math.floor(lw / 2)}:y=${sy < 0 ? y0 : y0 - arm}`
-            + `:w=${lw}:h=${arm}:color=${color}@${aBox}:t=fill`);
-        }
+  /* 尺寸（cellW=198 时：R=12 ARM=6 T=2 TL=8 TIN=8） */
+  const T   = Math.max(1, Math.round(cellW * 0.010));   // 线宽 2
+  const R   = Math.max(6, Math.round(cellW * 0.060));   // 括号半径 12
+  const ARM = Math.max(3, Math.round(cellW * 0.030));   // 括号臂长 6
+  const TL  = Math.max(4, Math.round(cellW * 0.040));   // 边缘刻度长 8
+  // 刻度内缩 = 阶段边框宽度 + 2，避开 ① 的 drawbox 边框（thin*2）
+  const TIN = thin * 2 + 2;
 
-        /* ② 边缘刻度：格子四边的中点，指示精确坐标 */
-        const edge = '0x00FFB0';
-        filters.push(`drawbox=x=0:y=${py - Math.floor(lw / 2)}:w=${tick}:h=${lw}:color=${edge}@${aTick}:t=fill`);
-        filters.push(`drawbox=x=${cellW - tick}:y=${py - Math.floor(lw / 2)}:w=${tick}:h=${lw}:color=${edge}@${aTick}:t=fill`);
-        filters.push(`drawbox=x=${px - Math.floor(lw / 2)}:y=0:w=${lw}:h=${tick}:color=${edge}@${aTick}:t=fill`);
-        filters.push(`drawbox=x=${px - Math.floor(lw / 2)}:y=${cellH - tick}:w=${lw}:h=${tick}:color=${edge}@${aTick}:t=fill`);
+  const box = (x, y, w, h, c, a) => {
+    // 夹到格子内，绝不画到邻格
+    x = Math.max(0, Math.min(cellW - 1, x));
+    y = Math.max(0, Math.min(cellH - 1, y));
+    w = Math.min(w, cellW - x);
+    h = Math.min(h, cellH - y);
+    if (w <= 0 || h <= 0) return;
+    filters.push(
+      `drawbox=x=${x}:y=${y}:w=${w}:h=${h}`
+      + `:color=${c}@${(a * base).toFixed(2)}:t=fill`);
+  };
 
-        /* ③ 中心点：比文字笔画小，不挡任何内容 */
-        const dot = Math.max(2, Math.round(cellW * 0.010));
-        filters.push(
-          `drawbox=x=${px - dot}:y=${py - dot}:w=${dot * 2}:h=${dot * 2}`
-          + `:color=${color}@${aDot}:t=fill`);
-      };
+const markSwipe = (nx1, ny1, nx2, ny2) => {
+  const x0 = Math.round(nx1 * cellW), y0 = Math.round(ny1 * cellH);
+  const x1 = Math.round(nx2 * cellW), y1 = Math.round(ny2 * cellH);
+  const T = Math.max(1, Math.round(cellW * 0.010));
+
+  const box = (x, y, w, h, c, a) => {
+    x = Math.max(0, Math.min(cellW - 1, x));
+    y = Math.max(0, Math.min(cellH - 1, y));
+    w = Math.min(w, cellW - x);
+    h = Math.min(h, cellH - y);
+    if (w <= 0 || h <= 0) return;
+    filters.push(
+      `drawbox=x=${x}:y=${y}:w=${w}:h=${h}`
+      + `:color=${c}@${a.toFixed(2)}:t=fill`);
+  };
+  const dotAt = (px, py) => {
+    box(px - 1, py - 1, 3, 3, '0x000000', 0.65);
+    box(px, py, 1, 1, '0xFFFFFF', 1.0);
+  };
+  const ringAt = (px, py, r, c, t = 2, n = 12) => {
+    for (let i = 0; i < n; i += 1) {
+      const ang = (2 * Math.PI * i) / n;
+      box(Math.round(px + r * Math.cos(ang)) - (t >> 1),
+          Math.round(py + r * Math.sin(ang)) - (t >> 1), t, t, c, 0.95);
+    }
+  };
+  const arrowAt = (px, py, ang, sz, c, t = 2) => {
+    for (const d of [0.60, -0.60]) {
+      const tx = px - sz * Math.cos(ang + d);
+      const ty = py - sz * Math.sin(ang + d);
+      const n = Math.max(4, Math.round(sz));
+      for (let i = 1; i <= n; i += 1) {
+        const k = i / n;
+        box(Math.round(px + (tx - px) * k), Math.round(py + (ty - py) * k), t, t, c, 1.0);
+      }
+    }
+  };
+
+  /* ① 路径点阵：透明度 0.16 → 0.78 递增，读起来有方向感 */
+  const len = Math.hypot(x1 - x0, y1 - y0);
+  const steps = Math.max(3, Math.round(len / (cellW * 0.030)));
+  for (let i = 1; i < steps; i += 1) {
+    const k = i / steps;
+    box(Math.round(x0 + (x1 - x0) * k) - 1,
+        Math.round(y0 + (y1 - y0) * k) - 1, 3, 3, '0xFFFFFF', 0.16 + 0.62 * k);
+  }
+
+  /* ② 起点：青色空心环（12 点）+ 白点 */
+  ringAt(x0, y0, Math.max(4, Math.round(cellW * 0.034)), '0x2BE8FF');
+  dotAt(x0, y0);
+
+  /* ③ 终点：红色箭头 + 白点 */
+  arrowAt(x1, y1, Math.atan2(y1 - y0, x1 - x0), Math.max(6, Math.round(cellW * 0.052)), '0xFF2D55', T);
+  dotAt(x1, y1);
+};
+
+
+  /* ① 四角括号：只在点击点周围留 4 个「相机取景框」角，
+   *    中心 24×24 完全空出来 —— 这是「不挡内容」的关键。 */
+  const m  = R + T + 1;
+  const bx = Math.max(m, Math.min(cellW - 1 - m, px));
+  const by = Math.max(m, Math.min(cellH - 1 - m, py));
+  const L = bx - R - T, Rt = bx + R, Tp = by - R - T, Bm = by + R;
+  const corners = [
+    [L, Tp, ARM, T], [L, Tp, T, ARM],                       // 左上
+    [Rt - ARM + 1, Tp, ARM, T], [Rt, Tp, T, ARM],           // 右上
+    [L, Bm - T + 1, ARM, T], [L, Bm - T + 1, T, ARM],       // 左下
+    [Rt - ARM + 1, Bm - T + 1, ARM, T], [Rt, Bm - T + 1, T, ARM], // 右下
+  ];
+  for (const [x, y, w, h] of corners) box(x, y, w, h, color, 1.0);
+
+  /* ② 四边刻度：把 x/y 坐标「外引」到格子边框上。
+   *    这样就算括号被别的标记盖住，也能从边框读出准确坐标。 */
+  box(px - (T >> 1), TIN, T, TL, color, 0.85);                    // 上
+  box(px - (T >> 1), cellH - TIN - TL, T, TL, color, 0.85);       // 下
+  box(TIN, py - (T >> 1), TL, T, color, 0.85);                    // 左
+  box(cellW - TIN - TL, py - (T >> 1), TL, T, color, 0.85);       // 右
+
+  /* ③ 中心点：1px 白点 + 3×3 黑底。
+   *    黑底只有 9px，却让白点在亮背景（开关、白色卡片）上也看得见；
+   *    实测盖住文字笔画只有 1.0%（现状三层环是 31.8%）。 */
+  box(px - 1, py - 1, 3, 3, '0x000000', 0.65);
+  box(px, py, 1, 1, '0xFFFFFF', 1.0);
+};
 
       if (act.kind === 'tap' && act.nx != null && act.ny != null) {
         mark(act.nx, act.ny, '0xFF3344');
       } else if (act.kind === 'swipe' && act.nx1 != null && act.nx2 != null) {
-        /* **极细虚线 + 箭头尖**（2026-12-01 改）。
-         *
-         * 原来 7 个 6-7px 方块铺满路径，遮挡严重。
-         * 现在：2px 短划线段，间隔铺开，几乎不挡内容。
-         */
-        const segs = 18;
-        const lwS = Math.max(2, Math.round(cellW * 0.008));
-        const [x1p, y1p] = toPx(act.nx1, act.ny1);
-        const [x2p, y2p] = toPx(act.nx2, act.ny2);
-        for (let i = 0; i < segs; i += 2) {
-          const t0 = i / segs;
-          const t1 = Math.min(1, (i + 1) / segs);
-          const ax = Math.round(x1p + (x2p - x1p) * t0);
-          const ay = Math.round(y1p + (y2p - y1p) * t0);
-          const bx = Math.round(x1p + (x2p - x1p) * t1);
-          const by = Math.round(y1p + (y2p - y1p) * t1);
-          const w = Math.abs(bx - ax) + lwS;
-          const h = Math.abs(by - ay) + lwS;
-          filters.push(
-            `drawbox=x=${Math.min(ax, bx)}:y=${Math.min(ay, by)}`
-            + `:w=${w}:h=${h}:color=0xFF3344@0.7:t=fill`);
-        }
-        /* 箭头尖：终点前 3 个递减方块 */
-        const ang = Math.atan2(y2p - y1p, x2p - x1p);
-        for (let k = 0; k < 3; k += 1) {
-          const len = 4 + k * 3;
-          const ax2 = Math.round(x2p - len * Math.cos(ang));
-          const ay2 = Math.round(y2p - len * Math.sin(ang));
-          const q2 = Math.max(1, lwS + 1 - k);
-          filters.push(
-            `drawbox=x=${ax2 - q2}:y=${ay2 - q2}:w=${q2 * 2}:h=${q2 * 2}`
-            + `:color=0xFF3344@${(0.85 - k * 0.2).toFixed(2)}:t=fill`);
-        }
-        mark(act.nx1, act.ny1, '0x00CCFF');    // 起点青
-        mark(act.nx2, act.ny2, '0xFF3344');    // 终点红
+        /* 子代理设计的点阵轨迹（/root/workspace/marker-lab/swipe.patch.js） */
+        markSwipe(act.nx1, act.ny1, act.nx2, act.ny2);
       } else if (act.kind === 'text' && act.nx != null) {
         mark(act.nx, act.ny, '0x00CCFF');
       } else if (act.kind === 'key') {
