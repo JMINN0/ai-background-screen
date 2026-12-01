@@ -14,7 +14,7 @@ import {
   poolSpec, newScreenSpec, useScreenSpec, closeScreenSpec, checkAppSpec,
   claimAppSpec, releaseAppSpec, leasesSpec,
   // 感知层（2026-11-16）：常驻解码、实时帧、等稳定、自动 ROI、黑屏探针
-  liveSpec, liveShotSpec, waitStableSpec, roiSpec, probeSecureSpec,
+  liveSpec, liveShotSpec, waitStableSpec, roiSpec, probeSecureSpec, burstSpec,
   // 按文字找/点（2026-11-19）：消掉模型自己算坐标的 点空率
   findTextSpec, tapTextSpec, tapIdSpec, keepAliveSpec,
   findImageSpec, tapImageSpec, fingerprintSpec, screenDiffSpec, probeScreenSpec,

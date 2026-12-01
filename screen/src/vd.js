@@ -3739,6 +3739,12 @@ export async function input(kind, a = {}) {
     mainChanged: _pkgChanged(_mainBefore, _mainNow),
     changed,
     probe,                          // 用哪条路判断的：video-packets / screencap / screencap-fallback
+    /* **注入那一刻的帧号**（2026-12-01 加，子代理指出缺失）。
+     * 这是「点击瞬间」在视频缓冲里的精确位置。
+     * vdisplay_burst 拿它当锚点，切出「点击前/中/后」的帧序列。
+     * 没有它，burst 只能猜位置，切出来的图对不上动作。
+     */
+    frameAt: tick && tick.kind === 'frames' ? tick.v : null,
     hint: changed === false
       ? '画面在 2 秒内一直没有变化，这一下可能真的没生效（坐标偏了 / 控件不可点 / 界面还没加载完）。建议重新截一张图确认位置，不要盲目重复点同一坐标。'
       : undefined,

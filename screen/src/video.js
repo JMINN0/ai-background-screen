@@ -329,10 +329,16 @@ export function stats(st) {
      * 再由 tile 拼起来。不用知道确切帧数。
      */
     const fpsNow = Math.max(1, fps(st) || 22);
-    /* **总帧数**：packets 是包不是帧，用 fps × 时长估算更准。
-     * spanSec 取缓冲覆盖的时长（packets / fps / 2，因为一帧约 2 包）。 */
-    const spanSec = Math.max(0.6, st.packets.length / Math.max(1, fpsNow * 2));
-    const sampleFps = n / spanSec;
+    /* **按锚点精确取帧，不用 fps 均匀抽样**（2026-12-01 修，子代理实测）。
+     *
+     * 原实现 `spanSec = packets.length / (fps*2)` 假设「一帧约 2 包」——
+     * 实测一帧就是一包（137 个 VCL NAL = 137 帧 = 137 packet），
+     * 于是 spanSec 算成一半，采样点只覆盖缓冲前 54%，
+     * **最新的帧（也就是「点击后」那一段）完全没采到**。
+     *
+     * 现在：以锚点为 0，前后对称取 N 个点，越界自动夹紧。
+     */
+    const total = st.packets.length;
 
     /* ═══ 标注系统（2026-12-01 加）══════════════════════════
      *
@@ -443,11 +449,34 @@ export function stats(st) {
     filters.push(`drawbox=x=0:y=0:w=iw:h=ih:color=0xFFCC00@0.95:t=${thin * 2}:enable='between(n\\,${preN}\\,${midN})'`);
     filters.push(`drawbox=x=0:y=0:w=iw:h=ih:color=0x00FF88@0.85:t=${thin}:enable='gt(n\\,${midN})'`);
 
+    /* **按锚点取 N 个精确帧号**（2026-12-01 修）。
+     *
+     * 锚点是「操作发生那一刻」的帧号。以它为中心，前后对称取 N 个点：
+     *   · 前 1/3 给「点击前」（看初始状态）
+     *   · 中间 1/3 给「点击中」（看动作本身）
+     *   · 后 1/3 给「点击后」（看结果）
+     *
+     * 越界自动夹紧到 [0, total-1]，不会出现黑格。
+     * （子代理实测：索引越界会让后半截变纯黑，灰度均值 0。）
+     */
+    const anchor = Math.max(0, Math.min(total - 1, M || Math.round(total * 0.7)));
+    const before = Math.max(1, Math.round(o.beforeFrames || Math.round(fpsNow * 0.5)));
+    const after = Math.max(1, Math.round(o.afterFrames || Math.round(fpsNow * 0.8)));
+    const picks = [];
+    for (let i = 0; i < n; i += 1) {
+      const t = n === 1 ? 0 : i / (n - 1);          // 0..1
+      const off = t <= 0.5
+        ? -Math.round(before * (1 - t * 2))          // 前半段：-before → 0
+        : Math.round(after * ((t - 0.5) * 2));       // 后半段：0 → +after
+      const idx = Math.max(0, Math.min(total - 1, anchor + off));
+      picks.push(idx);
+    }
+    /* select 表达式：所有帧号都写进 eq()，命中就留 */
+    const selExpr = picks.map((k) => `eq(n\\,${k})`).join('+');
+
     /* 最终链：标注 → 抽帧 → 缩放 → 拼接 */
     const vf = filters.join(',')
-      /* **跳过开头若干帧**：缓冲最前面可能没有关键帧，解出来是黑的。
-       * 从第 15 帧起步（约 0.7 秒），足够覆盖点击前。 */
-      + `,select='gte(n\\,15)*not(mod(n\\,${Math.max(1, Math.round(fpsNow / sampleFps))}))'`
+      + `,select='${selExpr}'`
       + `,scale=${cellW}:${cellH},tile=${cols}x${rows}`;
     const vfPath = join(tmpdir(), `vd-burst-${Date.now()}.vf`);
 
@@ -469,7 +498,13 @@ export function stats(st) {
       return { ok: false, hint: `写滤镜文件失败：${e?.message || e}` };
     }
     const args = ['-hide_banner', '-loglevel', 'error', '-f', 'h264', '-i', tmpIn,
-    '-filter_script:v', vfPath, '-vsync', '0', '-frames:v', '1', '-y', out];
+    /* **`-fps_mode passthrough` 和 `-update 1` 都不能省**（子代理实测）：
+     *   · 不加 passthrough → ffmpeg 会补帧，出重复格
+     *   · 不加 -update 1   → image2 报 "Cannot write more than one file
+     *                         with the same name"，只留第一帧
+     */
+    '-filter_script:v', vfPath, '-fps_mode', 'passthrough',
+    '-frames:v', '1', '-update', '1', '-y', out];
 
     let ffErr = '';
     const code = await new Promise((res) => {
@@ -541,7 +576,18 @@ export async function grabJpeg(st, o = {}) {
   const w = Number(o.width) || 0;
   if (w > 0) args.push('-vf', `scale=${w}:-1:flags=bilinear`);
   // -vsync 0 + 取最后一帧：保证拿到的是「最新的那一刻」，不是第一帧
-  args.push('-vsync', '0', '-frames:v', '1000', '-y', out);
+  /* **必须取最后一帧，不是第一帧**（2026-12-01 修，子代理实测发现）。
+   *
+   * 原写法 `-vsync 0 -frames:v 1000` 输出到单个 .jpg 时，
+   * image2 会只保留第一帧（后面的都写到同名文件被覆盖/丢弃）。
+   * 带帧号水印的测试流决定性验证：输出的是 FRAME 0，不是 FRAME 399。
+   *
+   * 修法：显式 select 最后一帧。直接用 `-update 1` 会更糟（实测 1600ms+，
+   * 它把每帧都编码一遍），必须用 select 只解一帧。
+   */
+  const wanted = Math.max(0, st.packets.length - 1);
+  args.push('-vf', `select=eq(n\\,${wanted})`,
+    '-fps_mode', 'passthrough', '-frames:v', '1', '-update', '1', '-y', out);
 
   return await new Promise((resolve) => {
     let err = '';

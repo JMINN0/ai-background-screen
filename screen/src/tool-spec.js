@@ -937,6 +937,70 @@ export function screenReleaseSpec() {
   };
 }
 
+
+/** **抓「操作前后」的帧序列拼成一张带标注的图**（2026-12-01 加）。 */
+export function burstSpec() {
+  const out = () => ({
+    type: 'object', additionalProperties: true,
+    properties: {
+      text: { type: 'string' },
+      path: { type: 'string' },
+      cells: { type: 'number' },
+      canvasW: { type: 'number' },
+      canvasH: { type: 'number' },
+      spanMs: { type: 'number' },
+    },
+  });
+  return {
+    name: 'vdisplay_burst',
+    description: [
+      '**抓「刚才到现在」的一段画面，拼成 9 格带标注的图。**',
+      '',
+      '和 `vdisplay_shot` 的区别：',
+      '· `vdisplay_shot` = 一张静态图，只有「现在」',
+      '· `vdisplay_burst` = 9 帧，能看「操作前 → 操作瞬间 → 操作后」的过程',
+      '',
+      '**你点了却不知道点对没点对时，用这个最省事**：',
+      '一张图里能看到页面怎么变的，比来回截好几次图快。',
+      '',
+      '图上自带标注，不用猜：',
+      '· 每格左上角 = 相对操作时刻的毫秒数（负数是之前）',
+      '· 每格右上角 = 阶段（点击前/点击中/点击后）+ 序号',
+      '· 边框颜色 = 阶段（蓝=前 黄=中 绿=后）',
+      '· 红色十字 = 点了哪里；虚线 = 滑动轨迹',
+      '',
+      '**前置条件**：会自动启动视频解码器。第一次调用稍慢（1-2 秒）。',
+      '如果解码器起不来，改用 `vdisplay_shot`。',
+      '',
+      '**成本**：约 220 token（414×915），耗时 200-400ms。',
+      '想更清楚就传 cellWidth:168（324 token）或 210（510 token）。',
+    ].join('\n'),
+    parameters: {
+      type: 'object', additionalProperties: true,
+      properties: {
+        cols: { type: 'number', description: '列数，默认 3' },
+        rows: { type: 'number', description: '行数，默认 3' },
+        cellWidth: {
+          type: 'number',
+          description: '每格宽度。默认 138 = 画布 414×915 = 220 token。168 → 324，210 → 510。',
+        },
+        action: {
+          type: 'object', additionalProperties: true,
+          description: '动作信息。不传会自动继承上一次 vdisplay_input 的。',
+          properties: {
+            kind: { type: 'string', enum: ['tap', 'swipe', 'text', 'key'] },
+            nx: { type: 'number' }, ny: { type: 'number' },
+            nx1: { type: 'number' }, ny1: { type: 'number' },
+            nx2: { type: 'number' }, ny2: { type: 'number' },
+            label: { type: 'string', description: '这次做了什么，比如"点了确定"' },
+          },
+        },
+      },
+    },
+    output: out(),
+  };
+}
+
 export function tapIdSpec() {
   const out = () => ({
     type: 'object',

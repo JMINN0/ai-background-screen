@@ -1236,6 +1236,18 @@ export async function input(args) {
       return "\n[" + parts.join(" · ") + "]";
     } catch { return ""; }
   })();
+  /* **记下这次动作**（2026-12-01 加）：
+   * vdisplay_burst 会用它画轨迹、写标签，AI 不用重复传参。
+   */
+  _lastAction = {
+    kind,
+    nx: args?.nx, ny: args?.ny,
+    nx1: args?.nx1, ny1: args?.ny1,
+    nx2: args?.nx2, ny2: args?.ny2,
+    label: kind === 'tap' ? '点击' : (kind === 'swipe' ? '滑动' : kind),
+  };
+  _lastActionAt = r.frameAt || 0;
+
   return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _changedText };
 }
 
@@ -3754,12 +3766,102 @@ export async function live(args) {
   };
 }
 
+/* **上一次操作的记录**（2026-12-01 加）。
+ *
+ * 用途：`vdisplay_burst` 默认继承这里的信息，
+ * 这样 AI 点完直接调 burst，图上就自动带轨迹和标签，不用重复传参。
+ */
+let _lastAction = null;
+let _lastActionAt = 0;
+
+
 /**
  * 从视频流里取一张**最新帧**（比 vdisplay_shot 快得多）。
  *
  * 前提：必须先 `vdisplay_live action=start`，而且**画面要动** ——
  * scrcpy 只在内容变化时发帧，静止的屏一个包都不发。
  */
+/**
+ * **抓「操作前后」的帧序列，拼成一张带标注的图**（2026-12-01 加）。
+ *
+ * 用户需求：AI 每做一步都要「看一眼画面」才知道点对没点对。
+ * 普通截图只有「现在」；这个能拿到「刚才到现在」的过程。
+ *
+ * 比连续截图快 5 倍：一条 ffmpeg 命令解码 9 帧（350ms vs 2.2 秒）。
+ */
+export async function burstCapture(args) {
+  try {
+    /* **必须先启动解码器**，不然没有视频缓冲可用 */
+    const live = await vd.startLive({ quality: Number(args?.quality) || 5 });
+    if (!live || live.ok === false) {
+      return {
+        text: '视频解码器起不来：' + String(live?.hint || '未知原因')
+          + '\n这种情况请用 vdisplay_shot（截图，静止也能截）或者 vdisplay_text。',
+        ok: false,
+        fallback: 'vdisplay_shot',
+      };
+    }
+    const videoMod = await import('./video.js');
+    const st = vd.videoReader();
+    if (!st) {
+      return { text: '视频流还没接上，重试一次或者用 vdisplay_shot。', ok: false };
+    }
+
+    const o = args || {};
+    const cols = Number(o.cols) || 3;
+    const rows = Number(o.rows) || 3;
+    const cellWidth = Number(o.cellWidth) || Number(o.width) || 138;
+
+    /* 动作信息：要么调用方显式给，要么从上一次 input 自动继承 */
+    let action = o.action || null;
+    if (!action && _lastAction) action = _lastAction;
+    const atFrame = o.atFrame !== undefined ? Number(o.atFrame) : (_lastActionAt || 0);
+
+    const r = await videoMod.burstJpeg(st, { cols, rows, cellWidth, action, atFrame });
+    if (!r.ok) {
+      return {
+        text: `抓帧失败：${r.hint || '未知'}。改用 vdisplay_shot 单张截图。`,
+        ok: false,
+        hint: r.hint,
+        fallback: 'vdisplay_shot',
+      };
+    }
+
+    const ms = Math.round(r.spanMs || 0);
+    const lines = [
+      `帧序列：${r.path}`,
+      `${r.cols}×${r.rows} = ${r.cells} 格，每格 ${r.cellW}×${r.cellH}，画布 ${r.canvasW}×${r.canvasH}`,
+      `覆盖最近约 ${(ms / 1000).toFixed(1)} 秒（${r.frames} 个包，${Math.round(r.fps)} fps）`,
+      '',
+      '**怎么读这张图**：',
+      '· 每格左上角 = 相对「操作时刻」的毫秒数（负数是操作前）',
+      '· 每格右上角 = 阶段（点击前/点击中/点击后）+ 序号',
+      '· 格子边框颜色也区分阶段：蓝=前 黄=中 绿=后',
+      '· 红色十字 = 点了哪里；青色→红色虚线 = 滑动轨迹',
+      '· 底部标签 = 这次做了什么',
+      '',
+      '用 read_image 打开看。如果太糊，调 cellWidth（168 → 324 token，210 → 510 token）。',
+    ];
+    if (!action) {
+      lines.push('', '（这次没有动作信息，所以图上没有轨迹标记。'
+        + '先调 vdisplay_input，再调这个，会自动带上。）');
+    }
+    return {
+      text: lines.join('\n'),
+      ok: true,
+      path: r.path,
+      cells: r.cells,
+      canvasW: r.canvasW,
+      canvasH: r.canvasH,
+      spanMs: ms,
+      fps: Math.round(r.fps),
+    };
+  } catch (e) {
+    return { text: '抓帧出错：' + String(e?.message || e).slice(0, 150), ok: false };
+  }
+}
+
+
 export async function liveShot(args) {
   const r = await vd.liveShot({
     dir: String(args?.dir || '/tmp'),

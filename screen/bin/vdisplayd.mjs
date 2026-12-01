@@ -415,6 +415,7 @@ const ACTIONS = {
         screen_use: 'use',
         screen_close: 'destroy',
         screen_pool_list: 'list',
+        vdisplay_burst: 'burstCapture',
         screen_claim: 'claim',
         screen_release: 'release',
     };
