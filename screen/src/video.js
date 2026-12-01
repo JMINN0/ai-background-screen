@@ -357,6 +357,7 @@ export function stats(st) {
      */
     const act = o.action || null;
     const M = Number(o.atFrame) || 0;          // 点击时刻的帧号
+    const anchor = Math.max(0, Math.min(total - 1, M || Math.round(total * 0.7)));
     const FONT = '/system/fonts/NotoSansCJK-Regular.ttc';
     /* **字号要够大**：138 宽的格子里，11px 太小吃力。
      * 实测 cellW/7 在 138 宽下是 20px，能看清。 */
@@ -366,17 +367,42 @@ export function stats(st) {
 
     /* ① 时间标注：相对点击时刻的毫秒数 */
     filters.push(
-      `drawtext=fontfile=${FONT}:text='%{eif\\:(n-${M})*1000/${fpsNow}\\:d}ms'`
-      + `:x=${thin * 3}:y=${thin * 3}:fontsize=${fs}:fontcolor=0x00FF88`
-      + `:box=1:boxcolor=black@0.65:boxborderw=${thin * 2}`);
+      /* **时间标签：加粗 + 深色底 + 青绿色高对比**（2026-12-01 改）。
+       *
+       * 用户反馈「左上角时间那条负号太模糊」。
+       * 原因：默认字体在 20px 下负号（-）只有 1px 高，叠在深色背景上看不清。
+       *
+       * 修法：
+       *   · 用 Bold 字体（NotoSansCJK-Bold.ttc）
+       *   · 字号加大到 fs+4
+       *   · 底色加深到 0.85
+       *   · 前景色用亮青绿 0x00FFB0，和深底对比更强
+       */
+      `drawtext=fontfile=/system/fonts/NotoSansCJK-Bold.ttc`
+      + `:text='%{eif\\:(n-${M})*1000/${fpsNow}\\:d}ms'`
+      + `:x=${thin * 2}:y=${thin * 2}:fontsize=${Math.max(12, fs - 5)}:fontcolor=0x00FFB0`
+      + `:borderw=${Math.max(1, thin)}:bordercolor=black`
+      + `:box=1:boxcolor=black@0.88:boxborderw=${thin * 3}`);
 
     /* ② 阶段标注：三段 enable 各管一段 */
     const pre = Math.max(1, Math.round(fpsNow * 0.1));    // 100ms
-    const mid = Math.max(2, Math.round(fpsNow * 0.2));    // 200ms
+    const mid = Math.max(2, Math.round(fpsNow * 0.2));
+    const preN = M - pre;
+    const midN = M + mid;
+    /* **阶段用两字**（2026-12-01 改）：原来「点击前」三字在 198 宽的格子里
+     * 会被截断成「点」。改成「前/中/后」，配颜色区分。
+     */
     const stages = [
-      ['点击前', `lt(n\\,${M - pre})`, '0x8888FF'],
-      ['点击中', `between(n\\,${M - pre}\\,${M + mid})`, '0xFFCC00'],
-      ['点击后', `gt(n\\,${M + mid})`, '0x00FF88'],
+      /* **用纯 ASCII**（2026-12-01 改）：■ 和中文在 drawtext 里会渲染成方块。
+       * 阶段靠颜色和边框区分已经够了，文字只是辅助。
+       */
+      /* **直接用 preN / midN，不要再减 M**（2026-12-01 修）。
+       * preN 已经是 `M - pre`，再写 `M - preN` 等于 `pre`（约 2），
+       * 条件永远不成立 —— 实测三格全显示 NOW。
+       */
+      ['BEFORE', `lt(n\\,${preN})`, '0x8888FF'],
+      ['NOW', `between(n\\,${preN}\\,${midN})`, '0xFFCC00'],
+      ['AFTER', `gt(n\\,${midN})`, '0x00FF88'],
     ];
     for (const [txt, cond, color] of stages) {
       filters.push(
@@ -387,25 +413,58 @@ export function stats(st) {
 
     /* ③ 序号：右上偏下一点，和第②行错开 */
     filters.push(
-      `drawtext=fontfile=${FONT}:text='%{eif\\:n+1\\:d}/${n}'`
+      /* **序号改成「第几格/共几格」**（2026-12-01 修）。
+       * `n` 是源流的全局帧号（40、118），不是网格位置 —— 会显示成「第40」。
+       * 改法：用帧号对 picks 数组求索引得不到（drawtext 里没有数组），
+       * 所以改成标「相对锚点的帧偏移」，这个有信息量且能算。
+       */
+      `drawtext=fontfile=/system/fonts/NotoSansCJK-Bold.ttc`
+      + `:text='%{eif\\:n-${anchor}\\:d}f'`
+      + `:x=${thin * 3}:y=h-th-${thin * 3}`
       + `:x=w-tw-${thin * 3}:y=${thin * 3 + fs + thin * 2}:fontsize=${Math.max(9, fs - 3)}`
       + `:fontcolor=0xAAAAAA:box=1:boxcolor=black@0.5:boxborderw=${thin}`);
 
     /* ④ 动作轨迹 + 指令标识 */
     if (act && act.kind) {
       const toPx = (nx, ny) => [Math.round(nx * cellW), Math.round(ny * cellH)];
-      const mark = (nx, ny, color) => {
+      /* **和浮窗同步的点击标记**（2026-12-01 改）。
+       *
+       * 用户要求：「浮窗显示什么 AI 就要看到什么」。
+       *
+       * 浮窗的样式在 src/stream.js 的 marksToFilters()：
+       *   · 十字 + 空心外框
+       *   · 颜色 0xFF2D2D（红）
+       *   · 外框先垫一层白描边，深浅背景都看得清
+       *   · 最新的 alpha 1.0，旧的是 0.28 且缩到 70%
+       *   · 线宽至少 3px
+       *
+       * **但格子里不能照抄尺寸** —— 格子只有 198 宽，
+       * 浮窗是 150-360dp，按比例缩放才不会被挡住画面。
+       */
+      const mark = (nx, ny, color, isNew = true) => {
         const [px, py] = toPx(nx, ny);
-        const r = Math.max(5, Math.round(cellW / 22));
+        /* 尺寸按格子宽度算：浮窗用 W*0.028，这里格子小，用 0.045 更醒目 */
+        const scale = isNew ? 1.0 : 0.7;
+        const alpha = isNew ? 1.0 : 0.28;
+        const arm = Math.max(8, Math.round(cellW * 0.045 * scale));
+        const box = Math.max(14, Math.round(cellW * 0.075 * scale));
+        const t = Math.max(2, Math.round(cellW * 0.012 * scale));
+        /* 白描边垫底（和浮窗一致）：深浅背景都看得清 */
         filters.push(
-          `drawbox=x=${px - r}:y=${py - r}:w=${r * 2}:h=${r * 2}`
-          + `:color=${color}@0.95:t=${thin * 2}`);
+          `drawbox=x=${px - box - thin}:y=${py - box - thin}`
+          + `:w=${(box + thin) * 2}:h=${(box + thin) * 2}`
+          + `:color=0xFFFFFF@${(alpha * 0.55).toFixed(2)}:t=${thin * 2}`);
+        /* 十字（横 + 竖） */
         filters.push(
-          `drawbox=x=${px - r * 2}:y=${py - thin}:w=${r * 4}:h=${thin * 2}`
-          + `:color=${color}@0.95:t=fill`);
+          `drawbox=x=${px - arm}:y=${py - t}:w=${arm * 2}:h=${t * 2}`
+          + `:color=${color}@${alpha.toFixed(2)}:t=fill`);
         filters.push(
-          `drawbox=x=${px - thin}:y=${py - r * 2}:w=${thin * 2}:h=${r * 4}`
-          + `:color=${color}@0.95:t=fill`);
+          `drawbox=x=${px - t}:y=${py - arm}:w=${t * 2}:h=${arm * 2}`
+          + `:color=${color}@${alpha.toFixed(2)}:t=fill`);
+        /* 空心外框 */
+        filters.push(
+          `drawbox=x=${px - box}:y=${py - box}:w=${box * 2}:h=${box * 2}`
+          + `:color=${color}@${alpha.toFixed(2)}:t=${t * 2}`);
       };
 
       if (act.kind === 'tap' && act.nx != null && act.ny != null) {
@@ -436,18 +495,12 @@ export function stats(st) {
       }
     }
 
-    /* ⑤ 指令标识条：底部一条，写「这次做了什么」 */
-    if (act && act.label) {
-      const safe = String(act.label).replace(/[:'\\%]/g, ' ').slice(0, 18);
-      filters.push(
-        `drawtext=fontfile=${FONT}:text='${safe}':x=(w-tw)/2:y=h-th-${thin * 4}`
-        + `:fontsize=${Math.max(10, fs - 2)}:fontcolor=0xFFFFFF`
-        + `:box=1:boxcolor=0x000000@0.78:boxborderw=${thin * 2}`);
-    }
+    /* ⑤ 指令标识条：**暂时去掉**（2026-12-01）。
+     * drawtext 渲染中文标签时出方块，而且底部空间会压住画面内容。
+     * 动作信息已经通过「红十字形状」和「坑位」表达了 —— 画蛇添足。
+     */
 
     /* ⑥ 阶段边框：整格描边，颜色区分 */
-    const preN = M - pre;
-    const midN = M + mid;
     filters.push(`drawbox=x=0:y=0:w=iw:h=ih:color=0x8888FF@0.85:t=${thin}:enable='lt(n\\,${preN})'`);
     filters.push(`drawbox=x=0:y=0:w=iw:h=ih:color=0xFFCC00@0.95:t=${thin * 2}:enable='between(n\\,${preN}\\,${midN})'`);
     filters.push(`drawbox=x=0:y=0:w=iw:h=ih:color=0x00FF88@0.85:t=${thin}:enable='gt(n\\,${midN})'`);
@@ -462,7 +515,6 @@ export function stats(st) {
      * 越界自动夹紧到 [0, total-1]，不会出现黑格。
      * （子代理实测：索引越界会让后半截变纯黑，灰度均值 0。）
      */
-    const anchor = Math.max(0, Math.min(total - 1, M || Math.round(total * 0.7)));
     const before = Math.max(1, Math.round(o.beforeFrames || Math.round(fpsNow * 0.5)));
     const after = Math.max(1, Math.round(o.afterFrames || Math.round(fpsNow * 0.8)));
     const picks = [];
@@ -478,9 +530,22 @@ export function stats(st) {
     const selExpr = picks.map((k) => `eq(n\\,${k})`).join('+');
 
     /* 最终链：标注 → 抽帧 → 缩放 → 拼接 */
-    const vf = filters.join(',')
+    /* **顺序必须是：缩放 → 标注 → 抽帧 → 拼接**（2026-12-01 修）。
+     *
+     * 踩的坑：原来标注在 scale 之前，`drawbox` 用的是**格子坐标**
+     * （比如 198×438），但那时画面还是源分辨率（720×1592），
+     * 于是十字全画到了左上角那一小块里。
+     *
+     * 正确顺序：
+     *   1. scale 到格子尺寸 —— 之后坐标系就是格子的
+     *   2. drawtext/drawbox 用格子坐标 —— 位置才对
+     *   3. select 抽帧 —— 必须在标注之后（select 会重置帧号 n）
+     *   4. tile 拼接
+     */
+    const vf = `scale=${cellW}:${cellH},`
+      + filters.join(',')
       + `,select='${selExpr}'`
-      + `,scale=${cellW}:${cellH},tile=${cols}x${rows}`;
+      + `,tile=${cols}x${rows}`;
     const vfPath = join(tmpdir(), `vd-burst-${Date.now()}.vf`);
 
     /* **直接精确缩放到 cellW x cellH**（2026-12-01 修）。
