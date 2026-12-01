@@ -411,19 +411,10 @@ export function stats(st) {
         + `:box=1:boxcolor=black@0.65:boxborderw=${thin * 2}`);
     }
 
-    /* ③ 序号：右上偏下一点，和第②行错开 */
-    filters.push(
-      /* **序号改成「第几格/共几格」**（2026-12-01 修）。
-       * `n` 是源流的全局帧号（40、118），不是网格位置 —— 会显示成「第40」。
-       * 改法：用帧号对 picks 数组求索引得不到（drawtext 里没有数组），
-       * 所以改成标「相对锚点的帧偏移」，这个有信息量且能算。
-       */
-      `drawtext=fontfile=/system/fonts/NotoSansCJK-Bold.ttc`
-      + `:text='%{eif\\:n-${anchor}\\:d}f'`
-      + `:x=${thin * 3}:y=h-th-${thin * 3}`
-      + `:x=w-tw-${thin * 3}:y=${thin * 3 + fs + thin * 2}:fontsize=${Math.max(9, fs - 3)}`
-      + `:fontcolor=0xAAAAAA:box=1:boxcolor=black@0.5:boxborderw=${thin}`);
-
+    /* **③ 帧偏移标签已删除**（2026-12-01 用户反馈）：
+     * 显示「-29f」帧数，但左上角已有毫秒 —— 信息完全重复。
+     * 而且位置正好挡住蓝牙开关和列表文字。
+     */
     /* ④ 动作轨迹 + 指令标识 */
     if (act && act.kind) {
       const toPx = (nx, ny) => [Math.round(nx * cellW), Math.round(ny * cellH)];
