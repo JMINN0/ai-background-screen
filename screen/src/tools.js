@@ -1118,7 +1118,13 @@ export async function input(args) {
      */
     const _wantShot = args?.shotAfter !== false;   // 默认 true
     if (r.ok !== false && _wantShot) {
-    const shot = await vd.shot('/tmp', { width: Number(args?.width) || 540 });
+    /* **418 是 token 甜点**（2026-12-01 实测）：
+     * 42px 网格下 418 宽 = 10x22 格 = 220 token；
+     * 540 宽 = 13x29 格 = 377 token（多 71%）。
+     * 实测 418 宽文字仍可读（设置页的「智能网络加速」能认出来），
+     * 再小到 100 宽就只认得标题了。
+     */
+    const shot = await vd.shot('/tmp', { width: Number(args?.width) || 418 });
     if (shot.ok) {
       shotInfo = shot.unchanged
         ? `\n画面：${shot.path}（和上次一样，可直接复用）`
