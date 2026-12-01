@@ -1920,7 +1920,18 @@ export async function returnToMain(args = {}) {
     const [pp, pa] = prev.split('/');
     for (let i = 0; i < 12; i += 1) {
       tries = i + 1;
-      await vd.shell(`am start -n ${shq(pp + '/' + pa)} 2>&1`).catch(() => {});
+      /* **必须带 --display 0，否则会启动到错误的屏**（2026-12-02 修）。
+       *
+       * 用户实测：「在 YouTube 看视频时，视频莫名其妙变成官方最小化窗口」。
+       *
+       * 根因：这句漏了 `--display 0`，而上面第 1914 行的主启动有。
+       * 后果：把用户原来的 App 拉回前台时，`am start` 不知道去哪个屏，
+       * 系统可能选错显示器 → 用户正看着的 YouTube 被挤成 PiP 小窗。
+       *
+       * 而且这段是**循环 12 次**（下面 for 循环），每次都调用一次，
+       * 一旦某次判断失误就会连着拉起 12 个窗口。
+       */
+      await vd.shell(`am start --display 0 -n ${shq(pp + '/' + pa)} 2>&1`).catch(() => {});
       await new Promise((r) => setTimeout(r, 400));
       let now = '';
       try { now = await vd.mainFocus(); } catch { /* ignore */ }

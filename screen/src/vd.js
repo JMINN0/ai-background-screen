@@ -1080,8 +1080,27 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
       const _onVd = await shell(`dumpsys window displays 2>/dev/null | grep -A30 "mDisplayId=${state.displayId}" | grep -c "${pkg}"`);
       const _alreadyThere = Number(String(_onVd).trim()) > 0;
       if (!_alreadyThere) {
-        await shell(`am force-stop ${pkg}`);
-        await sleep(600);
+        /* **绝不动用户正在主屏用的 App**（2026-12-02 修，用户实测踩到）。
+           *
+           * 用户现象：「在 YouTube 看视频时，视频莫名变成官方最小化窗口」。
+           *
+           * 根因：`am force-stop <pkg>` 是**整包级**的 ——
+           * 一个 App 只有一个进程，主屏和虚拟屏共享它。
+           * 所以清理虚拟屏上的 App 时，会把主屏上正在看的那份一起杀掉，
+           * 系统于是把视频转成 PiP 小窗（YouTube 的行为），
+           * 或者干脆退回桌面。
+           *
+           * 修法：先查主屏当前前台，如果是同一个包，**跳过 force-stop**。
+           * 代价是虚拟屏上残留那个 App —— 但比骚扰用户好得多。
+           */
+        let _mainPkgNow = '';
+        try { _mainPkgNow = String(await mainFocus() || '').split('/')[0].trim(); } catch { /* ignore */ }
+        if (_mainPkgNow && _mainPkgNow === pkg) {
+          console.error(`[vd] 跳过 force-stop ${pkg} —— 用户正在主屏用它`);
+        } else {
+          await shell(`am force-stop ${pkg}`);
+          await sleep(600);
+        }
       }
       killed.push(pkg);
     }

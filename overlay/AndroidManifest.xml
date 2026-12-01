@@ -23,12 +23,22 @@
              插件会自动这样做，用户不需要手动启动。 -->
         <!-- **必须 singleTask**：重复 am start 不能堆出多个 Activity/进程。
              实机踩到过两个 overlay 进程同时存在、旧窗口残留 4 个的情况。 -->
+        <!-- **不能抢前台焦点**（2026-12-02 修）。
+             用户实测：「在 YouTube 看视频时，视频莫名变成官方最小化窗口」。
+             根因：这个 Activity 每次 am start 都会短暂抢到前台焦点，
+             把用户正在看的 App 挤走 —— YouTube 就变成 PiP 小窗。
+
+             改用 NoDisplay 主题：Activity 完全不渲染、不抢焦点，
+             只做「收 Intent → 起 Service」这一件事。
+             singleTask 保留（防重复起进程），noHistory 保留（不自留）。 -->
         <activity android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
             android:excludeFromRecents="true"
             android:noHistory="true"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
+            android:taskAffinity=""
+            android:finishOnTaskLaunch="true"
+            android:theme="@android:style/Theme.NoDisplay" />
 
         <!-- 探针：以 App 身份打印 DisplayManager 视角，用来验证虚拟屏对别的 App 可不可见。
              只在排查时用，不参与正常运行。 -->
