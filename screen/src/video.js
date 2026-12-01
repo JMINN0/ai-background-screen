@@ -297,7 +297,10 @@ export function stats(st) {
     const cols = Math.max(1, Math.min(4, Number(o.cols) || 3));
     const rows = Math.max(1, Math.min(4, Number(o.rows) || 3));
     const n = cols * rows;
-    const cellW = Math.max(60, Math.min(400, Number(o.cellWidth) || 138));
+    /* **默认 198**（2026-12-01 改）：用户实测 138 宽时标注看不清。
+     * 198 → 画布 594×1314 = 480 token，每格能读清文字和时间。
+     * 500 token 是用户明确给的预算上限。 */
+    const cellW = Math.max(60, Math.min(400, Number(o.cellWidth) || 198));
     const sw = Number(st.width) || 720;
     const sh = Number(st.height) || 1592;
     const cellH = Math.max(60, Math.round(cellW * sh / sw));

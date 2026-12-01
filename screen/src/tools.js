@@ -3849,7 +3849,8 @@ export async function burstCapture(args) {
     const o = args || {};
     const cols = Number(o.cols) || 3;
     const rows = Number(o.rows) || 3;
-    const cellWidth = Number(o.cellWidth) || Number(o.width) || 138;
+    /* 默认 198：用户反馈 138 太糊，500 token 预算下 198 最合适 */
+    const cellWidth = Number(o.cellWidth) || Number(o.width) || 198;
 
     /* 动作信息：要么调用方显式给，要么从上一次 input 自动继承 */
     let action = o.action || null;
