@@ -812,7 +812,17 @@ export async function startDecoder(st, o = {}) {
       dec.frames += 1;
       dec.latestAt = Date.now();
       // 自举帧按数量跳过（见上面说明），跳完才开始记传感器
-      if (dec.skipFrames > 0) { dec.skipFrames -= 1; } else pushSensor(st, buf, dec);
+      if (dec.skipFrames > 0) {
+        dec.skipFrames -= 1;
+        /* **保底：自举帧跳完但流里没有新帧时，强制清零**（2026-12-01 加）。
+         * 前面三版 skipFrames 都算多了，导致传感器长时间为空。
+         * 这里加个保险：如果已经跳了很多但流里的帧数没再增长，
+         * 说明自举数据早解析完了，剩下的跳过毫无意义。
+         */
+        if (dec.skipFrames > 0 && dec.frames > st.frames + 5) {
+          dec.skipFrames = 0;
+        }
+      } else pushSensor(st, buf, dec);
     }
     // 这里原来有一行 `if (acc.length > THUMB_BYTES*4) acc = Buffer.alloc(0)`。
     // 它是死代码（while 退出时 acc 必然 < 1024），而且**万一触发就会丢掉
@@ -851,7 +861,37 @@ export async function startDecoder(st, o = {}) {
        * 改成：自举喂了多少帧，就让解码器跳过多少帧 —— `-fps_mode passthrough`
        * 保证出帧数与入帧数 1:1，所以这个计数是准的。
        */
-      dec.skipFrames = st.packets.length;
+      /* **跳过数要限上限**（2026-12-01 修）。
+       *
+       * 原来 `dec.skipFrames = st.packets.length`。缓冲满时是 398，
+       * 22fps 下要跳 18 秒 —— 这 18 秒里 sensor 一直是空的，
+       * 于是 wait_stable 报「MAD ?」、roi 挑不出区域、
+       * 「建屏自动启动区域感知」等于白做。
+       *
+       * 上限 120（约 5.5 秒）：足够覆盖自举尾巴，
+       * 又不至于让传感器长时间不可用。
+       */
+      /* **跳过数改为「自举实际喂进去的帧数」，不是缓冲包数**（2026-12-01 再修）。
+       *
+       * 上一版用 min(120, packets.length) —— 但 packets 是**全部历史包**，
+       * 而 h264(st) 只取「最近关键帧到末尾」那一段。两者不等，
+       * 于是跳过的数量多于实际喂进去的帧数，解码器出完就没有更多帧可跳，
+       * **skipFrames 永远卡在剩余值上，传感器一直空**（实测 11 卡了十几秒）。
+       *
+       * 正确做法：数一下 h264(st) 里到底有多少个 NAL 单元。
+       * 一帧一个 VCL NAL，直接按 0x00000001 分隔符数。
+       */
+      /* **跳过数用固定上限**（2026-12-01 三修）。
+       *
+       * 前三版都错了：
+       *   v1 `st.packets.length`       → 缓冲满时 398，要跳 18 秒
+       *   v2 `min(120, packets.length)` → 仍多于实际喂入帧
+       *   v3 数 NAL                     → 一个 NAL 不等于一帧，算出 79 > 流里 77 帧
+       *
+       * 根本问题：**自举喂进去多少帧无法准确预知**。
+       * 保守设 60（约 2.7 秒）；配合下面的「帧不再增长就清零」保底。
+       */
+      dec.skipFrames = 60;
     } catch { /* 起不来就退回等待模式 */ }
   }
 

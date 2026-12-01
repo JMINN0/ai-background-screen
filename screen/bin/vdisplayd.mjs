@@ -162,6 +162,32 @@ const ACTIONS = {
      * 写在 startIdleWatch 内部的话，这里赋值会抛 ReferenceError 被吞掉，
      * 60 秒宽限期永远读到 0 = 从来没生效（同型 bug 第三次）。 */
     if (r && (r.ok || r.text)) lastStreamStartAt = Date.now();
+
+    /* **建屏后自动启动视频解码器**（2026-12-01 加）。
+     *
+     * 子代理审查指出：startDecoder 只在 vdisplay_live action=start
+     * 被调用时才启动，而建屏时不会 —— 于是**免费的区域感知用不上**。
+     *
+     * 区域感知（pushSensor）每帧算 32×32 灰度 + bbox + MAD，
+     * 这些数据能直接支撑：
+     *   · vdisplay_wait_stable（判断画面稳了没）
+     *   · vdisplay_roi（自动挑值得看的区域）
+     *   · vdisplay_diff（便宜的变化量和区域）
+     *
+     * 没有它，这些工具都要退化成「截两张图自己比」，慢一个量级。
+     *
+     * **异步启动不阻塞**：解码器冷启动要等一个关键帧（约 10 秒），
+     * 如果同步等，建屏就要多花 10 秒。所以这里 fire-and-forget，
+     * 建屏照常返回；解码器在后台慢慢就绪。
+     */
+    if (r && r.ok) {
+      setTimeout(async () => {
+        try {
+          const vdMod = await import('../src/vd.js');
+          await vdMod.startLive({ quality: 5 });
+        } catch { /* 解码器起不来不影响建屏 */ }
+      }, 800);   // 等 800ms 让视频 socket 先连上
+    }
     return r;
   },
   async stop(args) {
