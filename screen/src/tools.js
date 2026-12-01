@@ -1398,53 +1398,15 @@ export async function shot(args) {
     return { text: lines.join('\n') };
   }
 
-  // frames>1 → 连拍拼网格（看运动用）
-  const st = await vd.status();
-  if (!st.running) return { text: '虚拟屏没在运行。先 vdisplay_start 建屏、vdisplay_launch 投 App。' };
-  if (!st.sfId) return { text: '没拿到 SurfaceFlinger id，先 vdisplay_status 确认屏状态。' };
-
-  const r = await timeline.capture({
-    sfId: st.sfId,
-    frames,
-    intervalMs: args?.intervalMs === undefined ? 300 : Math.max(0, Number(args.intervalMs) || 0),
-    /* **默认 138 而不是 262**（2026-12-01 改）：
-     * 42px 网格下 138×3=414 宽、305×3=915 高，正好 10×22=220 token ——
-     * 和一张单图同价，却能看 9 个时间点。
-     * 原来默认 262 → 画布 786×1737 = 798 token，是整个 tool 里最贵的档。
-     * 想看细节就显式传 width: 210+（代价是 token 翻倍）。 */
-    cellWidth: Number(args?.width) || 138,
-    dir: String(args?.dir || '/tmp'),
-    // 网格也不自动裁壳了，理由同上（壳的上下分布不可靠）。
-    crop: 'none',
-  });
-  if (!r.ok) return { text: `抓时间线失败：${r.hint}` };
-
-  // **报真实采样情况，不要拿公式糊弄。**
-  // 上一版写 `(cells-1)*intervalMs`，固定说"2.4 秒、间隔 300ms"——
-  // 但采样已经改成自适应了，静止画面实际只采了 1.2 秒、只拿到 1 个不同帧，
-  // 模型看到 9 个一样的格子 + "2.4 秒"会以为这段时间画面一直在变。
-  const shape = r.canvasW > r.canvasH ? '横屏' : '竖屏';
-  const distinct = r.distinct ?? r.captured;
-  const sampled = (r.sampledElapsedMs || 0) / 1000;
-  const lines = [
-    `时间线拼图：${r.path}`,
-    `${r.cols}×${r.rows} = ${r.cells} 格，每格 ${r.cellW}×${r.cellH}，画布 ${r.canvasW}×${r.canvasH}（${shape}）`,
-  ];
-  if (distinct <= 1) {
-    lines.push('**画面基本没动**：只采到 1 个不同帧，其余是重复帧填满网格。'
-      + `实际采样约 ${sampled.toFixed(1)} 秒 —— 不代表这段时间有变化。`);
-  } else if (distinct < r.cells) {
-    lines.push(`**采到 ${distinct} 个不同帧**（其余 ${r.cells - distinct} 格是重复填充），`
-      + `实际采样约 ${sampled.toFixed(1)} 秒。画面变化不多。`);
-  } else {
-    lines.push(`**${distinct} 个帧各不相同**，按画面变化自适应采样，实际采样约 ${sampled.toFixed(1)} 秒。`);
-  }
-  lines.push(
-    '用 read_image 打开它，从左到右、从上到下就是时间顺序。',
-    '',
-    '这个尺寸只能看「结构、位置、有没有动」，读不出屏幕上的小字和数字。要读数字请用 frames=1 单帧，或用 vdisplay_text。',
-  );
-  return { text: lines.join('\n') };
+  /* **多帧分支已删除**（2026-12-02 用户要求）。
+   *
+   * 原来走 timeline.capture()：adb screencap 连拍，1.9-2.5fps，
+   * 抓不到几百毫秒的转场。子代理实测连 4 次都只采到 1 个不同帧。
+   *
+   * 现在统一用 vdisplay_burst（读视频缓冲 20-60fps，能回溯操作前）。
+   * 两个都留会让 AI 选错慢的那个。
+   */
+  return { text: '多帧模式已移除。要看「刚才发生了什么」请用 vdisplay_burst。' };
 }
 
 export async function mainShot(args) {

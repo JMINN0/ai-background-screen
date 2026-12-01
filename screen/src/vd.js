@@ -1620,6 +1620,33 @@ export async function takeStopRequest() {
  */
 export async function reconnectControl() {
   try {
+  /* **port 丢了就从 adb forward 反查**（2026-12-02 修）。
+   *
+   * 用户实测踩到：复用旧屏时报「视频流没接上（屏可能没起）」，
+   * 但屏明明在跑。根因：`state.port` 是 `28000 + 随机数`，
+   * 进程重启后就丢了，持久化文件里也是 null。
+   *
+   * 而 adb forward 隧道**仍然存在**（tcp:28xxx → localabstract:scrcpy_<scid>），
+   * 所以可以反查：列出所有 forward，找 localabstract 匹配当前 scid 的那条，
+   * 从里面取出 tcp 端口。
+   */
+  if (state.displayId && state.scid && !state.port) {
+    try {
+      /* **用 adb() 不是 shell()**（2026-12-02 修，第一次写错）。
+     * `shell(cmd)` 内部会拼成 `adb shell <cmd>` —— 等于在手机上再跑一次 adb，
+     * 那当然看不到宿主机的 forward 列表。
+     * 直接调 adb(['forward','--list']) 才对。
+     */
+    const _fr = await adb(['forward', '--list'], 8000).catch(() => ({ out: '', err: '' }));
+    const _fl = `${_fr.out || ''}${_fr.err || ''}`;
+      /* 格式：127.0.0.1:5555 tcp:28429 localabstract:scrcpy_xxx */
+      for (const _line of String(_fl || '').split('\n')) {
+        if (!_line.includes('scrcpy_' + state.scid)) continue;
+        const _m = _line.match(/tcp:(\d+)/);
+        if (_m) { state.port = Number(_m[1]); break; }
+      }
+    } catch { /* 查不到就按失败处理 */ }
+  }
     if (!state.displayId || !state.scid || !state.port) return false;
     if ((state.sockets?.length || 0) >= 2) return true;   // 已经连着
     const target = await adbTarget();
