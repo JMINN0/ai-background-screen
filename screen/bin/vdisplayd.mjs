@@ -1187,6 +1187,42 @@ async function main() {
     handle(req, res).catch((e) => send(res, 500, { error: e?.message || String(e) }));
   });
 
+  /* **单例检查：已经有一个活的 daemon 就别再起**（2026-12-02 加）。
+   *
+   * 用户实测踩到：两个 daemon 同时跑（pid 5036 + 8519）。
+   * 后果：
+   *   · 各自写 cli-daemon.json，互相覆盖 → 谁都不知道该连哪个
+   *   · 各自管自己建的屏 → 系统里出现 1795、1797 两块虚拟屏
+   *   · AI 操作 A 屏，被 B 屏上的操作带歪（实测「App 自己变成设置」）
+   *
+   * 为什么会这样：`server.listen(0)` 是随机端口，两个进程都能起成功，
+   * 没有任何互斥。
+   *
+   * 现在：启动前先读状态文件，如果那个 pid 还活着并且能 ping 通，
+   * 就打印提示并退出 —— 让调用方去连已经有的那个。
+   */
+  try {
+    const { readFileSync: _rf } = await import('node:fs');
+    const _old = JSON.parse(_rf(STATE_FILE, 'utf8'));
+    if (_old && _old.pid && _old.pid !== process.pid) {
+      let _alive = false;
+      try { process.kill(_old.pid, 0); _alive = true; } catch { _alive = false; }
+      if (_alive) {
+        /* 还要确认它真的在服务（不是僵尸 pid 被复用） */
+        let _pong = false;
+        try {
+          const _r = await fetch(`http://127.0.0.1:${_old.port}/health`,
+            { signal: AbortSignal.timeout(1200) });
+          _pong = _r.ok;
+        } catch { _pong = false; }
+        if (_pong) {
+          console.error(`[vdisplayd] 已有 daemon 在跑（pid ${_old.pid}, port ${_old.port}），本进程退出`);
+          process.exit(0);
+        }
+      }
+    }
+  } catch { /* 文件不存在或读坏了，正常启动 */ }
+
   await new Promise((resolve, reject) => {
     server.once('error', reject);
     server.listen(0, '127.0.0.1', resolve);

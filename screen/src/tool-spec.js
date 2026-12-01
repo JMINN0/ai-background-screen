@@ -68,8 +68,19 @@ export function startSpec() {
         description: '视频流帧率上限，默认 60。传 0 表示不限。'
           + '以前没这个参数等于无限帧率，实测 3D 游戏会跑到 145fps，白烧 CPU 和带宽。',
       },
-      width: { type: 'integer', description: '宽度，默认 720。' },
-      height: { type: 'integer', description: '高度，默认 1280。' },
+        /* **别写死「默认 720x1280」**（2026-12-02 修）。
+         * 实际默认值按物理屏比例自动算（这台机 1216x2688 → 720x1592）。
+         * 原来描述写「默认 1280」，AI 就会显式传 height:1280，
+         * 建出比例不对的屏 —— 子代理实测就这么踩了，然后一路歪。
+         */
+        width: {
+          type: 'integer',
+          description: '**不建议传**。不传 = 按物理屏比例自动算（这台机 720）。',
+        },
+        height: {
+          type: 'integer',
+          description: '**不建议传**。不传 = 按物理屏比例自动算（这台机 1592）。',
+        },
       dpi: { type: 'integer', description: '密度，默认 320。' },
       orientation: { type: 'string', description: '方向，默认 "auto"（按物理屏比例，最接近真机，推荐）。"auto" 不要改；"landscape"/"portrait" 只交换宽高；"square" 正方形（慎用：16:9 的游戏会按高度算出更宽的画布，右边被裁）'  },
       systemDecorations: { type: 'boolean', description: '默认 false。false 时虚拟屏上不含二级桌面、导航栏和权限弹窗，AI 截图更干净（scrcpy ≥3.1）。改这个值会重建屏。' },
