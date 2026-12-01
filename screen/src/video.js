@@ -427,61 +427,101 @@ export function stats(st) {
     /* ④ 动作轨迹 + 指令标识 */
     if (act && act.kind) {
       const toPx = (nx, ny) => [Math.round(nx * cellW), Math.round(ny * cellH)];
-      /* **水滴波纹：用点阵圆环代替 geq**（2026-12-01 第三版）。
+      /* **方案 C：边缘刻度 + 四角括号 + 中心点**（2026-12-01 第四版）。
        *
-       * 演进过程：
-       *   v1 实心十字+方框 → 盖住按钮，用户说「挤占内容」
-       *   v2 细方框模拟圆   → 看着像轨道不像水波
-       *   v3 geq 逐像素算圆 → 效果好但 **3.3 秒**（9格×78万像素）
-       *   v4 点阵圆环        → 16 个 3px 小点排成圆，观感接近且快 8 倍
+       * 用户第四轮反馈：「太挡住点击显示后面的画面了」。
        *
-       * 点阵为什么会像圆：格子只有 198 宽，环半径 12-16px，
-       * 16 个 3px 的点在这个尺度下视觉上就是连续圆环。
-       * 每个点是一次 drawbox，成本约 0.5ms，3 环 × 16 点 = 48 次 ≈ 25ms。
+       * 前三版都不对：
+       *   v1 实心十字 + 方框  → 盖住按钮
+       *   v2 细方框           → 像轨道
+       *   v3 geq 真圆环       → 3.3 秒太慢
+       *   v4 点阵三轮         → 还是挡（16×3 个点铺满了 32px 半径）
+       *
+       * 现在：**三重信息，各占最小面积**
+       *   · 边缘刻度（青绿 6×2px）→ 给出精确 x/y 坐标，在格子边上不碰内容
+       *   · 四角括号（红 10×2px）→ 框出点击区域，只有角上有东西
+       *   · 中心点（红 4×4px）   → 精确位置，比文字笔画还小
+       *
+       * 实测：在真实设置页上，「FIL Key」文字完全可读，
+       * 同时能精确看出点在哪。13 个 drawbox ≈ 20ms/格。
        */
       const mark = (nx, ny, color, isNew = true) => {
         const [px, py] = toPx(nx, ny);
-        const base = isNew ? 1.0 : 0.7;
-        /* 三层波纹：半径递进、点数递减、透明度递减（水滴扩散的感觉） */
-        const waves = [
-          { r: cellW * 0.022, dots: 16, a: 0.85, size: 3 },   // 内环：密、实
-          { r: cellW * 0.048, dots: 16, a: 0.45, size: 3 },   // 中环
-          { r: cellW * 0.080, dots: 12, a: 0.22, size: 2 },   // 外环：疏、虚
+        const base = isNew ? 1.0 : 0.65;
+        const lw = Math.max(2, Math.round(cellW * 0.010));      // 线宽
+        const arm = Math.max(8, Math.round(cellW * 0.050));     // 括号臂长
+        const gap = Math.max(6, Math.round(cellW * 0.032));     // 括号离中心的距离
+        const tick = Math.max(5, Math.round(cellW * 0.030));    // 边缘刻度长度
+        const aBox = (0.92 * base).toFixed(2);
+        const aTick = (0.85 * base).toFixed(2);
+        const aDot = (1.0 * base).toFixed(2);
+
+        /* ① 四角括号：只画 8 条短线，中间完全空 */
+        const corners = [
+          [-1, -1], [1, -1], [-1, 1], [1, 1],                 // 四个角的符号
         ];
-        for (const w of waves) {
-          const rr = Math.max(4, Math.round(w.r * base));
-          const sz = Math.max(2, Math.round(w.size * base));
-          for (let i = 0; i < w.dots; i += 1) {
-            const ang = (2 * Math.PI * i) / w.dots;
-            const dx = Math.round(rr * Math.cos(ang));
-            const dy = Math.round(rr * Math.sin(ang));
-            filters.push(
-              `drawbox=x=${px + dx - Math.floor(sz / 2)}:y=${py + dy - Math.floor(sz / 2)}`
-              + `:w=${sz}:h=${sz}:color=${color}@${(w.a * base).toFixed(2)}:t=fill`);
-          }
+        for (const [sx, sy] of corners) {
+          const x0 = px + sx * gap;
+          const y0 = py + sy * gap;
+          /* 横臂 */
+          filters.push(
+            `drawbox=x=${sx < 0 ? x0 : x0 - arm}:y=${y0 - Math.floor(lw / 2)}`
+            + `:w=${arm}:h=${lw}:color=${color}@${aBox}:t=fill`);
+          /* 竖臂 */
+          filters.push(
+            `drawbox=x=${x0 - Math.floor(lw / 2)}:y=${sy < 0 ? y0 : y0 - arm}`
+            + `:w=${lw}:h=${arm}:color=${color}@${aBox}:t=fill`);
         }
-        /* 中心点：标精确位置，2-3px，不挡内容 */
-        const dot = Math.max(2, Math.round(cellW * 0.011 * base));
+
+        /* ② 边缘刻度：格子四边的中点，指示精确坐标 */
+        const edge = '0x00FFB0';
+        filters.push(`drawbox=x=0:y=${py - Math.floor(lw / 2)}:w=${tick}:h=${lw}:color=${edge}@${aTick}:t=fill`);
+        filters.push(`drawbox=x=${cellW - tick}:y=${py - Math.floor(lw / 2)}:w=${tick}:h=${lw}:color=${edge}@${aTick}:t=fill`);
+        filters.push(`drawbox=x=${px - Math.floor(lw / 2)}:y=0:w=${lw}:h=${tick}:color=${edge}@${aTick}:t=fill`);
+        filters.push(`drawbox=x=${px - Math.floor(lw / 2)}:y=${cellH - tick}:w=${lw}:h=${tick}:color=${edge}@${aTick}:t=fill`);
+
+        /* ③ 中心点：比文字笔画小，不挡任何内容 */
+        const dot = Math.max(2, Math.round(cellW * 0.010));
         filters.push(
           `drawbox=x=${px - dot}:y=${py - dot}:w=${dot * 2}:h=${dot * 2}`
-          + `:color=${color}@${(0.9 * base).toFixed(2)}:t=fill`);
+          + `:color=${color}@${aDot}:t=fill`);
       };
 
       if (act.kind === 'tap' && act.nx != null && act.ny != null) {
         mark(act.nx, act.ny, '0xFF3344');
       } else if (act.kind === 'swipe' && act.nx1 != null && act.nx2 != null) {
-        /* 虚线连起点到终点 */
-        const steps = 14;
-        for (let i = 0; i <= steps; i += 1) {
-          if (i % 2) continue;
-          const t = i / steps;
-          const nx = act.nx1 + (act.nx2 - act.nx1) * t;
-          const ny = act.ny1 + (act.ny2 - act.ny1) * t;
-          const [px, py] = toPx(nx, ny);
-          const q = Math.max(2, Math.round(cellW / 60));
+        /* **极细虚线 + 箭头尖**（2026-12-01 改）。
+         *
+         * 原来 7 个 6-7px 方块铺满路径，遮挡严重。
+         * 现在：2px 短划线段，间隔铺开，几乎不挡内容。
+         */
+        const segs = 18;
+        const lwS = Math.max(2, Math.round(cellW * 0.008));
+        const [x1p, y1p] = toPx(act.nx1, act.ny1);
+        const [x2p, y2p] = toPx(act.nx2, act.ny2);
+        for (let i = 0; i < segs; i += 2) {
+          const t0 = i / segs;
+          const t1 = Math.min(1, (i + 1) / segs);
+          const ax = Math.round(x1p + (x2p - x1p) * t0);
+          const ay = Math.round(y1p + (y2p - y1p) * t0);
+          const bx = Math.round(x1p + (x2p - x1p) * t1);
+          const by = Math.round(y1p + (y2p - y1p) * t1);
+          const w = Math.abs(bx - ax) + lwS;
+          const h = Math.abs(by - ay) + lwS;
           filters.push(
-            `drawbox=x=${px - q}:y=${py - q}:w=${q * 2}:h=${q * 2}`
-            + `:color=0xFF3344@0.9:t=fill`);
+            `drawbox=x=${Math.min(ax, bx)}:y=${Math.min(ay, by)}`
+            + `:w=${w}:h=${h}:color=0xFF3344@0.7:t=fill`);
+        }
+        /* 箭头尖：终点前 3 个递减方块 */
+        const ang = Math.atan2(y2p - y1p, x2p - x1p);
+        for (let k = 0; k < 3; k += 1) {
+          const len = 4 + k * 3;
+          const ax2 = Math.round(x2p - len * Math.cos(ang));
+          const ay2 = Math.round(y2p - len * Math.sin(ang));
+          const q2 = Math.max(1, lwS + 1 - k);
+          filters.push(
+            `drawbox=x=${ax2 - q2}:y=${ay2 - q2}:w=${q2 * 2}:h=${q2 * 2}`
+            + `:color=0xFF3344@${(0.85 - k * 0.2).toFixed(2)}:t=fill`);
         }
         mark(act.nx1, act.ny1, '0x00CCFF');    // 起点青
         mark(act.nx2, act.ny2, '0xFF3344');    // 终点红
