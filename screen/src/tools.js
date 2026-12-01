@@ -1289,7 +1289,30 @@ export async function input(args) {
    */
   let _thenInfo = '';
   let _thenOk = null;
-  if (args?.then && typeof args.then === 'object') {
+  /* **then 写错了必须说出来，不能静默跳过**（2026-12-01 修）。
+   *
+   * 子代理实测：「then 被悄悄丢掉了：没有报错，也没有等结果」。
+   * 根因：原来的守卫是 `typeof args.then === 'object'`，
+   * 所以 `then: "text_appears"`（字符串）和各种拼错都被静默忽略。
+   *
+   * 现在：只要传了 then 但格式不对，就在返回里明确说。
+   */
+  if (args?.then !== undefined && args?.then !== null) {
+    if (typeof args.then !== 'object' || Array.isArray(args.then)) {
+      _thenInfo = '\n⚠️ `then` 参数被忽略了：它应该是个对象，比如'
+        + ' { until:"text_appears", text:"成功", timeoutMs:5000 }，'
+        + `你传的是 ${typeof args.then}。`;
+    } else if (!args.then.until) {
+      _thenInfo = '\n⚠️ `then` 参数被忽略了：缺 `until` 字段。'
+        + '可选值：text_appears / text_gone / fingerprint_changes / '
+        + 'stable / diff_gt / color_present';
+    } else if (!THEN_UNTIL.includes(String(args.then.until))) {
+      _thenInfo = '\n⚠️ `then.until` 的值「' + String(args.then.until)
+        + '」不认识，等待被忽略。可选：' + THEN_UNTIL.join(' / ');
+    }
+  }
+  if (args?.then && typeof args.then === 'object' && args.then.until
+      && THEN_UNTIL.includes(String(args.then.until))) {
     try {
       const cond = args.then;
       const wr = await waitFor({
@@ -3952,6 +3975,12 @@ function _cleanJson(o) {
   return out;
 }
 
+
+/* then.until 的合法值（和 vdisplay_wait_for 的 until 一致） */
+const THEN_UNTIL = [
+  'text_appears', 'text_gone', 'fingerprint_changes',
+  'fingerprint_is', 'stable', 'diff_gt', 'color_present',
+];
 let _lastAction = null;
 let _lastActionAt = 0;
 
