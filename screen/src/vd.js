@@ -3888,7 +3888,7 @@ export async function shot(dir = '/tmp', { width = 540, format = 'jpeg', cropPx 
       // cropPx > 0 时先裁掉底部（浏览器壳），再缩放。实测 720x1592 → 720x1372，
       // 内容一像素不变，token 从 684 降到 594。裁不动就自动忽略。
       const conv = await new Promise((res) => {
-        execFile('ffmpeg', ['-y', '-loglevel', 'error', '-i', local, '-vf', `${pre}scale=${targetW}:-1`, '-q:v', '4', jpg],
+        execFile('ffmpeg', ['-y', '-loglevel', 'error', '-i', local, '-vf', `${pre}scale=${targetW}:-1:flags=lanczos`, '-q:v', '3', jpg],
           (e) => res(!e));
       });
     if (conv) {
@@ -3999,7 +3999,7 @@ export async function mainShot(dir = '/tmp', { width = 540, format = 'jpeg' } = 
     const targetW = Math.max(240, Math.min(1080, Number(width) || 540));
     const ext = format === 'png' ? 'png' : 'jpg';
     const out = local.replace(/\.png$/, `-s.${ext}`);
-    const vf = format === 'png' ? `scale=${targetW}:-1` : `scale=${targetW}:-1`;
+    const vf = `scale=${targetW}:-1:flags=lanczos`;
     const args = ['-y', '-loglevel', 'error', '-i', local, '-vf', vf];
     if (format !== 'png') args.push('-q:v', '4');
     args.push(out);

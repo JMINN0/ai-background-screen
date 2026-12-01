@@ -1301,7 +1301,12 @@ export async function shot(args) {
     sfId: st.sfId,
     frames,
     intervalMs: args?.intervalMs === undefined ? 300 : Math.max(0, Number(args.intervalMs) || 0),
-    cellWidth: Number(args?.width) || 262,
+    /* **默认 138 而不是 262**（2026-12-01 改）：
+     * 42px 网格下 138×3=414 宽、305×3=915 高，正好 10×22=220 token ——
+     * 和一张单图同价，却能看 9 个时间点。
+     * 原来默认 262 → 画布 786×1737 = 798 token，是整个 tool 里最贵的档。
+     * 想看细节就显式传 width: 210+（代价是 token 翻倍）。 */
+    cellWidth: Number(args?.width) || 138,
     dir: String(args?.dir || '/tmp'),
     // 网格也不自动裁壳了，理由同上（壳的上下分布不可靠）。
     crop: 'none',

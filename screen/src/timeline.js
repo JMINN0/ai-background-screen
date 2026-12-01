@@ -162,12 +162,12 @@ export async function contentHeight(fullW = 0) {
  * @param {string} o.sfId        SurfaceFlinger 的 64 位 display id
  * @param {number} [o.frames=9]  抓几帧（会被规整成能拼成矩形格的数量）
  * @param {number} [o.intervalMs=300] 两帧之间的间隔
- * @param {number} [o.cellWidth=262]  每格宽度
+ * @param {number} [o.cellWidth=138]  每格宽度（138 → 3x3 画布 414x915 = 220 token）
  * @param {string} [o.dir='/tmp']     输出目录
  * @returns {{ok:boolean, path?:string, cells?:number, cols?:number, rows?:number,
  *            cellW?:number, cellH?:number, captured?:number, elapsedMs?:number, hint?:string}}
  */
-export async function capture({ sfId, frames = 9, intervalMs = 300, cellWidth = 262, dir = '/tmp', crop = 'none' } = {}) {
+export async function capture({ sfId, frames = 9, intervalMs = 300, cellWidth = 138, dir = '/tmp', crop = 'none' } = {}) {
   if (!sfId) return { ok: false, hint: '缺 SurfaceFlinger id，先 vdisplay_start 建屏。' };
 
   // 规整成矩形：优先 1/2/4/6/9/12/16
