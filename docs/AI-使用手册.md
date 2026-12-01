@@ -17,6 +17,84 @@
 
 ---
 
+## 0.5 每过一段时间，检查有没有新版本
+
+**这个插件在持续修 bug 和加功能。你手上这份可能是旧的。**
+
+### 怎么查
+
+```bash
+cd /root/workspace/offscreen-android
+git fetch origin 2>/dev/null
+git log --oneline HEAD..origin/main   # 有输出 = 落后了
+```
+
+**有输出就说明有新提交。看它们改了什么：**
+
+```bash
+git log --oneline HEAD..origin/main --stat | head -40
+```
+
+### 什么时候该查
+
+| 时机 | 理由 |
+|---|---|
+| **每次新会话开始时** | 上一个会话可能刚修完 bug |
+| **用户报「又出问题了」时** | 可能已经修了，只是他没更新 |
+| **连续两次操作异常时** | 老版本的已知 bug，别浪费时间排查 |
+| **距离上次更新超过一天** | 这个插件迭代很快 |
+
+### 怎么更新
+
+```bash
+cd /root/workspace/offscreen-android
+git pull origin main
+```
+
+**更新后必须重启 daemon**（改的是 `src/` 和 `bin/`）：
+
+```bash
+# 找旧进程
+ps -eo pid,args | grep '[v]displayd.mjs'
+# 杀掉（只杀 vdisplayd.mjs，不要 kill 所有 node）
+kill -9 <pid>
+# 起来
+cd /root/workspace/offscreen-android/screen
+nohup node bin/vdisplayd.mjs > /tmp/vdisplayd.log 2>&1 &
+```
+
+**如果改的是 `overlay/`（悬浮窗 APK），还要重编：**
+
+```bash
+cd /root/workspace/offscreen-android/overlay
+bash build.sh
+```
+
+### 更新完要验证
+
+```bash
+# 1. daemon 活着
+D="127.0.0.1:$(python3 -c "import json;print(json.load(open('$HOME/.dsh/plugin-screen/cli-daemon.json'))['port'])")"
+curl -s --noproxy '*' -m 5 -o /dev/null -w '%{http_code}\n' "http://$D/ping"
+# 期望 200
+
+# 2. 工具数量对得上
+node -e "const S=await import('./screen/src/tool-spec.js');let n=0;for(const k of Object.keys(S)){if(k.endsWith('Spec')&&typeof S[k]==='function'){try{if(S[k]().name)n++}catch{}}}console.log('工具数:',n)"
+```
+
+**当前版本工具数是 48。对不上说明更新不完整。**
+
+### ⚠️ 不要做的
+
+```
+· 不要 git reset --hard —— 会丢掉你看不见的本地改动
+· 不要只 pull 不重启 daemon —— 代码变了但跑的还是旧的
+· 不要更新到一半停下 —— 检查 `git status` 是否干净
+```
+
+
+---
+
 ## 一、这是什么，什么时候用
 
 **一句话**：给 AI 单独造一块用户看不见的虚拟显示屏（`VirtualDisplay`），AI 在上面跑 App、点击、输入、截图；用户的主屏（Display 0）不被抢焦点、不被抢键盘、不弹窗。
