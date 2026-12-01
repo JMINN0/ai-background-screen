@@ -548,6 +548,21 @@ const ACTIONS = {
     return vd.moveTaskToDisplay(pkg, disp);
   },
 
+  /** **抓「点击前后」的帧序列拼成一张图**（2026-12-01 加）。 */
+  async burst(args) {
+    const vdMod = await import('../src/vd.js');
+    const videoMod = await import('../src/video.js');
+    const st = vdMod.videoReader();
+    if (!st) return { ok: false, hint: '视频流没接上 —— 先调 vdisplay_live({action:"start"})' };
+    const r = await videoMod.burstJpeg(st, {
+      cols: Number(args?.cols) || 3,
+      rows: Number(args?.rows) || 3,
+      cellWidth: Number(args?.cellWidth) || 138,
+    });
+    return r;
+  },
+
+
 };
 
 function send(res, code, obj) {

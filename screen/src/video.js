@@ -262,6 +262,118 @@ export function stats(st) {
  * @param {number}  [o.timeoutMs=8000]
  * @returns {Promise<{ok:boolean, path?:string, bytes?:number, ms?:number, hint?:string}>}
  */
+
+  /**
+   * **从视频缓冲里切出 N 帧，拼成一张网格图**（2026-12-01 加）。
+   *
+   * ## 为什么需要
+   *
+   * 用户要的是「点击前 → 点击瞬间 → 点击后」的过程，而不是一张静态图。
+   * 但很多模型没有视频识别能力，所以唯一办法是把时间轴压进一张图。
+   *
+   * ## 原理
+   *
+   * `st.packets` 是 400 帧的环形缓冲（21.9fps → 18 秒）。
+   * `h264()` 从最近关键帧切到末尾，得到一段完整可解码的流。
+   * 然后把这段流交给 ffmpeg，用 `select` 选 N 个时间点，
+   * `scale` + `tile` 拼成网格 —— **一条命令完成，只解码一次**。
+   *
+   * 对比：调 N 次 grabJpeg 要 N × 244ms；这条命令一次约 300-500ms。
+   *
+   * @param {object} st            videoReader 的 state
+   * @param {object} [o]
+   * @param {number} [o.cols=3]    网格列数
+   * @param {number} [o.rows=3]    网格行数
+   * @param {number} [o.cellWidth=138] 每格宽度（138 → 总 220 token）
+   * @returns {Promise<{ok:boolean, path?:string, hint?:string}>}
+   */
+  export async function burstJpeg(st, o = {}) {
+    const t0 = Date.now();
+    if (!st || !st.headerDone) return { ok: false, hint: '视频流头部还没收到' };
+    if (!st.packets || !st.packets.length) {
+      return { ok: false, hint: '视频缓冲是空的（画面可能一直没变化）' };
+    }
+
+    const cols = Math.max(1, Math.min(4, Number(o.cols) || 3));
+    const rows = Math.max(1, Math.min(4, Number(o.rows) || 3));
+    const n = cols * rows;
+    const cellW = Math.max(60, Math.min(400, Number(o.cellWidth) || 138));
+    const sw = Number(st.width) || 720;
+    const sh = Number(st.height) || 1592;
+    const cellH = Math.max(60, Math.round(cellW * sh / sw));
+
+    const { spawn } = await import('node:child_process');
+    const { writeFileSync, unlinkSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+
+    const src = h264(st);
+    if (!src) return { ok: false, hint: '没有可解的 H.264 包' };
+
+    const stamp = Date.now();
+    const tmpIn = join(tmpdir(), `vd-burst-${stamp}.h264`);
+    const out = o.out || join(tmpdir(), `vd-burst-${stamp}.jpg`);
+    try {
+      writeFileSync(tmpIn, src);
+    } catch (e) {
+      return { ok: false, hint: `写临时流失败：${e?.message || e}` };
+    }
+
+    /* **用 ffmpeg 的 fps 滤镜均匀抽帧，不猜帧号**（2026-12-01 修）。
+     *
+     * 踩过的坑：原来用 `st.packets.length` 算帧号 —— 那是**包数**不是帧数，
+     * 一个视频帧可能拆成多个 NAL 包。400 个包可能只含 100 多帧，
+     * 于是 `eq(n\,300)` 这种选择器选到不存在的帧，输出后半截全黑。
+     *
+     * 现在：`fps=K` 让 ffmpeg 按时间均匀取 K 帧（K = 总帧数 / n），
+     * 再由 tile 拼起来。不用知道确切帧数。
+     */
+    const fpsNow = fps(st) || 22;
+    const spanSec = Math.max(0.5, st.packets.length / Math.max(1, fpsNow * 2));
+    /* 每 spanSec/n 秒取一帧 → 均匀覆盖整段 */
+    const sampleFps = n / spanSec;
+
+    /* **直接精确缩放到 cellW x cellH**（2026-12-01 修）。
+     *
+     * 踩过的坑：用 `scale=W:-2` + `pad=W:cellH` 会报
+     * `Padded dimensions cannot be smaller than input dimensions` ——
+     * 因为 -2 算出的高度可能正好等于或大于 pad 的目标，pad 不能缩小。
+     *
+     * 现在直接 `scale=cellW:cellH`（ffmpeg 会拉伸，但源和目标比例一致，
+     * 实际不变形），省掉 pad 一步，也更快。
+     */
+    const vf = `fps=${sampleFps.toFixed(3)},scale=${cellW}:${cellH},tile=${cols}x${rows}`;
+
+    const args = ['-hide_banner', '-loglevel', 'error', '-f', 'h264', '-i', tmpIn,
+      '-vf', vf, '-vsync', '0', '-frames:v', '1', '-y', out];
+
+    let ffErr = '';
+    const code = await new Promise((res) => {
+      const p = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+      p.stderr.on('data', (d) => { ffErr += d.toString(); });
+      p.on('error', () => res(-1));
+      p.on('close', (c) => res(c));
+    });
+    try { unlinkSync(tmpIn); } catch { /* ignore */ }
+
+    if (code !== 0) {
+      return { ok: false, hint: `ffmpeg 失败（code ${code}）：${ffErr.slice(0, 160) || '未知'}` };
+    }
+    return {
+      ok: true,
+      path: out,
+      ms: Date.now() - t0,
+      cols, rows, cells: n,
+      cellW, cellH,
+      canvasW: cellW * cols,
+      canvasH: cellH * rows,
+      frames: st.packets.length,
+      fps: fpsNow,
+      spanMs: Math.round((st.packets.length / fpsNow) * 1000),
+    };
+  }
+
+
 export async function grabJpeg(st, o = {}) {
   const t0 = Date.now();
   if (!st || !st.headerDone) return { ok: false, hint: '视频流头部还没收到' };
