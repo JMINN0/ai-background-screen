@@ -1111,12 +1111,20 @@ export async function input(args) {
   // shotAfter：动作后顺手截一张，省掉「再调一次 vdisplay_shot」的整轮模型往返。
   // 实测一轮往返 6–9 秒，占"点一下看结果"总耗时的绝大部分。
   let shotInfo = '';
-  if (r.ok !== false && args?.shotAfter === true) {
+    /* **默认就截图**（2026-12-01 改）：`changed` 只说明变了，
+     * 说明不了「变对了还是点错了」—— 唯一能给判断依据的是画面本身。
+     * 截图 +225-623ms，换掉一轮 6-9 秒的模型往返，值。
+     * 批量连续操作时传 shotAfter:false 可关。
+     */
+    const _wantShot = args?.shotAfter !== false;   // 默认 true
+    if (r.ok !== false && _wantShot) {
     const shot = await vd.shot('/tmp', { width: Number(args?.width) || 540 });
     if (shot.ok) {
       shotInfo = shot.unchanged
-        ? `\n画面和上次完全一样（${shot.path}），可以直接复用那张图。`
-        : `\n动作后的画面：${shot.path}（${shot.width}x${shot.height}）——用 read_image 打开它。`;
+        ? `\n画面：${shot.path}（和上次一样，可直接复用）`
+        : `\n画面：${shot.path}（${shot.width}x${shot.height}）`
+          + `\n  **这就是现在屏上的样子** —— 看一眼就知道点对没点对。`
+          + `\n  用 read_image 打开。点错了就换个坐标或换个目标重试。`
     }
   }
 
