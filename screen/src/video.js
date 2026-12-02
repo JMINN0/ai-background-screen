@@ -193,6 +193,25 @@ export function fps(st) {
  *
  * 注意顺序：**配置包必须在最前面**，否则解码器拿不到 SPS/PPS 会解不出画面。
  */
+/**
+ * **把 H.265 裸流写成 ffmpeg 能直接读的 Buffer**（2026-12-02 加）。
+ *
+ * 和 h264() 的区别：
+ *   · h264 从 `st.packets` 拼（scrcpy 的 H.264 解析器产出）
+ *   · h265 直接吃 DisplayHost 的 `/stream.h265` 原始字节
+ *
+ * DisplayHost 已经在设备端把 VPS/SPS/PPS 拼在流最前面了
+ * （见 Encoder.paramHeader()），所以这里**不需要再做参数集处理**，
+ * 直接返回原始 buffer 即可。
+ *
+ * @param {Buffer} raw  DisplayHost /stream.h265 的原始响应
+ * @returns {Buffer|null}
+ */
+export function h265(raw) {
+  if (!raw || raw.length < 100) return null;
+  return raw;
+}
+
 export function h264(st, { maxPackets = 0 } = {}) {
   if (!st) return null;
 
@@ -289,9 +308,20 @@ export function stats(st) {
    */
   export async function burstJpeg(st, o = {}) {
     const t0 = Date.now();
-    if (!st || !st.headerDone) return { ok: false, hint: '视频流头部还没收到' };
-    if (!st.packets || !st.packets.length) {
-      return { ok: false, hint: '视频缓冲是空的（画面可能一直没变化）' };
+    /* **两种输入都能吃**（2026-12-02 加）：
+     *   · st 是 videoReader 状态对象 → 老的 scrcpy H.264 路径
+     *   · st 是 Buffer → DisplayHost 的 H.265 裸流
+     *
+     * 这样新架构下 burst 不依赖 scrcpy。
+     */
+    const isRawH265 = Buffer.isBuffer(st);
+    if (!isRawH265) {
+      if (!st || !st.headerDone) return { ok: false, hint: '视频流头部还没收到' };
+      if (!st.packets || !st.packets.length) {
+        return { ok: false, hint: '视频缓冲是空的（画面可能一直没变化）' };
+      }
+    } else if (st.length < 100) {
+      return { ok: false, hint: 'H.265 流太小（' + st.length + ' 字节），编码器可能还没出帧' };
     }
 
     const cols = Math.max(1, Math.min(4, Number(o.cols) || 3));
@@ -301,8 +331,10 @@ export function stats(st) {
      * 198 → 画布 594×1314 = 480 token，每格能读清文字和时间。
      * 500 token 是用户明确给的预算上限。 */
     const cellW = Math.max(60, Math.min(400, Number(o.cellWidth) || 198));
-    const sw = Number(st.width) || 720;
-    const sh = Number(st.height) || 1592;
+    /* 尺寸：H.265 裸流没有元数据，由调用方通过 o.width/o.height 传；
+     * 老路径从 videoReader 状态里读。 */
+    const sw = Number(isRawH265 ? o.width : st.width) || 720;
+    const sh = Number(isRawH265 ? o.height : st.height) || 1592;
     const cellH = Math.max(60, Math.round(cellW * sh / sw));
 
     const { spawn } = await import('node:child_process');
@@ -310,11 +342,13 @@ export function stats(st) {
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
 
-    const src = h264(st);
-    if (!src) return { ok: false, hint: '没有可解的 H.264 包' };
+    const src = isRawH265 ? h265(st) : h264(st);
+    if (!src) {
+      return { ok: false, hint: isRawH265 ? 'H.265 流无效' : '没有可解的 H.264 包' };
+    }
 
     const stamp = Date.now();
-    const tmpIn = join(tmpdir(), `vd-burst-${stamp}.h264`);
+    const tmpIn = join(tmpdir(), `vd-burst-${stamp}.${isRawH265 ? 'h265' : 'h264'}`);
     const out = o.out || join(tmpdir(), `vd-burst-${stamp}.jpg`);
     try {
       writeFileSync(tmpIn, src);
@@ -331,7 +365,7 @@ export function stats(st) {
      * 现在：`fps=K` 让 ffmpeg 按时间均匀取 K 帧（K = 总帧数 / n），
      * 再由 tile 拼起来。不用知道确切帧数。
      */
-    const fpsNow = Math.max(1, fps(st) || 22);
+    const fpsNow = isRawH265 ? 20 : Math.max(1, fps(st) || 22);
     /* **按锚点精确取帧，不用 fps 均匀抽样**（2026-12-01 修，子代理实测）。
      *
      * 原实现 `spanSec = packets.length / (fps*2)` 假设「一帧约 2 包」——
@@ -341,7 +375,11 @@ export function stats(st) {
      *
      * 现在：以锚点为 0，前后对称取 N 个点，越界自动夹紧。
      */
-    const total = st.packets.length;
+    /* **H.265 裸流没有 packets 数组**（2026-12-02 修）。
+     * total 只用来算 anchor（采样中心点），对裸流用估算值即可 ——
+     * ffmpeg 的 fps 滤镜会按时间均匀抽帧，不依赖这个数。
+     */
+    const total = isRawH265 ? Math.max(1, Math.round(o.width ? 30 : 30)) : st.packets.length;
 
     /* ═══ 标注系统（2026-12-01 加）══════════════════════════
      *
@@ -628,7 +666,12 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
     try { writeFileSync(vfPath, vf, 'utf8'); } catch (e) {
       return { ok: false, hint: `写滤镜文件失败：${e?.message || e}` };
     }
-    const args = ['-hide_banner', '-loglevel', 'error', '-f', 'h264', '-i', tmpIn,
+    /* **输入格式要跟着来源变**（2026-12-02 修）：
+     * H.265 裸流传 `-f hevc`，否则 ffmpeg 按 H.264 解会报
+     *   "missing picture in access unit"
+     */
+    const _fmt = isRawH265 ? 'hevc' : 'h264';
+    const args = ['-hide_banner', '-loglevel', 'error', '-f', _fmt, '-i', tmpIn,
     /* **`-fps_mode passthrough` 和 `-update 1` 都不能省**（子代理实测）：
      *   · 不加 passthrough → ffmpeg 会补帧，出重复格
      *   · 不加 -update 1   → image2 报 "Cannot write more than one file
@@ -677,9 +720,11 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
       cellW, cellH,
       canvasW: cellW * cols,
       canvasH: cellH * rows,
-      frames: st.packets.length,
+      /* **H.265 裸流没有 packets 数组**（2026-12-02 修，就是这里崩的）。
+       * 用估算值：按 fps 和取流时长反推。 */
+      frames: isRawH265 ? Math.round((o.width ? (o.srcMs || 4000) : 4000) / 1000 * fpsNow) : st.packets.length,
       fps: fpsNow,
-      spanMs: Math.round((st.packets.length / fpsNow) * 1000),
+      spanMs: isRawH265 ? (o.srcMs || 4000) : Math.round((st.packets.length / fpsNow) * 1000),
     };
   }
 

@@ -4016,7 +4016,32 @@ export async function burstCapture(args) {
       };
     }
     const videoMod = await import('./video.js');
-    const st = vd.videoReader();
+    /* **优先用 DisplayHost 的 H.265 流**（2026-12-02 加）。
+     *
+     * 新架构下屏是 DisplayHost 建的，它的编码器一直在跑，
+     * 直接取 /stream.h265 比走 scrcpy 的 videoReader 更直接，
+     * 而且不依赖 scrcpy 进程。
+     *
+     * 降级：DisplayHost 不可用（老架构 / 已退出）时才用 videoReader。
+     */
+    let st = null;
+    let _srcKind = 'h264';
+    try {
+      const dh = await import('./disphost.js');
+      const running = await dh.isRunning();
+      if (running) {
+        const r = await dh.streamH265(4000, null);   // 取最近 4 秒
+        if (r.ok && r.buf && r.buf.length > 100) {
+          st = r.buf;
+          _srcKind = 'h265';
+        }
+      }
+    } catch { /* 失败就走老路径 */ }
+
+    if (!st) {
+      st = vd.videoReader();
+      _srcKind = 'h264';
+    }
     if (!st) {
       return { text: '视频流还没接上，重试一次或者用 vdisplay_shot。', ok: false };
     }
@@ -4032,7 +4057,12 @@ export async function burstCapture(args) {
     if (!action && _lastAction) action = _lastAction;
     const atFrame = o.atFrame !== undefined ? Number(o.atFrame) : (_lastActionAt || 0);
 
-    const r = await videoMod.burstJpeg(st, { cols, rows, cellWidth, action, atFrame });
+    const r = await videoMod.burstJpeg(st, {
+      cols, rows, cellWidth, action, atFrame,
+      /* H.265 裸流没有尺寸元数据，要显式告诉它 */
+      width: _srcKind === 'h265' ? 720 : undefined,
+      height: _srcKind === 'h265' ? 1592 : undefined,
+    });
     if (!r.ok) {
       return {
         text: `抓帧失败：${r.hint || '未知'}。改用 vdisplay_shot 单张截图。`,
