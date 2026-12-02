@@ -964,22 +964,19 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     // 二级桌面 launcher、导航栏和权限弹窗——AI 截图会把这些系统 UI 一起截进去，
     // 以为是自己要操作的界面。实测关掉后屏上窗口数=0，画面干净。
     + `log_level=info tunnel_forward=true display_ime_policy=${imePolicy} vd_system_decorations=${systemDecorations ? 'true' : 'false'} `
-    /* **vd_destroy_content=false：屏被移除时保留 Task**（2026-12-02 实测）。
+    /* **绝不能传 vd_destroy_content=false**（2026-12-02 用户实测后撤回）。
      *
-     * scrcpy 5.0.1 默认 true，于是屏销毁时：
-     *   · display 的 removeMode = 1（REMOVE_MODE_DESTROY_CONTENT）
-     *   · App 的 Task 被**彻底销毁**，dumpsys activity 里一处都不剩
+     * 我原来以为「屏消失时保留 Task 进 recents」是好事，实测发现副作用不可接受：
+     *   · removeMode 变成 0（REMOVE_MODE_MOVE_TO_PRIMARY）
+     *   · 屏一消失，App 的 Task 被 **reparent 到主屏 Display #0**
+     *   · 用户能看到虚拟屏上的 App 突然出现在主屏任务栈里
      *
-     * 传 false 后：
-     *   · removeMode = 0（REMOVE_MODE_MOVE_TO_PRIMARY）
-     *   · Task 被收进 recents，`isPersistable=true`，ActivityRecord 还在
-     *   · 进程也不死
+     * 用户原话：「不是你……总是把虚拟屏的app换到我主屏干嘛？」
      *
-     * 这样重建屏后至少还有账可查，比「彻底没了」好。
-     * 实测 move-stack 拉不回来（Unknown rootTaskId），
-     * 但 am start 能重新拉起，且进程复用（PID 不变）。
+     * 保持默认（不传 = true = REMOVE_MODE_DESTROY_CONTENT）：
+     * Task 随屏一起销毁，主屏干干净净。
+     * 代价是重建后 Activity 状态会丢 —— 但这比骚扰用户好得多。
      */
-    + `vd_destroy_content=false `
     /* **有 DisplayHost 屏就连它，没有才自己建**（2026-12-02 架构改造）。
      *
      * display_id= 和 new_display= 互斥：
