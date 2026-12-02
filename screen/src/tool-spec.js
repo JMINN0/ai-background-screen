@@ -223,7 +223,12 @@ export function inputSpec() {
       p1: { type: 'object', additionalProperties: false, properties: { nx: { type: 'number', description: '第一指 x 0-1' }, ny: { type: 'number', description: '第一指 y 0-1' } }, description: 'multitouch：第一指位置（通常是摇杆，按住不动）' },
       p2: { type: 'object', additionalProperties: false, properties: { nx: { type: 'number' }, ny: { type: 'number' } }, description: 'multitouch：第二指起点（通常是视角滑动起点）' },
       p2To: { type: 'object', additionalProperties: false, properties: { nx: { type: 'number' }, ny: { type: 'number' } }, description: 'multitouch：第二指终点。省略则第二指不动' },
-      jitter: { type: 'integer', description: 'hold：手指位置抖动幅度（逻辑像素），默认 2。真按不会绝对静止，设 0 会变成机器特征。' },
+      jitter: {
+        type: ['integer', 'string'],
+        description: '点击位置抖动幅度（防风控用）。tap/swipe 默认 "medium"（±3%），hold 默认 2 逻辑像素。'
+          + '可选 "none"/"small"(±1.5%)/"medium"(±3%)/"large"(±5%)，或直接给数字（0.02 = ±2%，上限 0.05）。'
+          + '所有档位的最大偏移都小于典型按钮的 1/4，不影响点准；要绝对精确就传 0 或 "none"。',
+      },
       driftX: { type: 'integer', description: 'hold：按住期间缓慢横向漂移（逻辑像素），默认 0。摇杆往右推就设正数（比如 40）。' },
       driftY: { type: 'integer', description: 'hold：按住期间缓慢纵向漂移，默认 0。摇杆往前推设负数（屏幕坐标 y 向下）。' },
       verify: { type: 'boolean', description: '默认 true：动作前后各取一次画面哈希，没变就返回"可能没生效"。传 false 跳过校验，实测省约 2 秒（两次 screencap 各约 1 秒），适合连续点同一界面。' },

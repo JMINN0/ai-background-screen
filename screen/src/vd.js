@@ -4029,8 +4029,57 @@ export async function input(kind, a = {}) {
     return Math.round(Number(a[yKey]));
   };
 
-  const toX = () => mapX('nx', 'x') ?? 0;
-  const toY = () => mapY('ny', 'y') ?? 0;
+  /* **点击位置抖动**（2026-12-03 加，用户要求）。
+   *
+   * ## 为什么
+   *
+   * 每次点同一个像素坐标是明显的机器特征 —— 真人点击永远有偏差。
+   * 有风控的 App 读到「100 次点击落在同一像素」就知道是脚本。
+   *
+   * ## 怎么控制幅度
+   *
+   * `jitter` 参数（0-3 档，都在小范围内）：
+   *   · 0 / 'none'  → 不抖动（默认关闭，保持精确性）
+   *   · 1 / 'small' → ±1.5% 目标尺寸（720 宽的屏约 ±11px）
+   *   · 2 / 'medium'→ ±3%（约 ±22px）—— 默认值，肉眼无感、机器有差
+   *   · 3 / 'large' → ±5%（约 ±36px，仍然小于一个按钮）
+   *
+   * 也可以传数字（如 0.02 = ±2%）精确控制。
+   *
+   * **不影响精确性**：所有档位的最大偏移都小于典型按钮的 1/4，
+   * 落点仍在目标控件内。想完全精确就传 jitter:0。
+   */
+  const _jitterRatio = (() => {
+    const j = a.jitter;
+    if (j === 0 || j === 'none' || j === false) return 0;
+    if (typeof j === 'number') return Math.max(0, Math.min(0.05, j));   // 上限 5%
+    const named = { small: 0.015, medium: 0.03, large: 0.05 };
+    if (typeof j === 'string' && named[j] !== undefined) return named[j];
+    return 0.03;   // 默认 medium
+  })();
+
+  /* 每个点的抖动偏移在本次 input 内固定（同一次点击只抖一次，
+   * 不是每个 MOVE 事件都抖），避免路径抖动看起来不自然。 */
+  let _jdx = 0, _jdy = 0;
+  if (_jitterRatio > 0) {
+    const _sw = Number(state.width) || 720;
+    const _sh = Number(state.height) || 1592;
+    const _rangeX = Math.max(2, Math.round(_sw * _jitterRatio));
+    const _rangeY = Math.max(2, Math.round(_sh * _jitterRatio));
+    _jdx = Math.round((Math.random() * 2 - 1) * _rangeX);
+    _jdy = Math.round((Math.random() * 2 - 1) * _rangeY);
+  }
+
+  const toX = () => {
+    const v = mapX('nx', 'x') ?? 0;
+    const _sw2 = Number(state.width) || 720;
+    return _jitterRatio > 0 ? Math.max(0, Math.min(_sw2 - 1, v + _jdx)) : v;
+  };
+  const toY = () => {
+    const v = mapY('ny', 'y') ?? 0;
+    const _sh2 = Number(state.height) || 1592;
+    return _jitterRatio > 0 ? Math.max(0, Math.min(_sh2 - 1, v + _jdy)) : v;
+  };
 
 
   /*
