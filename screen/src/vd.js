@@ -1041,6 +1041,7 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
 
   /* **DisplayHost 成功就立刻落定 displayId**，不让后面的差集轮询白等 */
   if (_hostDisplayId > 0) {
+    console.error('[vd-TRACE] 设 displayId = ' + _hostDisplayId + ' (来自 DisplayHost)');
     state.displayId = _hostDisplayId;
     state.width = finalWidth; state.height = finalHeight;
     state.dpi = dpi;
@@ -1328,6 +1329,7 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
       break;
     }
   }
+  console.error('[vd-TRACE] 最终 displayId = ' + state.displayId + ' byHost=' + state.byHost);
   if (!state.displayId) {
     await stop({ ownPortOnly: true });
     return { ok: false, hint: 'server 起来了但没等到新屏出现。常见原因：socket 名没带下划线、客户端没连上、或者权限不足。' };

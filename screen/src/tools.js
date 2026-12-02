@@ -81,7 +81,42 @@ async function _start(args) {
      */
     imePolicy: args?.ime === 'local' ? 'local' : 'hide',
   });
-  if (!r.ok) return { text: `建屏失败：${r.hint}` };
+  /* **state OFF 要自动重试，不要直接甩给调用方**（2026-12-02 修）。
+   *
+   * 实测踩到：子代理拿到「建屏失败：state OFF」后反复重试，
+   * 每次都可能又落到 OFF，卡了 6 分钟。而实际上再建一次就好
+   * （vd.js 的提示里也写了「再调一次 vdisplay_start 多数情况就好」）。
+   *
+   * 现在：state OFF 时自动最多重试 2 次，每次先清掉僵尸屏。
+   * 重试仍失败才如实报错。
+   */
+  let _r = r;
+  if (!_r.ok && String(_r.displayState || _r.hint || '').includes('OFF')) {
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      console.error('[tools] 屏 state OFF，自动重试 ' + attempt + '/2');
+      /* 先清掉僵尸屏再建，否则大概率还是 OFF */
+      try { await vd.stop({ forceStopApps: false }); } catch { /* ignore */ }
+      await new Promise((res) => setTimeout(res, 2500));
+      try {
+        _r = await vd.start({ width, height, dpi, systemDecorations, hwc });
+      } catch (e) { _r = { ok: false, hint: String(e?.message || e) }; }
+      if (_r.ok) {
+        console.error('[tools] 重试成功（第 ' + attempt + ' 次）');
+        break;
+      }
+    }
+  }
+  if (!_r.ok) {
+    return {
+      text: `建屏失败：${_r.hint}`
+        + (String(_r.displayState || '').includes('OFF')
+          ? '\n\n⚠️ 已自动重试 2 次仍然 state OFF。这是系统资源问题，'
+            + '不是操作错误。建议：① 稍等 30 秒再试；② 如果反复出现，重启手机。'
+          : ''),
+    };
+  }
+  /* 后续都用重试后的结果 */
+  Object.assign(r, _r);
   // HWC 状态以真实属性为准（复用分支以前不返回 hwc，开着 HWC 的屏会被报成「会黑屏」）。
   // 配置和请求不一致必须说出来：复用一块活着的屏时不会按新配置重建，
   // 以前悄悄返回「已就绪」，调用方以为拿到了横屏/带装饰的屏，实际还是旧的。
