@@ -28,7 +28,21 @@ const STATE_DIR = join(DSH_HOME, 'plugin-screen');
 const STATE_FILE = join(STATE_DIR, 'cli-daemon.json');
 
 // 没屏、也没人调命令时，闲置这么久就自己退掉，不留垃圾进程
-const IDLE_EXIT_MS = 10 * 60 * 1000;
+/* **空闲退出时间**（2026-12-02 从 10 分钟改成 60 分钟）。
+ *
+ * 用户的原话：
+ *   「如果改成永不退出就不太好，因为如果 ai 或者用户用着用着忘记了
+ *     开了个悬浮窗或者虚拟屏就会一直占用后台和性能，
+ *     可以改长一点比如默认 60 分钟或者 90 分钟」
+ *
+ * 所以不能永不退出，但 10 分钟太短 —— 用户看个视频回来屏就没了。
+ * 60 分钟是个折中：够长到不会误杀，够短到忘记关了也会自己收拾。
+ *
+ * **注意这个只对「屏没在跑」的情况生效**（见 tick 里的 `if (!st.running)`）：
+ * 屏还在跑的时候永远不会因为空闲退出。
+ * 另外看门狗（bin/watchdog.mjs）会兜底，真退出了也能拉回来。
+ */
+const IDLE_EXIT_MS = 60 * 60 * 1000;
 
 let lastActive = Date.now();
 let server = null;
@@ -606,11 +620,22 @@ function send(res, code, obj) {
 }
 
 async function handle(req, res) {
-  lastActive = Date.now();
-
+  /* **健康检查不算「活跃」**（2026-12-02 修，差点变成永不退出）。
+   *
+   * 用户明确说过：「如果改成永不退出就不太好，因为如果 AI 或者用户
+   * 用着用着忘记了开了个悬浮窗或者虚拟屏就会一直占用后台和性能」。
+   *
+   * 但看门狗每 30 秒 ping 一次 /health，如果这也算活跃，
+   * `lastActive` 就永远不会超过 IDLE_EXIT_MS —— 结果等于永不退出，
+   * 正好违背用户的意图。
+   *
+   * 所以：只有真正干活的请求（POST /cmd）才算活跃。
+   */
   if (req.method === 'GET' && req.url === '/health') {
     return send(res, 200, { ok: true, pid: process.pid });
   }
+
+  lastActive = Date.now();
   if (req.method !== 'POST' || req.url !== '/cmd') {
     return send(res, 404, { error: 'not found' });
   }
