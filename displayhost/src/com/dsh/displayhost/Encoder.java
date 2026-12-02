@@ -108,6 +108,159 @@ final class Encoder {
     long bytes() { return totalBytes; }
     byte[] keyFrame() { return lastKeyFrame; }
 
+    /* ═══ **带时间戳的环形缓冲**（2026-12-02 加）═══
+     *
+     * burst（多帧拼图）需要「最近 N 秒的帧序列」，不是单帧。
+     * 这个环形缓冲保存最近几秒的包，每个带相对时间戳，
+     * Node 侧取走之后用 ffmpeg 按时间均匀抽帧。
+     *
+     * 容量按 60fps × 10 秒 = 600 包算，实际 30fps 下够 20 秒。
+     */
+    static final int RING_CAP = 1200;
+    private final java.util.LinkedList<long[]> ringTs = new java.util.LinkedList<>();  // [tsMs, len]
+    private final java.util.LinkedList<byte[]> ringData = new java.util.LinkedList<>();
+    private final Object ringLock = new Object();
+    private long firstTs = 0;
+
+    /** 取最近 ms 毫秒内的所有包（按时间顺序），**从关键帧开始**。
+     *
+     * 为什么必须从关键帧开始（2026-12-02 踩到）：
+     *   ffmpeg 从中间帧开始解会报 `PPS id out of range` —— 没有 SPS/PPS
+     *   参考帧，后面所有帧都解不出来。
+     *
+     * 所以往前找最近的一个关键帧，从它开始截取。
+     */
+    java.util.List<byte[]> snapshot(long sinceMs) {
+        java.util.List<byte[]> out = new java.util.ArrayList<>();
+        synchronized (ringLock) {
+            long cutoff = System.currentTimeMillis() - sinceMs;
+            /* ① 先找 cutoff 之后第一个关键帧的下标 */
+            int startIdx = -1;
+            for (int i = 0; i < ringTs.size(); i++) {
+                if (ringTs.get(i)[0] < cutoff) continue;
+                if (isKeyPacket(ringData.get(i))) { startIdx = i; break; }
+            }
+            /* ② 没找到就往回找 cutoff 之前最近的关键帧 */
+            if (startIdx < 0) {
+                for (int i = ringTs.size() - 1; i >= 0; i--) {
+                    if (isKeyPacket(ringData.get(i))) { startIdx = i; break; }
+                }
+            }
+            if (startIdx < 0) return out;   // 一个关键帧都没有，返回空
+            for (int i = startIdx; i < ringTs.size(); i++) out.add(ringData.get(i));
+        }
+        return out;
+    }
+
+    /** 判断一个包是不是关键帧起始（H.265 NAL type）。
+     *
+     * **必须跳过 Annex-B 起始码再读 NAL 头**（2026-12-02 踩到）。
+     * 实测编码器输出：
+     *   00 00 00 01 40 01 0c 01   ← VPS
+     *   ^^起始码^^^ ^^NAL头
+     *   0x40 >> 1 & 0x3F = 32 = VPS
+     *
+     * 原来直接读 pkt[0]（= 0x00）算出来 type=0，永远判不中关键帧。
+     */
+    private static boolean isKeyPacket(byte[] pkt) {
+        if (pkt == null || pkt.length < 6) return false;
+        int off = 0;
+        /* 跳过 4 字节起始码（00 00 00 01）或 3 字节（00 00 01） */
+        if (pkt[0] == 0 && pkt[1] == 0 && pkt[2] == 0 && pkt[3] == 1) off = 4;
+        else if (pkt[0] == 0 && pkt[1] == 0 && pkt[2] == 1) off = 3;
+        if (pkt.length <= off + 1) return false;
+        int t = (pkt[off] >> 1) & 0x3F;
+        /* VPS(32) / SPS(33) / PPS(34) / IDR(19/20/21) 都算可起点 */
+        return t == 32 || t == 33 || t == 34 || t == 19 || t == 20 || t == 21;
+    }
+
+    /** 缓冲里有多少包 / 覆盖多少毫秒。 */
+    int ringCount() { synchronized (ringLock) { return ringData.size(); } }
+    long ringSpanMs() {
+        synchronized (ringLock) {
+            if (ringTs.isEmpty()) return 0;
+            return System.currentTimeMillis() - ringTs.get(0)[0];
+        }
+    }
+
+    private int _dbgCount = 0;
+    /* **保存 VPS/SPS/PPS**（2026-12-02 修）。
+     *
+     * 实测：编码器只在最开始发一次参数集，之后全是 IDR/TRAIL。
+     * 环形缓冲会把它挤掉，导致取出来的流没有 SPS/PPS，
+     * ffmpeg 报 `PPS id out of range` 解不出来。
+     *
+     * 现在：按 NAL 类型分别存，输出流时永远拼在最前面。
+     */
+    private volatile byte[] paramVPS = null;
+    private volatile byte[] paramSPS = null;
+    private volatile byte[] paramPPS = null;
+
+    private void captureParams(byte[] data) {
+        /* 一个包可能包含多个 NAL，逐个扫 */
+        int i = 0;
+        while (i < data.length - 5) {
+            if (data[i] == 0 && data[i+1] == 0 && data[i+2] == 0 && data[i+3] == 1) {
+                int t = (data[i+4] >> 1) & 0x3F;
+                if (t == 32 || t == 33 || t == 34) {
+                    /* 从起始码到下一个起始码（或包尾） */
+                    int end = data.length;
+                    for (int j = i + 4; j < data.length - 4; j++) {
+                        if (data[j] == 0 && data[j+1] == 0 && data[j+2] == 0 && data[j+3] == 1) {
+                            end = j; break;
+                        }
+                    }
+                    byte[] nal = new byte[end - i];
+                    System.arraycopy(data, i, nal, 0, end - i);
+                    if (t == 32) paramVPS = nal;
+                    else if (t == 33) paramSPS = nal;
+                    else paramPPS = nal;
+                    i = end;
+                    continue;
+                }
+                i += 4;
+            } else {
+                i++;
+            }
+        }
+    }
+
+    /** 参数集是否齐了。 */
+    boolean hasParams() { return paramVPS != null && paramSPS != null && paramPPS != null; }
+
+    /** 输出时拼在最前面的头。 */
+    byte[] paramHeader() {
+        java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+        try {
+            if (paramVPS != null) bos.write(paramVPS);
+            if (paramSPS != null) bos.write(paramSPS);
+            if (paramPPS != null) bos.write(paramPPS);
+        } catch (Throwable t) { /* ignore */ }
+        return bos.toByteArray();
+    }
+
+    private void pushRing(byte[] data) {
+        captureParams(data);
+        long now = System.currentTimeMillis();
+        /* 诊断：打印前 3 个包的头部，确认是 Annex-B 还是 AVCC */
+        if (_dbgCount < 3 && data.length >= 8) {
+            _dbgCount++;
+            StringBuilder sb = new StringBuilder("ENC_PKT[" + _dbgCount + "] len=" + data.length + " head=");
+            for (int k = 0; k < Math.min(8, data.length); k++) {
+                sb.append(String.format("%02x ", data[k]));
+            }
+            System.out.println(sb.toString());
+        }
+        synchronized (ringLock) {
+            ringData.addLast(data);
+            ringTs.addLast(new long[]{now, data.length});
+            while (ringData.size() > RING_CAP) {
+                ringData.removeFirst();
+                ringTs.removeFirst();
+            }
+        }
+    }
+
     /** **码流队列**（给 Decoder 按顺序喂）。
      * 解码器必须收到完整连续流，不能跳帧 —— 只存最新包解不出来。
      */
@@ -141,6 +294,7 @@ final class Encoder {
                                 boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
                                 if (isKey) lastKeyFrame = data;
                                 try { packetQueue.offer(data); } catch (Throwable t) { /* 满了丢 */ }
+                                pushRing(data);
                             }
                             codec.releaseOutputBuffer(idx, false);
                         } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {

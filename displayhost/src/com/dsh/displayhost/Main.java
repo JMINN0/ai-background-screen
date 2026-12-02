@@ -330,6 +330,8 @@ public final class Main {
                 + ",\"hasKeyFrame\":" + hasKey
                 + ",\"codec\":\"hevc\""
                 + ",\"decFrames\":" + (decRef != null ? decRef.frames() : 0)
+                + ",\"ringPackets\":" + (encRef != null ? encRef.ringCount() : 0)
+                + ",\"ringSpanMs\":" + (encRef != null ? encRef.ringSpanMs() : 0)
                 + ",\"ready\":" + (displayId > 0) + "}";
     }
 
@@ -400,6 +402,47 @@ public final class Main {
                 String err = doCreate(w, h);
                 if (err != null) { body = "{\"ok\":false,\"error\":\"" + esc(err) + "\"}"; code = 500; }
                 else body = statusJson();
+            } else if (path.startsWith("/stream.h265")) {
+                /* **吐裸 H.265 流给 ffmpeg**（2026-12-02 加）。
+                 *
+                 * burst 需要「最近 N 秒的帧序列」，用 ffmpeg 解码抽帧。
+                 * 这里返回 Annex-B 裸流：所有包直接拼接，ffmpeg 能直接读。
+                 *
+                 * 参数 ?ms=3000 → 取最近 3 秒
+                 */
+                int ms = intParam(path, "ms", 3000);
+                Encoder e = encRef;
+                if (e == null) {
+                    body = "{\"ok\":false,\"error\":\"编码器没在跑\"}";
+                    code = 500;
+                } else {
+                    java.util.List<byte[]> pkts = e.snapshot(ms);
+                    byte[] hdrParams = e.paramHeader();
+                    int total = hdrParams.length;
+                    for (byte[] pkt : pkts) total += pkt.length;
+                    java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream(total);
+                    try {
+                        /* **先把 VPS/SPS/PPS 拼在最前面**（2026-12-02 修）。
+                         * 编码器只发一次参数集，环形缓冲会挤掉它；
+                         * 不补的话 ffmpeg 报 PPS id out of range 解不出来。
+                         */
+                        bos.write(hdrParams);
+                        for (byte[] pkt : pkts) bos.write(pkt);
+                    } catch (Throwable t) { /* ignore */ }
+                    byte[] raw = bos.toByteArray();
+                    String hdr = "HTTP/1.1 200 OK\r\n"
+                            + "Content-Type: application/octet-stream\r\n"
+                            + "X-Packets: " + pkts.size() + "\r\n"
+                            + "X-Span-Ms: " + e.ringSpanMs() + "\r\n"
+                            + "Content-Length: " + raw.length + "\r\n"
+                            + "Connection: close\r\n\r\n";
+                    OutputStream os = s.getOutputStream();
+                    os.write(hdr.getBytes("UTF-8"));
+                    os.write(raw);
+                    os.flush();
+                    s.close();
+                    return;   // 已经手写响应，不走下面统一逻辑
+                }
             } else if (path.startsWith("/destroy")) {
                 doDestroy();
                 body = "{\"ok\":true,\"destroyed\":true}";
