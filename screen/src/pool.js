@@ -31,12 +31,101 @@
  */
 
 import * as vd from './vd.js';
+import { writeFileSync, readFileSync, mkdirSync, renameSync } from 'node:fs';
+import { join, dirname } from 'node:path';
+import { homedir } from 'node:os';
+
+const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh');
 
 /** screenId → 上下文。一次开机内 screenId 不复用。 */
 const screens = new Map();
 let nextId = 1;
-/** dpi 金丝雀的下一个偏移。320 是基础值，每块屏 +1。 */
 let nextDpiOffset = 0;
+
+/* ═══ **池账本落盘**（2026-12-02 加，对抗审查指出这是最根本的缺口）═══
+ *
+ * ## 为什么必须落盘
+ *
+ * `screens` 是纯内存 Map。daemon 一重启（空闲退出 / OOM / 看门狗拉起），
+ * 账本就空了，于是一连串后果：
+ *   · `pool.info().count = 0`、`active = null`
+ *   · `screen_claim_app` 直接返回 E_NO_SCREEN
+ *   · `checkApp` 把**我们自己的屏**判成 FOREIGN → 拒绝操作
+ *   · `nextId` 归零 → 新屏又叫 sd-1，和旧屏重名
+ *
+ * 屏明明还在设备上（vdisplay.json 里 displayId 还在），但账本没了 ——
+ * 这就是「下个 AI 用不了这块屏」最硬的一层原因。
+ *
+ * ## 只存可序列化的字段
+ *
+ * `ctx` 里含 socket / child / videoReader，全都不能序列化。
+ * 恢复时用 `vd.newContext()` 建空 ctx，再回填 displayId / sfId / dpi。
+ */
+const POOL_FILE = join(DSH_HOME, 'plugin-screen', 'pool.json');
+
+function savePool() {
+  try {
+    mkdirSync(dirname(POOL_FILE), { recursive: true });
+    const data = JSON.stringify({
+      nextId,
+      nextDpiOffset,
+      at: Date.now(),
+      screens: [...screens].map(([id, s]) => ({
+        screenId: id,
+        displayId: s.displayId,
+        sfId: s.sfId,
+        dpi: s.dpi,
+        createdAt: s.createdAt,
+        owner: s.owner,
+        lastOpAt: s.lastOpAt,
+      })),
+    });
+    /* 原子写：先写临时文件再 rename（和 vd.js 一样的原因：
+     * 直接覆盖有个瞬间文件是空的，读到就解析失败）。 */
+    const tmp = `${POOL_FILE}.${process.pid}.tmp`;
+    writeFileSync(tmp, data);
+    renameSync(tmp, POOL_FILE);
+  } catch { /* 落盘失败不影响内存操作 */ }
+}
+
+function loadPool() {
+  try {
+    const raw = readFileSync(POOL_FILE, 'utf8');
+    const j = JSON.parse(raw);
+    if (j && Array.isArray(j.screens)) {
+      for (const r of j.screens) {
+        if (!r || !r.screenId) continue;
+        /* ctx 不能序列化，用 newContext() 建空的再回填。
+         * 如果 vd 那时还没准备好（模块加载顺序），先放 null，
+         * 由 activeFor / use 时惰性补。 */
+        let ctx = null;
+        try { ctx = vd.newContext(); } catch { /* ignore */ }
+        if (ctx) {
+          ctx.displayId = r.displayId || null;
+          ctx.sfId = r.sfId || null;
+          ctx.dpi = r.dpi || 320;
+        }
+        screens.set(r.screenId, {
+          screenId: r.screenId,
+          displayId: r.displayId || null,
+          sfId: r.sfId || null,
+          dpi: r.dpi || 320,
+          createdAt: r.createdAt || Date.now(),
+          owner: r.owner || null,
+          lastOpAt: r.lastOpAt || 0,
+          ctx,
+          restored: true,   // 标记：这是从磁盘恢复的
+        });
+      }
+      nextId = Number(j.nextId) || (screens.size + 1);
+      nextDpiOffset = Number(j.nextDpiOffset) || 0;
+    }
+  } catch { /* 没有文件或坏了，正常空池 */ }
+}
+
+/* 模块加载时就恢复一次 */
+loadPool();
+/** dpi 金丝雀的下一个偏移。320 是基础值，每块屏 +1。 */
 
 /** **每个客户端最后一次用的屏**（2026-11-30 多 AI 隔离）。
  *
@@ -71,13 +160,28 @@ export function activeFor(clientId) {
    * 选择策略：取 lastOpAt 最新的那块（最近有操作的）。
    * 如果都没人操作过，取最后创建的那块。
    */
+  /* **不能抢别人正在用的屏**（2026-12-02 对抗审查抓到）。
+   *
+   * 我最初写的是「谁最近活跃就归谁」，结果：
+   *   · 对话 A 正在用 sd-1，对话 B 新来 → B 直接接管 sd-1
+   *   · 两个 AI 对同一块屏抢输入，互相打断
+   *
+   * 加一个「占用中」判断：
+   *   · 最近 60 秒内有操作（lastOpAt）→ 视为占用中，不让接管
+   *   · 但**纯读操作**（截图/OCR）现在不更新 lastOpAt，
+   *     所以在 vd.js 里补上读操作也要打点（见 __vdOnOp 的调用点）
+   */
+  const BUSY_MS = 60 * 1000;
+  const now = Date.now();
   let best = null;
   let bestScore = -1;
   for (const [, s] of screens) {
     if (!s) continue;
-    /* 只考虑还活着的屏（有 displayId） */
     if (!s.displayId) continue;
-    const score = Number(s.lastOpAt || 0) || Number(s.createdAt || 0) || 0;
+    const lastOp = Number(s.lastOpAt || 0);
+    const busy = lastOp > 0 && (now - lastOp) < BUSY_MS;
+    if (busy) continue;                      // 有人在用，不抢
+    const score = lastOp || Number(s.createdAt || 0) || 0;
     if (score > bestScore) { bestScore = score; best = s; }
   }
   if (best) {
@@ -85,6 +189,9 @@ export function activeFor(clientId) {
     clientScreens.set(cid, best.screenId);
     return best;
   }
+
+  /* 所有屏都在忙（或没有屏）：返回 null，让调用方自己决定
+   * （建新屏 or 等）。**不抢**。 */
   return null;
 }
 

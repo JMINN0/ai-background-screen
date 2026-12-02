@@ -3806,7 +3806,11 @@ export async function newScreen(args) {
 
 export async function useScreen(args) {
   const pool = await import('./pool.js');
-  const r = pool.use(String(args?.screenId || ''));
+  /* 传对象，带上 clientId —— 否则 pool 记不住「谁绑定了哪块屏」 */
+  const r = pool.use({
+    screenId: String(args?.screenId || ''),
+    __clientId: args?.__clientId,
+  });
   if (!r.ok) return { text: r.hint };
   return { text: `已切到 ${args.screenId}（displayId=${r.displayId}）。之后的操作都作用在这块屏上。` };
 }

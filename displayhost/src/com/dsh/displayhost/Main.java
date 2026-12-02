@@ -7,6 +7,7 @@ import android.media.Image;
 import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
+import android.content.Context;
 import android.os.Looper;
 import android.view.Surface;
 
@@ -64,6 +65,10 @@ public final class Main {
     private static volatile boolean draining = false;
     private static ScDisplay scdRef = null;
     private static Surface surfaceRef = null;
+    private static VirtualDisplay vdRef2 = null;
+    private static HandlerThread createThread = null;
+    private static Handler createHandler = null;
+    private static Encoder encRef = null;
     private static android.graphics.SurfaceTexture stRef = null;
     private static HandlerThread frameThread;
 
@@ -114,68 +119,91 @@ public final class Main {
     }
 
     private static synchronized String doCreate(int w, int h) {
-        if (displayId > 0 && vd != null) {
+        if (displayId > 0 && vdRef2 != null) {
             return null;   // 已有，直接复用
         }
+        /* **必须跑到有 Looper 的线程上**（2026-12-02 踩到）。
+         * HTTP 请求处理在普通 Thread 里，没有 Looper，
+         * 而 `DisplayManager(Context)` 构造会 createHandler → 抛
+         *   RuntimeException: Can't create handler inside thread
+         */
+        final Object[] res = new Object[1];
+        final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        final int fw = w, fh = h;
+        if (createThread == null) {
+            createThread = new HandlerThread("display-create");
+            createThread.start();
+        }
+        createHandler = new Handler(createThread.getLooper());
+        createHandler.post(new Runnable() {
+            @Override public void run() {
+                try { res[0] = doCreateOnLooper(fw, fh); }
+                catch (Throwable t) { res[0] = t; }
+                finally { latch.countDown(); }
+            }
+        });
+        try { latch.await(40, java.util.concurrent.TimeUnit.SECONDS); }
+        catch (InterruptedException e) { return "等待建屏超时"; }
+
+        if (res[0] instanceof Throwable) {
+            Throwable t = (Throwable) res[0];
+            return t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage()).split("\n")[0];
+        }
+        return (String) res[0];
+    }
+
+    /** **真正建屏的地方** —— 跑在有 Looper 的 HandlerThread 上。 */
+    private static String doCreateOnLooper(int w, int h) {
         try {
-            /* **用 DisplayManager 的静态 createVirtualDisplay**（2026-12-02 改回）。
-             *
-             * 走过的弯路：
-             *   ① SurfaceControl.createDisplay → Android 16 已删除这个方法，
-             *      报 NoSuchMethodException（这就是「DisplayHost 一直降级」的原因）
-             *   ② DisplayManager 实例方法 → SecurityException: packageName
-             *      must match the calling uid（app_process 的包名是 "android"，
-             *      而 uid 2000 对应 com.android.shell）
-             *   ③ DisplayManager 静态方法 + ImageReader.getSurface()
-             *      → 屏 state ON，但 App 画面被画进 ImageReader，
-             *        scrcpy 抓出来全黑
-             *
-             * 现在试的是 ③ 的变体：**传一个不消费内容的 Surface**。
-             * 用 SurfaceTexture 但不 attach 到 GL —— 内容被丢弃，
-             * 但屏有合法输出目标，所以 state 是 ON。
-             */
-            Set<String> before = listDisplayIds();
+            Class<?> atCls = Class.forName("android.app.ActivityThread");
+            Object at = atCls.getMethod("systemMain").invoke(null);
+            Object sysCtx = atCls.getMethod("getSystemContext").invoke(at);
 
-            /* **SurfaceTexture 当输出目标**：
-             * 创建一个 SurfaceTexture，默认不会消费任何帧（除非 attach 到 GL 并 updateTexImage）。
-             * 这样屏有合法 surface → state ON，但内容不会被我们截走。
-             */
-            android.graphics.SurfaceTexture st =
-                new android.graphics.SurfaceTexture(0);
-            st.setDefaultBufferSize(w, h);
-            Surface surface = new Surface(st);
+            /* ① 造 FakeContext */
+            Class<?> fakeCls = Class.forName("com.dsh.displayhost.FakeCtx");
+            Context fake = (Context) fakeCls
+                    .getConstructor(Context.class).newInstance((Context) sysCtx);
 
-            Method m = DisplayManager.class.getDeclaredMethod("createVirtualDisplay",
-                    String.class, int.class, int.class, int.class, Surface.class);
-            m.setAccessible(true);
-            /* **静态方法**：第一个参数 null。
-             * 实例版会用 app_process 的 "android" 包名，被系统拒绝。
+            /* ② 用假 Context 构造 DisplayManager 实例 */
+            java.lang.reflect.Constructor<?> dmCtor =
+                    DisplayManager.class.getDeclaredConstructor(Context.class);
+            dmCtor.setAccessible(true);
+            DisplayManager dm = (DisplayManager) dmCtor.newInstance(fake);
+
+            /* ③ **先起编码器**，拿它的 input Surface 当渲染目标。
+             *
+             * 这是 scrcpy 的做法，也是唯一能同时满足两件事的方式：
+             *   · 屏有真实渲染目标 → state ON（传 null 会熄屏）
+             *   · 画面进编码器 → 不被 Surface 吃掉（传 ImageReader 会吃）
              */
-            VirtualDisplay nvd = (VirtualDisplay) m.invoke(null, "dsh-host", w, h, -1, surface);
+            Encoder enc = new Encoder();
+            String encErr = enc.start(w, h);
+            if (encErr != null) return "编码器启动失败: " + encErr;
+            Surface target = enc.surface();
+            if (target == null) return "编码器没给出 Surface";
+
+            /* ④ flags 照抄 scrcpy：0x1CB + SDK 条件补位 */
+            int flags = 0x1CB;
+            int sdk = android.os.Build.VERSION.SDK_INT;
+            if (sdk >= 33) flags |= 0x3C00;
+            if (sdk >= 34) flags |= 0x1FC00;
+            System.out.println("HOST_FLAGS 0x" + Integer.toHexString(flags) + " sdk=" + sdk);
+
+            /* ⑤ 用编码器 Surface 建屏 */
+            VirtualDisplay nvd = dm.createVirtualDisplay("dsh-host", w, h, 320, target, flags);
             if (nvd == null) {
+                enc.stop();
                 return "createVirtualDisplay 返回 null";
             }
 
-            /* 等屏出现（差集） */
-            int newId = -1;
-            for (int i = 0; i < 25; i++) {
-                Thread.sleep(120);
-                Set<String> now = listDisplayIds();
-                for (String id : now) {
-                    if (!before.contains(id) && !id.equals("0")) {
-                        newId = Integer.parseInt(id);
-                    }
-                }
-                if (newId > 0) break;
-            }
-            if (newId <= 0) {
-                try { nvd.release(); } catch (Throwable t) { }
-                return "建屏后没查到新 displayId";
-            }
+            int newId = nvd.getDisplay().getDisplayId();
+            System.out.println("HOST_CREATED displayId=" + newId
+                    + " state=" + nvd.getDisplay().getState()
+                    + " codec=HEVC");
 
-            surfaceRef = surface;
-            stRef = st;
-            vd = nvd;
+            vdRef2 = nvd;
+            encRef = enc;
             width = w;
             height = h;
             displayId = newId;
@@ -187,6 +215,7 @@ public final class Main {
             return r.getClass().getSimpleName() + ": " + String.valueOf(r.getMessage()).split("\n")[0];
         }
     }
+
 
     /** 持续读帧，否则 ImageReader 缓冲满了屏不更新。 */
     private static void startDrain() {
@@ -210,7 +239,8 @@ public final class Main {
     private static synchronized void doDestroy() {
         try { if (reader != null) { reader.setOnImageAvailableListener(null, null); reader.close(); } }
         catch (Throwable t) { }
-        try { if (vd != null) { vd.setSurface(null); vd.release(); } } catch (Throwable t) { }
+        try { if (vdRef2 != null) { vdRef2.release(); } } catch (Throwable t) { }
+        vdRef2 = null;
         try { if (surfaceRef != null) { surfaceRef.release(); } } catch (Throwable t) { }
         try { if (stRef != null) { stRef.release(); } } catch (Throwable t) { }
         scdRef = null; surfaceRef = null; stRef = null;
@@ -219,9 +249,22 @@ public final class Main {
     }
 
     private static String statusJson() {
+        long encFrames = 0, encBytes = 0;
+        boolean hasKey = false;
+        try {
+            if (encRef != null) {
+                encFrames = encRef.frames();
+                encBytes = encRef.bytes();
+                hasKey = encRef.keyFrame() != null;
+            }
+        } catch (Throwable t) { /* ignore */ }
         return "{\"ok\":true,\"displayId\":" + displayId
                 + ",\"width\":" + width + ",\"height\":" + height
                 + ",\"frames\":" + frameCount
+                + ",\"encFrames\":" + encFrames
+                + ",\"encBytes\":" + encBytes
+                + ",\"hasKeyFrame\":" + hasKey
+                + ",\"codec\":\"hevc\""
                 + ",\"ready\":" + (displayId > 0) + "}";
     }
 

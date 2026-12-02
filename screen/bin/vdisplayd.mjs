@@ -445,7 +445,15 @@ const ACTIONS = {
   },
   async poolUse(args) {
     const pool = await import('../src/pool.js');
-    return pool.use(String(args?.screenId || ''));
+    /* **必须传对象，不能压成字符串**（2026-12-02 对抗审查抓到）。
+     * 原来 `pool.use(String(...))` 只传字符串，而 pool.js 判的是
+     * `typeof a === 'object'` —— 恒 false → __clientId 永远读不到
+     * → clientScreens.set 从未执行 → 「每个 AI 绑定自己的屏」从未生效。
+     */
+    return pool.use({
+      screenId: String(args?.screenId || ''),
+      __clientId: args?.__clientId,
+    });
   },
   async poolDestroy(args) {
     const pool = await import('../src/pool.js');
