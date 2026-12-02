@@ -18,6 +18,7 @@
 import('./../src/stream.js').then(m => m.reconcileStreamState()).catch(() => {});
 import { createServer } from 'node:http';
 import { readFile, writeFile, mkdir, unlink, rename } from 'node:fs/promises';
+import { openSync, writeSync, closeSync, readFileSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -25,6 +26,7 @@ import * as vd from '../src/vd.js';
 
 const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh');
 const STATE_DIR = join(DSH_HOME, 'plugin-screen');
+const LOCK_FILE = join(STATE_DIR, 'vdisplayd.lock');
 const STATE_FILE = join(STATE_DIR, 'cli-daemon.json');
 
 // 没屏、也没人调命令时，闲置这么久就自己退掉，不留垃圾进程
@@ -46,6 +48,51 @@ const IDLE_EXIT_MS = 60 * 60 * 1000;
 
 let lastActive = Date.now();
 let server = null;
+
+/* **进程级互斥锁**（2026-12-02 加，对抗审查 S1）。
+ *
+ * 原来的单例检查只读状态文件 —— 但状态文件是「结果」不是「锁」：
+ * 它可以被 watchdoge/清理脚本/任何工具删掉，一旦删了，
+ * 第二个 daemon 的单例检查形同虚设，两个进程各自 listen(0) 都能成功
+ * （随机端口无冲突）→ 两块虚拟屏 + 两套悬浮窗。
+ * 这就是注释里记过的 pid 5036 + 8519 那次事故。
+ *
+ * 现在用 openSync(lockPath, 'wx') 抢独占锁：
+ *   · 'wx' = O_CREAT | O_EXCL，文件已存在就失败，原子操作
+ *   · 抢不到就读 pid，kill(pid, 0) 验活
+ *   · 活着 → 退出；死了 → 删 stale 锁重抢
+ */
+function acquireLock() {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fd = openSync(LOCK_FILE, 'wx');
+      writeSync(fd, String(process.pid));
+      closeSync(fd);
+      return { ok: true };
+    } catch (e) {
+      if (e?.code !== 'EEXIST') return { ok: false, why: '抢锁失败: ' + (e?.message || e) };
+      let holderPid = 0;
+      try { holderPid = Number(String(readFileSync(LOCK_FILE, 'utf8')).trim()) || 0; } catch { /* 读不到 */ }
+      let holderAlive = false;
+      if (holderPid > 0) {
+        try { process.kill(holderPid, 0); holderAlive = true; } catch { holderAlive = false; }
+      }
+      if (holderAlive) {
+        return { ok: false, why: '已有 daemon 持锁（pid ' + holderPid + '）' };
+      }
+      try { unlinkSync(LOCK_FILE); } catch { /* ignore */ }
+    }
+  }
+  return { ok: false, why: '抢锁重试后仍失败' };
+}
+
+function releaseLock() {
+  try {
+    const holderPid = Number(String(readFileSync(LOCK_FILE, 'utf8')).trim()) || 0;
+    if (holderPid === process.pid) unlinkSync(LOCK_FILE);
+  } catch { /* ignore */ }
+}
+
 
 async function writeState(port) {
   await mkdir(STATE_DIR, { recursive: true });
@@ -1194,7 +1241,19 @@ async function reconcileLeftovers() {
 }
 
 async function main() {
-  // 已有实例就直接报错退出，避免两个守护进程抢同一台设备的虚拟屏
+  /* **先抢进程级锁**（2026-12-02 加）。
+   * 这是防止双 daemon 的**唯一可靠手段** —— 状态文件可以被外部删掉，
+   * 锁文件用 O_EXCL 原子创建，删了也只是下次重抢。
+   */
+  try { await mkdir(STATE_DIR, { recursive: true }); } catch { /* ignore */ }
+  const lock = acquireLock();
+  if (!lock.ok) {
+    console.error('[vdisplayd] ' + lock.why + '，本进程退出');
+    process.exit(0);
+  }
+  process.on('exit', () => { try { releaseLock(); } catch { /* ignore */ } });
+
+  // 已有实例就直接报错退出（双保险：锁之外再看一眼状态文件）
   try {
     const old = JSON.parse(await readFile(STATE_FILE, 'utf8'));
     if (old?.pid && old.pid !== process.pid) {
@@ -1271,6 +1330,17 @@ async function main() {
   });
   process.on('uncaughtException', (e) => {
     console.error('[vdisplayd] uncaught:', e?.message || e);
+  });
+  /* **unhandledRejection 必须单独处理**（2026-12-02 加，对抗审查 S6）。
+   *
+   * Node 24 默认：未处理的 Promise rejection → **进程直接退出**。
+   * 而 `uncaughtException` 接不住它（两者是不同机制）。
+   *
+   * daemon 里有大量 fire-and-forget 异步调用（tick、overlayStop 等），
+   * 任何一个 reject 都会让 daemon 无声死掉 —— 然后由看门狗以最坏方式接手。
+   */
+  process.on('unhandledRejection', (e) => {
+    console.error('[vdisplayd] unhandledRejection:', e?.message || e);
   });
 }
 

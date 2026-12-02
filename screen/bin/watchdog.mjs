@@ -43,9 +43,9 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const DAEMON = join(HERE, 'vdisplayd.mjs');
 const STATE_FILE = join(homedir(), '.dsh', 'plugin-screen', 'cli-daemon.json');
 
-const PING_INTERVAL_MS = 30 * 1000;   // 每 30 秒 ping 一次
-const FAIL_THRESHOLD = 2;             // 连续 2 次失败才重启（避免瞬时抖动误判）
-const RESTART_COOLDOWN_MS = 20 * 1000; // 重启后至少等 20 秒再判断
+const PING_INTERVAL_MS = 45 * 1000;   // 每 45 秒 ping 一次
+const FAIL_THRESHOLD = 3;             // 连续 3 次失败才重启（容忍 ~135 秒的忙状态）
+const RESTART_COOLDOWN_MS = 90 * 1000; // 重启后至少等 90 秒（建屏要 60-120 秒）
 
 let failStreak = 0;
 let lastRestartAt = 0;
@@ -70,7 +70,10 @@ async function ping() {
   if (!port) return false;
   try {
     const r = await fetch(`http://127.0.0.1:${port}/health`, {
-      signal: AbortSignal.timeout(4000),
+      /* **超时不能太短**：daemon 建屏要 60-120 秒，期间 event loop 可能被
+       * 同步 IO 阻塞。/health 虽然不占锁，但 4 秒太容易误判。
+       */
+      signal: AbortSignal.timeout(15000),
     });
     return r.ok;
   } catch { return false; }
@@ -79,9 +82,35 @@ async function ping() {
 /** 拉起 daemon（detached，不阻塞看门狗）。 */
 function startDaemon() {
   try {
-    /* 先清掉可能存在的僵尸状态文件，避免新 daemon 因为「已有实例」而退出。
-     * 只在确认 ping 不通时才清 —— 上面已经验证过了。
+    /* **绝不能无条件删状态文件**（2026-12-02 对抗审查抓到的致命洞）。
+     *
+     * 原来的写法：spawn 之前无条件 `unlinkSync(STATE_FILE)`。
+     * 后果链：
+     *   1. daemon 还活着但**忙**（建屏要 60-120 秒）→ /health 超时
+     *   2. watchdog 判死 → 删掉活 daemon 的状态文件
+     *   3. spawn 第二个 daemon → 它的单例检查读到空 → 通过
+     *   4. 两个 daemon 并发建屏 → **两块虚拟屏 + 两套悬浮窗**
+     *
+     * 这正是 vdisplayd.mjs 注释里记过的那个事故（pid 5036 + 8519）。
+     * 看门狗差点把它重新打开。
+     *
+     * 现在：**只有确认原进程真的死了（kill -0 失败）才清状态文件**。
      */
+    let oldAlive = false;
+    try {
+      const j = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
+      const pid = Number(j?.pid) || 0;
+      if (pid > 0) {
+        try { process.kill(pid, 0); oldAlive = true; } catch { oldAlive = false; }
+      }
+    } catch { /* 文件不存在或坏了 → 当作没有旧实例 */ }
+
+    if (oldAlive) {
+      log('原 daemon 进程还活着（只是没响应 /health），不重启，避免双实例');
+      lastRestartAt = Date.now();
+      return false;
+    }
+
     try { unlinkSync(STATE_FILE); } catch { /* 文件不存在，正常 */ }
 
     const child = spawn(process.execPath, [DAEMON], {

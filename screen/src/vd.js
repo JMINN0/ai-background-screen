@@ -290,6 +290,10 @@ function loadPersistedState() {
        */
       state.port = j.port || null;
       state.byHost = Boolean(j.byHost);
+      /* 把上次屏上的 App 列表读回来，重建时用来恢复 */
+      if (Array.isArray(j.launchedPkgs)) {
+        state.launchedPkgs = j.launchedPkgs.filter((x) => typeof x === 'string' && x);
+      }
       if (j.width) state.width = j.width;
       if (j.height) state.height = j.height;
       state.startedAt = j.startedAt || 0;
@@ -323,6 +327,13 @@ function savePersistedState() {
        * 「这块是 DisplayHost 的屏，杀 scrcpy 不会丢」，据此决定恢复策略。
        */
       byHost: Boolean(state.byHost),
+      /* **记下屏上有哪些 App**（2026-12-02 加）。
+       *
+       * 用途：屏重建后要能把这些 App 拉回来。
+       * 之前没存，于是 daemon 重启后完全不知道屏上原本有什么，
+       * 只能让调用方重新 vdisplay_launch。
+       */
+      launchedPkgs: [...(state.launchedPkgs || [])],
       width: state.width, height: state.height, startedAt: state.startedAt,
       at: Date.now(),
     });
@@ -500,6 +511,74 @@ export function newContext() { return makeState(); }
  * **不碰**：屏本身、屏上的 App、DisplayHost 进程。
  */
 let _restarting = null;   /* 互斥：同一时刻只允许一个重启在跑 */
+
+/**
+ * **重建屏后，把上次屏上的 App 拉回来**（2026-12-02 加）。
+ *
+ * ## 为什么需要
+ *
+ * 屏是 scrcpy 建的，scrcpy 一死屏就没了（实测：daemon SIGKILL → 屏立刻消失）。
+ * 屏没了，上面的 App Task 也被销毁，但**进程通常还活着**（`pidof` 能查到）。
+ *
+ * 用户的要求：
+ *   「如果实在操作不了必须重新投屏，就把虚拟屏的应用放回后台，
+ *     重建屏再拉回来尽可能不损失数据」
+ *
+ * ## 能保住什么、保不住什么
+ *
+ * 保得住：
+ *   · 进程（PID 不变，内存里的数据、登录态、后台服务全在）
+ *   · App 的数据（已写入磁盘的）
+ *
+ * 保不住：
+ *   · Activity 的界面状态（滚动位置、输入框草稿、正在看的页面）
+ *   · 因为 Task 被销毁了，重建必然走 onCreate 而不是 onResume
+ *
+ * 实测证据（子代理 + 我自己）：
+ *   · 屏销毁 → PID 不变
+ *   · am start --display 新屏 → PID 还是不变
+ *   · 但 taskId 变了、ActivityRecord 变了 → 界面重建
+ *
+ * ## 实现要点
+ *
+ * 用 `mode: 'move'` 而不是 `fresh`：
+ *   · move  → 不 force-stop，进程复用
+ *   · fresh → 先 force-stop，进程重开，数据可能丢
+ *
+ * @param {number[]} pkgs 要恢复的包名列表（按顺序拉起）
+ * @returns {Promise<{restored: string[], failed: string[], kept: string[]}>}
+ */
+export async function restoreApps(pkgs) {
+  const list = (Array.isArray(pkgs) ? pkgs : []).filter((x) => typeof x === 'string' && x);
+  const restored = [];
+  const failed = [];
+  const kept = [];
+
+  if (!state.displayId) return { restored, failed, kept };
+
+  for (const pkg of list) {
+    try {
+      /* 先看进程还在不在 —— 在的话 move 模式能复用，保住内存状态 */
+      const pid = String(await shell(`pidof ${pkg} 2>/dev/null || true`)).trim();
+      if (pid) kept.push(pkg);
+
+      const r = await launch({ pkg, mode: 'move' });
+      if (r && r.ok) {
+        restored.push(pkg);
+      } else {
+        failed.push(pkg + (r?.hint ? '：' + String(r.hint).slice(0, 60) : ''));
+      }
+      /* 每个 App 之间留 800ms，避免同时拉起多个把系统打爆
+       * （2026-12-02 用户手机因为并发操作卡死过） */
+      await sleep(800);
+    } catch (e) {
+      failed.push(pkg + '：' + String(e?.message || e).slice(0, 60));
+    }
+  }
+
+  return { restored, failed, kept };
+}
+
 
 export async function restartEncoder() {
   /* **必须互斥**（2026-12-02 踩到）。
@@ -1275,6 +1354,43 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
 
   // **建屏成功就落盘**：之后任何进程都能复用这块屏，不会重复建。
   savePersistedState();
+
+  /* **建屏成功后，把上次屏上的 App 拉回来**（2026-12-02 加）。
+   *
+   * 场景：daemon 崩溃/重启导致屏没了 → 新 daemon 重新建屏 →
+   * 用户期望「之前开的 App 还在」，而不是空屏。
+   *
+   * 用 move 模式（不 force-stop），能保住进程和内存状态；
+   * 界面会重建（Task 已销毁），这是硬约束。
+   *
+   * **只在「这次是新建屏」时做**：复用分支已经返回了，走不到这里。
+   * 另外要排除刚投上去的那个 App（调用方自己会投）。
+   */
+  let _restoredApps = null;
+  if (state.launchedPkgs && state.launchedPkgs.length) {
+    /* **排除屏上已经有 Task 的 App**：调用方（tools.js）建完屏会自己投
+     * castPkg，那一步可能已经把这几个拉起来了。重复拉起虽然幂等，
+     * 但会多花时间、多一次 am start，没必要。
+     *
+     * 判断方式：查当前屏的 Activity 栈。
+     */
+    let _onScreen = '';
+    try {
+      _onScreen = String(await shell(
+        `dumpsys activity activities 2>/dev/null | sed -n '/Display #${state.displayId}/,/Display #/p'`,
+      ));
+    } catch { /* 查不到就不排除，全量恢复 */ }
+    const _prev = state.launchedPkgs.filter((x) => x && !_onScreen.includes(x));
+    if (_prev.length) {
+      try {
+        _restoredApps = await restoreApps(_prev);
+        console.error('[vd] 自动恢复 App: ' + JSON.stringify(_restoredApps));
+      } catch (e) {
+        console.error('[vd] 自动恢复失败: ' + (e?.message || e));
+      }
+    }
+  }
+
   return {
     ok: true,
     displayId: state.displayId,

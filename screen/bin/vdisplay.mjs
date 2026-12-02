@@ -94,6 +94,30 @@ async function ensureDaemon() {
   }
   child.unref();
 
+  /* **同时拉起看门狗**（2026-12-02 加）。
+   *
+   * daemon 有三条会死的路（空闲退出 / OOM / 崩溃），
+   * 而 proot 里没有 systemd、没有开机自启 —— 死了就没人管。
+   *
+   * 看门狗每 45 秒 ping 一次 /health，连续 3 次不通才重启，
+   * 并且会先确认原进程真的死了（`kill -0`）才动手，
+   * 避免「daemon 忙的时候被误判成死」而拉起双实例。
+   *
+   * 用 `--detach` 让它自己脱离，不占调用方的生命周期。
+   */
+  try {
+    const WATCHDOG = new URL('./watchdog.mjs', import.meta.url).pathname;
+    const wd = spawn(process.execPath, [WATCHDOG, '--detach'], {
+      detached: true,
+      stdio: 'ignore',
+      env: { ...process.env, DSH_HOME },
+    });
+    wd.unref();
+    console.error('[vdisplay] 看门狗已启动（pid ' + wd.pid + '）');
+  } catch (e) {
+    console.error('[vdisplay] 看门狗启动失败（不影响 daemon）: ' + (e?.message || e));
+  }
+
   for (let i = 0; i < 40; i += 1) {
     await sleep(250);
     const s = await readDaemon();
