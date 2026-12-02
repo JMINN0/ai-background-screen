@@ -608,7 +608,30 @@ export async function selfCheck(args = {}) {
   let st = null;
   try { st = await vd.status(); } catch { /* 查不到当失败 */ }
   const wantId = displayId || (st?.displayId != null ? String(st.displayId) : null);
-  push('虚拟屏存在', !!(st?.running && wantId), wantId ? ('displayId=' + wantId) : '拿不到 displayId');
+  /* **必须检查 state ON，不能只看进程在不在**（2026-12-02 修）。
+   *
+   * 子代理实测踩到：屏是 `state OFF`（系统没给它上电，画面全黑），
+   * 但 `st.running` 仍为 true（scrcpy 进程还在），于是自检报「✅ 虚拟屏存在」，
+   * 后面几项也都能过（因为 framesrv 返回的是缓存帧）。
+   *
+   * 结果：AI 拿到一个"自检通过"的黑屏，所有操作都无效，卡住 6 分钟。
+   *
+   * 现在：屏在 + 必须 state ON 才算通过。
+   */
+  let _dispState = '';
+  try {
+    const _gd = await vd.shell(
+      `cmd display get-displays 2>/dev/null | grep "displayId ${wantId}"`,
+    );
+    const _sm = String(_gd || '').match(/state ([A-Z]+)/);
+    _dispState = _sm ? _sm[1] : '';
+  } catch { /* 查不到就按未知处理 */ }
+
+  const _stateOk = _dispState === 'ON' || _dispState === '';   // 空=查不到，不误判
+  push('虚拟屏存在', !!(st?.running && wantId && _stateOk),
+    (wantId ? 'displayId=' + wantId : '拿不到 displayId')
+      + (_dispState ? ' state=' + _dispState : '')
+      + (_stateOk ? '' : ' ← 屏没上电（画面会是黑的）'));
 
   // ② 推流在听
   /* **端口优先问账本，问不到才用公式。**
@@ -1224,6 +1247,48 @@ export async function input(args) {
    * AI 只会看到「注入失败：这个 App 是 L4…」这一句，容易以为是自己写错了参数、
    * 换个方式再试一次 —— 而这正是 L4 要防的事。所以这里明确写成「不要再试」。
    */
+  /* **系统设置界面要提醒全局副作用**（2026-12-02 加，用户实测踩到）。
+   *
+   * 用户原话：「你总是拉我屏幕亮度干什么？我的自动亮度的，
+   * 被你搞成关闭自动亮度和最低亮度干什么？」
+   *
+   * 根因：子代理在虚拟屏上打开「设置」调亮度，但**亮度是全局设置**，
+   * 不分虚拟屏 —— 改了就影响用户主屏，而且用户不知道。
+   *
+   * 这类「在设置界面里点」的操作，AI 以为是操作虚拟屏，
+   * 实际是在改用户的手机。必须明确警告。
+   */
+  const _GLOBAL_SETTING_SENSITIVE = [
+    '亮度', '自动调整亮度', '阳光模式', '深色模式', '护眼模式',
+    '字体', '显示大小', '自动熄屏', '音量', '震动',
+    'WiFi', 'WLAN', '蓝牙', '移动网络', '飞行模式',
+    '勿扰', '定位', 'NFC', '电池', '存储',
+  ];
+  let _globalWarn = '';
+  try {
+    /* **判据用 r.ok**（2026-12-02 修）。
+     * 原来用 `String(r.out || '').includes('注入')`，但 r.out 的格式是
+     * 「已在 display=N 注入 tap（（已注入））」—— 确实含"注入"，
+     * 但前面的 `st?.displayId` 引用了不存在的变量 st，
+     * 抛异常被 catch 吞掉，整段永远不执行。
+     */
+    if (r.ok !== false) {
+      /* 查当前屏上是不是设置 App */
+      const _st2 = await vd.status().catch(() => null);
+      const _d = _st2?.displayId || r.displayId;
+      if (_d) {
+        const _top = await vd.shell(
+          `dumpsys activity activities 2>/dev/null | sed -n '/Display #${_d}/,/Display #/p' | grep -m1 topResumedActivity`
+        );
+        if (/com\.android\.settings/.test(String(_top || ''))) {
+          _globalWarn = '\n\n⚠️ **你正在操作系统设置界面。** 这里的设置是**全局的**，'
+            + '不分虚拟屏 —— 改了就影响用户手机本身（比如亮度、音量、WiFi）。'
+            + '\n如果只是测试点击，建议换个 App 或明确知道自己在改什么。';
+        }
+      }
+    }
+  } catch { /* 查不到就不警告 */ }
+
   if (r.blocked === true && r.reason === 'L4') {
     return {
       text: '⛔ 已阻断：这个 App 是 L4（银行/支付类），只允许人工操作，这次一次点击都没发出去。\n'
@@ -1388,7 +1453,7 @@ export async function input(args) {
     }
   }
 
-  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _changedText + _thenInfo };
+  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _changedText + _thenInfo + _globalWarn };
 }
 
 export async function shot(args) {

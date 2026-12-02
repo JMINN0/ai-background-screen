@@ -1373,10 +1373,22 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
    */
   let displayState = "";
   try {
-    const gd = await shell(`cmd display get-displays 2>/dev/null | grep "displayId ${state.displayId}"`);
+    const _cmd = `cmd display get-displays 2>/dev/null | grep "displayId ${state.displayId}"`;
+    const gd = await shell(_cmd);
     const sm = String(gd || "").match(/state ([A-Z]+)/);
     displayState = sm ? sm[1] : "";
-  } catch { /* 查不到就当正常 */ }
+    /* **诊断日志**（2026-12-02）：查不到时把原始输出打出来，
+     * 否则「state OFF 但没检测到」这种问题只能靠猜。 */
+    if (!displayState) {
+      console.error('[vd-TRACE] state 检测失败: displayId=' + state.displayId
+        + ' 输出长度=' + String(gd || '').length
+        + ' 片段=' + String(gd || '').slice(0, 120).replace(/\n/g, ' '));
+    } else {
+      console.error('[vd-TRACE] state = ' + displayState + ' (displayId=' + state.displayId + ')');
+    }
+  } catch (e) {
+    console.error('[vd-TRACE] state 检测异常: ' + (e?.message || e));
+  }
 
   if (displayState === "OFF") {
     console.error("[vd] 屏 " + state.displayId + " 是 state OFF —— 系统没给它上电");
@@ -2942,6 +2954,25 @@ function frameTick() {
   // 审计发现：watchFrames 的注释写过这个坑，但 frameTick 没改。
   if (st && typeof st.frames === 'number') return { kind: 'frames', v: st.frames };
   if (st && st.packets) return { kind: 'packets', v: st.packets.length };
+  /* **新架构下 videoReader 可能是空的**（2026-12-02 修）。
+   *
+   * DisplayHost 模式下画面走它自己的 HEVC 编码器，
+   * `state.videoReader` 没有数据 → 上面两个分支都不命中 → 返回 none
+   * → `if (tick && tick.kind !== 'none')` 为 false → 走 screencap 兜底（慢但准）
+   *
+   * 实测问题：子代理每次点击都报「画面没变」，但实际都生效了。
+   * 追下去就是因为 tick 恒为 none，而 screencap 兜底的哈希在
+   * 「只有输入框一条变化」时也可能撞上同样哈希。
+   *
+   * 现在：用 DisplayHost 的编码帧数当 tick（单调递增，最可靠）。
+   * 它是同步查询（缓存值），不额外发请求。
+   */
+  if (state.byHost) {
+    try {
+      const _enc = globalThis.__dhEncFrames;
+      if (typeof _enc === 'number' && _enc > 0) return { kind: 'dh-enc', v: _enc };
+    } catch { /* ignore */ }
+  }
   return { kind: 'none', v: 0 };
 }
 
@@ -4238,6 +4269,20 @@ export async function input(kind, a = {}) {
    * 和注入后那次对比，才知道这次操作有没有把用户主屏顶掉。
    * 只拍一次的话，用户本来在看 B 站也会被误报成「外部 Intent 顶掉的」。
    */
+  /* **刷新 DisplayHost 的编码帧数**（2026-12-02 加）。
+   * frameTick() 用它判断画面有没有变化。
+   * 只在这一处发一次 HTTP，比每次 screencap 便宜得多。
+   */
+  if (state.byHost) {
+    try {
+      const _dh = await import('./disphost.js');
+      const _st = await _dh.status();
+      if (_st && typeof _st.encFrames === 'number') {
+        globalThis.__dhEncFrames = _st.encFrames;
+      }
+    } catch { /* 拿不到就退回老逻辑 */ }
+  }
+
   const _mainBefore = await mainFocus().catch(() => null);
   /* **文案要说清楚「动了剪贴板」这件事**（2026-12-01 改）。
    * 子代理看到这句话后担心插件偷偷改动剪贴板 —— 确实改了，
@@ -4356,8 +4401,16 @@ export async function input(kind, a = {}) {
      * 没有它，burst 只能猜位置，切出来的图对不上动作。
      */
     frameAt: tick && tick.kind === 'frames' ? tick.v : null,
+    /* **文案要区分「确实没变」和「测不到」**（2026-12-02 修）。
+     * 子代理实测：几乎每次点击都收到这条警告，但实际全部生效了。
+     * 原因是整屏哈希对「只有输入框一条变化」不敏感。
+     *
+     * 现在：措辞改成「没测到变化」，并明确说这不等于没生效 ——
+     * 避免 AI 因为这条提示反复点击同一位置（双击、连点）。
+     */
     hint: changed === false
-      ? '画面在 2 秒内一直没有变化，这一下可能真的没生效（坐标偏了 / 控件不可点 / 界面还没加载完）。建议重新截一张图确认位置，不要盲目重复点同一坐标。'
+      ? '⚠️ 没测到画面变化（这不等于没生效：只有一小块区域变的时候可能测不出来）。'
+        + '建议用 vdisplay_shot 看一眼确认，**不要盲目重复点同一坐标**。'
       : undefined,
     out: out.trim(),
   }));
