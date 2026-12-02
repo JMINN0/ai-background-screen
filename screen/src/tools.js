@@ -1396,6 +1396,11 @@ export async function input(args) {
     label: kind === 'tap' ? '点击' : (kind === 'swipe' ? '滑动' : kind),
   };
   _lastActionAt = r.frameAt || 0;
+  /* **同时记下时间戳**（2026-12-03 加）。
+   * 新架构的 frameAt 是 DisplayHost 的全局帧计数，和 burst 窗口的帧号
+   * 不是一个体系 —— 必须用时间戳换算才准。
+   */
+  _lastActionAtMs = Date.now();
 
   /* **`then`：点完直接等结果，省掉一轮模型往返**（2026-12-01 加）。
    *
@@ -4087,6 +4092,7 @@ const THEN_UNTIL = [
 ];
 let _lastAction = null;
 let _lastActionAt = 0;
+let _lastActionAtMs = 0;
 
 
 /**
@@ -4104,6 +4110,18 @@ let _lastActionAt = 0;
  * 比连续截图快 5 倍：一条 ffmpeg 命令解码 9 帧（350ms vs 2.2 秒）。
  */
 export async function burstCapture(args) {
+  /* **`o` 必须在这里定义**（2026-12-03 修，实测抓到的真 bug）。
+   *
+   * 原来 `const o = args || {}` 写在函数第 57 行，
+   * 而第 24 行的 DisplayHost 取流分支已经在用 `o.settleMs` ——
+   * 这是 TDZ（暂时性死区）：访问未初始化的 const 会抛 ReferenceError，
+   * 被外层 try/catch 静默吞掉，于是**每次都静默降级到 scrcpy 老路径**。
+   *
+   * 表现：isRawH265=false、st 是 videoReader 对象、
+   * 帧号体系对不上、burst 只出 1-5 格且全是 BEFORE。
+   * 排查花了两轮——因为没有任何报错。
+   */
+  const o = args || {};
   try {
     /* **必须先启动解码器**，不然没有视频缓冲可用 */
     const live = await vd.startLive({ quality: Number(args?.quality) || 5 });
@@ -4130,13 +4148,31 @@ export async function burstCapture(args) {
       const dh = await import('./disphost.js');
       const running = await dh.isRunning();
       if (running) {
+        /* **等一小会儿再取流，让「点击后」有帧**（2026-12-03 修，实测）。
+         *
+         * 踩的坑：点完立刻取流，窗口末尾就是点击那一刻，
+         * 于是 9 格里全是 BEFORE/NOW，一个 AFTER 都没有 ——
+         * 用户想看「点了以后发生了什么」，恰恰看不到。
+         *
+         * 现在：先等 700ms（约 2-6 帧），让点击后的画面进入缓冲。
+         * 代价 0.7 秒，换来完整的「前/中/后」三段。
+         */
+        const _waitMs = Number(o.settleMs) || 700;
+        if (_waitMs > 0) await new Promise((r2) => setTimeout(r2, _waitMs));
         const r = await dh.streamH265(4000, null);   // 取最近 4 秒
         if (r.ok && r.buf && r.buf.length > 100) {
           st = r.buf;
           _srcKind = 'h265';
+          /* **取流时刻要重新记**：等了 700ms，capturedAtMs 要跟着往后推，
+           * 否则 anchor 算出来还是偏后。 */
+          o._capturedAtMs = Date.now();
         }
       }
-    } catch { /* 失败就走老路径 */ }
+    } catch (e) {
+      console.error('[burst-DH] 取流失败: ' + String(e?.message || e).slice(0, 150));
+    }
+    console.error('[burst-DH] st=' + (st ? ('Buffer(' + st.length + ')') : 'null')
+      + ' srcKind=' + _srcKind);
 
     if (!st) {
       st = vd.videoReader();
@@ -4146,7 +4182,6 @@ export async function burstCapture(args) {
       return { text: '视频流还没接上，重试一次或者用 vdisplay_shot。', ok: false };
     }
 
-    const o = args || {};
     const cols = Number(o.cols) || 3;
     const rows = Number(o.rows) || 3;
     /* 默认 198：用户反馈 138 太糊，500 token 预算下 198 最合适 */
@@ -4157,8 +4192,14 @@ export async function burstCapture(args) {
     if (!action && _lastAction) action = _lastAction;
     const atFrame = o.atFrame !== undefined ? Number(o.atFrame) : (_lastActionAt || 0);
 
+    /* **取流结束时刻**：burst 取的是「最近 N 毫秒」，所以结束时刻≈现在。
+     * 传给 burstJpeg 用来把 atMs 换算成窗口内的帧号。
+     */
+    const _capturedAtMs = o._capturedAtMs || Date.now();
     const r = await videoMod.burstJpeg(st, {
       cols, rows, cellWidth, action, atFrame,
+      atMs: o.atMs !== undefined ? Number(o.atMs) : (_lastActionAtMs || 0),
+      capturedAtMs: _capturedAtMs,
       /* H.265 裸流没有尺寸元数据，要显式告诉它 */
       width: _srcKind === 'h265' ? 720 : undefined,
       height: _srcKind === 'h265' ? 1592 : undefined,

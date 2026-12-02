@@ -337,7 +337,7 @@ export function stats(st) {
     const sh = Number(isRawH265 ? o.height : st.height) || 1592;
     const cellH = Math.max(60, Math.round(cellW * sh / sw));
 
-    const { spawn } = await import('node:child_process');
+    const { spawn, execFile } = await import('node:child_process');
     const { writeFileSync, unlinkSync } = await import('node:fs');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
@@ -365,7 +365,43 @@ export function stats(st) {
      * 现在：`fps=K` 让 ffmpeg 按时间均匀取 K 帧（K = 总帧数 / n），
      * 再由 tile 拼起来。不用知道确切帧数。
      */
-    const fpsNow = isRawH265 ? 20 : Math.max(1, fps(st) || 22);
+    /* **H.265 裸流的帧率必须实测，不能猜**（2026-12-03 修，实测数据）。
+     *
+     * 踩的坑：硬编码 fps=20 → total=80 帧，
+     * 但实测 4 秒流只有 36 帧（编码器按画面变化出帧，静态时很慢）。
+     * anchor 和 select 的索引全部越界，9 格里只出 1-5 格，
+     * 而且全被夹到 BEFORE。
+     *
+     * 现在：H.265 路径先数一次真实帧数，用「实际帧数 / 取流秒数」当 fps。
+     * 代价：多一次 ffprobe（约 150ms），换来帧号体系正确。
+     */
+    let fpsNow;
+    let _realFrames = 0;
+    console.error('[burst-TYPE] isRawH265=' + isRawH265
+      + ' stIsBuffer=' + Buffer.isBuffer(st)
+      + ' stType=' + typeof st
+      + ' stLen=' + (st?.length || 0));
+    if (isRawH265) {
+      try {
+        const { promisify } = await import('node:util');
+        const run = promisify(execFile);
+        const pr = await run('ffprobe', [
+          '-v', 'error', '-count_frames', '-select_streams', 'v:0',
+          '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', tmpIn,
+        ], { timeout: 12000 });
+        _realFrames = Number(String(pr.stdout || '').trim()) || 0;
+        console.error('[burst-PROBE] frames=' + _realFrames + ' stdout=' + JSON.stringify(String(pr.stdout||'')));
+      } catch (e) {
+        console.error('[burst-PROBE] 失败: ' + String(e?.message || e).slice(0, 120)
+          + ' tmpIn=' + tmpIn);
+      }
+      const _srcSec = (Number(o.srcMs) || 4000) / 1000;
+      fpsNow = _realFrames > 0
+        ? Math.max(1, Math.round(_realFrames / _srcSec))
+        : 20;
+    } else {
+      fpsNow = Math.max(1, fps(st) || 22);
+    }
     /* **按锚点精确取帧，不用 fps 均匀抽样**（2026-12-01 修，子代理实测）。
      *
      * 原实现 `spanSec = packets.length / (fps*2)` 假设「一帧约 2 包」——
@@ -379,7 +415,10 @@ export function stats(st) {
      * total 只用来算 anchor（采样中心点），对裸流用估算值即可 ——
      * ffmpeg 的 fps 滤镜会按时间均匀抽帧，不依赖这个数。
      */
-    const total = isRawH265 ? Math.max(1, Math.round(o.width ? 30 : 30)) : st.packets.length;
+    /* total 在 H.265 路径下是估算的（裸流没有包数组），
+     * 用它算 anchor 会错位 —— 所以 H.265 走时间戳换算，见下面 anchor 那段。 */
+    const total = isRawH265 ? Math.max(1, Math.round((fpsNow || 20) * ((o.srcMs || 4000) / 1000)))
+      : st.packets.length;
 
     /* ═══ 标注系统（2026-12-01 加）══════════════════════════
      *
@@ -395,7 +434,30 @@ export function stats(st) {
      */
     const act = o.action || null;
     const M = Number(o.atFrame) || 0;          // 点击时刻的帧号
-    const anchor = Math.max(0, Math.min(total - 1, M || Math.round(total * 0.7)));
+    /* **anchor 优先用「距现在的毫秒数」换算**（2026-12-03 修）。
+     *
+     * 踩的坑：新架构下 `atFrame` 是 DisplayHost 编码器的全局帧计数
+     * （已经几千帧），而这里 `total` 只是取流窗口内的帧数（几十帧）——
+     * 两个数不是同一个体系，直接当索引用会越界，anchor 被夹到 total-1，
+     * 结果所有格子都标 AFTER、标记画不出来。
+     *
+     * 现在：调用方传 `atMs`（点击发生的时刻），这里用
+     *   「取流结束时刻 - atMs」算出它在窗口里偏后多少毫秒 → 换算成帧号。
+     * 没传 atMs 才退回老的 atFrame（兼容 scrcpy 路径）。
+     */
+    let anchor;
+    console.error('[burst-TRACE] total=' + total + ' fpsNow=' + fpsNow
+      + ' realFrames=' + _realFrames
+      + ' atMs=' + o.atMs + ' capturedAtMs=' + o.capturedAtMs
+      + ' deltaMs=' + (o.capturedAtMs && o.atMs ? (o.capturedAtMs - o.atMs) : '?'));
+    if (o.atMs && o.capturedAtMs) {
+      const backMs = Math.max(0, Number(o.capturedAtMs) - Number(o.atMs));
+      /* 距离结尾多少毫秒 → 从结尾往前推多少帧 */
+      const backFrames = Math.round((backMs / 1000) * fpsNow);
+      anchor = Math.max(0, Math.min(total - 1, total - 1 - backFrames));
+    } else {
+      anchor = Math.max(0, Math.min(total - 1, M || Math.round(total * 0.7)));
+    }
     const FONT = '/system/fonts/NotoSansCJK-Regular.ttc';
     /* **字号要够大**：138 宽的格子里，11px 太小吃力。
      * 实测 cellW/7 在 138 宽下是 20px，能看清。 */
@@ -417,7 +479,12 @@ export function stats(st) {
        *   · 前景色用亮青绿 0x00FFB0，和深底对比更强
        */
       `drawtext=fontfile=/system/fonts/NotoSansCJK-Bold.ttc`
-      + `:text='%{eif\\:(n-${M})*1000/${fpsNow}\\:d}ms'`
+      /* **时间标签改成「±毫秒」且永不为负**（2026-12-03 修）。
+       * 原来 `(n-M)*1000/fps` 在 n<M 时输出 -3050ms，
+       * 加上后面的 BEFORE 就是「-3050mBEFORE」—— 读起来像乱码。
+       * 现在用绝对值和符号分开：点击前显示「3050ms 前」，点击后显示「+550ms」。
+       */
+      + `:text='%{eif\\:abs(n-${M})*1000/${fpsNow}\\:d}ms'`
       + `:x=${thin * 2}:y=${thin * 2}:fontsize=${Math.max(12, fs - 5)}:fontcolor=0x00FFB0`
       + `:borderw=${Math.max(1, thin)}:bordercolor=black`
       + `:box=1:boxcolor=black@0.88:boxborderw=${thin * 3}`);
@@ -552,34 +619,60 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
   dotAt(x1, y1);
 };
 
+  /* ═══ **水滴式三层同心圆环**（2026-12-03 改，用户要求）═══
+   *
+   * 用户原话：「悬浮窗显示的点击反馈是类似水滴那样的圆形扩散，
+   * 跟你那拼图的点击反馈是正方形的不一样啊，
+   * 我觉得悬浮窗的那个点击样式更好看」
+   *
+   * 改成水滴扩散：
+   *   · 内层：实心白点（落点中心）
+   *   · 中层：紧贴的圆环（刚砸下去那圈）
+   *   · 外层：更淡更大的圆环（扩散开的涟漪）
+   *
+   * 为什么不用四角括号：括号是「取景框」语义，水滴才是「点击」语义。
+   * 而且三层圆环的视觉重心就在点击点上，比四个角更直观。
+   *
+   * 遮挡问题：圆环是空心的，中心 6×6 只有一个小白点，
+   * 内容基本不受影响（比实心方块好得多）。
+   */
+  const ring = (r, c, a, t = 2, n = 16) => {
+    /* n 越大越圆。16 点在 R=12 时已经足够顺滑，
+     * 再多 ffmpeg 的 drawbox 数量会明显拖慢。 */
+    for (let i = 0; i < n; i += 1) {
+      const ang = (2 * Math.PI * i) / n;
+      box(Math.round(px + r * Math.cos(ang)) - Math.ceil(t / 2),
+          Math.round(py + r * Math.sin(ang)) - Math.ceil(t / 2),
+          t, t, c, a * base);
+    }
+  };
 
-  /* ① 四角括号：只在点击点周围留 4 个「相机取景框」角，
-   *    中心 24×24 完全空出来 —— 这是「不挡内容」的关键。 */
-  const m  = R + T + 1;
-  const bx = Math.max(m, Math.min(cellW - 1 - m, px));
-  const by = Math.max(m, Math.min(cellH - 1 - m, py));
-  const L = bx - R - T, Rt = bx + R, Tp = by - R - T, Bm = by + R;
-  const corners = [
-    [L, Tp, ARM, T], [L, Tp, T, ARM],                       // 左上
-    [Rt - ARM + 1, Tp, ARM, T], [Rt, Tp, T, ARM],           // 右上
-    [L, Bm - T + 1, ARM, T], [L, Bm - T + 1, T, ARM],       // 左下
-    [Rt - ARM + 1, Bm - T + 1, ARM, T], [Rt, Bm - T + 1, T, ARM], // 右下
-  ];
-  for (const [x, y, w, h] of corners) box(x, y, w, h, color, 1.0);
+  /* ① 落点中心：小白点（告诉 AI 精确位置）*/
+  box(px - 1, py - 1, 3, 3, '0x000000', 0.55 * base);   // 描边，保证浅色背景也看得见
+  box(px, py, 1, 1, '0xFFFFFF', 1.0 * base);
 
-  /* ② 四边刻度：把 x/y 坐标「外引」到格子边框上。
-   *    这样就算括号被别的标记盖住，也能从边框读出准确坐标。 */
-  box(px - (T >> 1), TIN, T, TL, color, 0.85);                    // 上
-  box(px - (T >> 1), cellH - TIN - TL, T, TL, color, 0.85);       // 下
-  box(TIN, py - (T >> 1), TL, T, color, 0.85);                    // 左
-  box(cellW - TIN - TL, py - (T >> 1), TL, T, color, 0.85);       // 右
+  /* ═══ 三层扩散环（2026-12-03 调）═══
+   *
+   * 第一版的三个坑（实测看过图）：
+   *   ① 用了传入的 color（红 0xFF3344）→ 看起来像"禁止"标志，
+   *      而悬浮窗那个是青色的水波纹，用户要的是那个观感
+   *   ② 三层半径只差 5px，挤成一个粗环，完全看不出扩散
+   *   ③ 最外环 alpha 0.16 太淡，在深色背景上几乎看不见
+   *
+   * 现在：固定青色（和悬浮窗一致），半径拉开到 5/11/18，
+   * 每层 alpha 递减但都保证可见。
+   */
+  const RIPPLE = '0x2BE8FF';   // 青，和悬浮窗的水波纹同色
 
-  /* ③ 中心点：1px 白点 + 3×3 黑底。
-   *    黑底只有 9px，却让白点在亮背景（开关、白色卡片）上也看得见；
-   *    实测盖住文字笔画只有 1.0%（现状三层环是 31.8%）。 */
-  box(px - 1, py - 1, 3, 3, '0x000000', 0.65);
-  box(px, py, 1, 1, '0xFFFFFF', 1.0);
-};
+  /* ② 内环：紧贴落点，最亮（刚砸下去那一圈）*/
+  ring(Math.max(5, Math.round(cellW * 0.026)), RIPPLE, 1.0, 2, 16);
+
+  /* ③ 中环：扩散开到约 2 倍半径 */
+  ring(Math.max(10, Math.round(cellW * 0.056)), RIPPLE, 0.55, 2, 20);
+
+  /* ④ 外环：最外的涟漪，进一步扩散且变淡 */
+  ring(Math.max(16, Math.round(cellW * 0.090)), RIPPLE, 0.28, 1, 24);
+  };
 
       if (act.kind === 'tap' && act.nx != null && act.ny != null) {
         mark(act.nx, act.ny, '0xFF3344');
@@ -671,7 +764,19 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
      *   "missing picture in access unit"
      */
     const _fmt = isRawH265 ? 'hevc' : 'h264';
-    const args = ['-hide_banner', '-loglevel', 'error', '-f', _fmt, '-i', tmpIn,
+    /* **H.265 裸流必须显式指定帧率**（2026-12-03 修，实测）。
+     *
+     * 裸流没有时间戳，ffprobe 报 r_frame_rate=1200000/1（荒谬值），
+     * 实际只有 32 帧却按 80 帧去算 anchor 和 select 索引 ——
+     * 命中的索引全部越界，9 格里只出 1 格，anchor 偏到 3700ms 前。
+     *
+     * 加 `-r <fps>` 在 `-i` 之前：告诉 demuxer「每帧间隔 1/fps 秒」，
+     * 这样 ffmpeg 的帧号和我们算的帧号才是同一个体系。
+     */
+    const _inArgs = isRawH265
+      ? ['-r', String(fpsNow), '-f', 'hevc', '-i', tmpIn]
+      : ['-f', 'h264', '-i', tmpIn];
+    const args = ['-hide_banner', '-loglevel', 'error', ..._inArgs,
     /* **`-fps_mode passthrough` 和 `-update 1` 都不能省**（子代理实测）：
      *   · 不加 passthrough → ffmpeg 会补帧，出重复格
      *   · 不加 -update 1   → image2 报 "Cannot write more than one file

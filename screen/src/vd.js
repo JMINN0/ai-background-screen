@@ -4433,6 +4433,35 @@ export async function input(kind, a = {}) {
   const _mainNow = await mainFocus().catch(() => null);
 
 
+  /* **记录这次注入的动作，给 burst 当标注锚点**（2026-12-03 加，用户要求）。
+   *
+   * 用户原话：「没有点击默认反馈全流程，比如拼图没看到」
+   *
+   * 根因：`vdisplay_burst` 需要知道「点击发生在哪一帧、什么位置」才能
+   * 在拼图上画标记（水滴圆环）、分段（BEFORE/NOW/AFTER）。
+   * 但 `burstCapture` 从来没拿到这个信息 —— `o.action` 是 undefined，
+   * 于是完全不画标记，所有格子都标 AFTER。
+   *
+   * 现在：每次注入都把动作记到 state.lastAction，
+   * burst 自己来取。这样 AI 不用手动传参，点完直接 burst 就有标注。
+   */
+  try {
+    const _anchorTick = frameTick();
+    state.lastAction = {
+      kind,
+      // tap/hold 记点击点；swipe 记起终点
+      nx: a.nx !== undefined ? Number(a.nx) : (a.nx1 !== undefined ? Number(a.nx1) : undefined),
+      ny: a.ny !== undefined ? Number(a.ny) : (a.ny1 !== undefined ? Number(a.ny1) : undefined),
+      nx1: a.nx1 !== undefined ? Number(a.nx1) : undefined,
+      ny1: a.ny1 !== undefined ? Number(a.ny1) : undefined,
+      nx2: a.nx2 !== undefined ? Number(a.nx2) : undefined,
+      ny2: a.ny2 !== undefined ? Number(a.ny2) : undefined,
+      atFrame: _anchorTick && _anchorTick.kind !== 'none' ? _anchorTick.v : 0,
+      atMs: Date.now(),
+      label: a.label || null,
+    };
+  } catch { /* 记录失败不影响注入本身 */ }
+
   return withL3(withTactic({
     /* **把实际用的手段带给上层**：tools.js 会转成可读文本给 AI。
      * 没有它，AI 不知道这次用的是什么参数，也没法向用户解释为什么慢。 */
@@ -4449,7 +4478,16 @@ export async function input(kind, a = {}) {
      * vdisplay_burst 拿它当锚点，切出「点击前/中/后」的帧序列。
      * 没有它，burst 只能猜位置，切出来的图对不上动作。
      */
-    frameAt: tick && tick.kind === 'frames' ? tick.v : null,
+    /* **tick 可能是三种 kind，都要认**（2026-12-03 修）。
+     *
+     * 原来只认 'frames'（scrcpy 的 videoReader 帧数）。
+     * 但新架构走 DisplayHost 时 frameTick() 返回 'dh-enc'，
+     * 于是 frameAt 恒为 null → burst 的 atFrame 恒为 0 →
+     * 标记画不出来、所有格子标 AFTER（用户反馈的「拼图没看到点击反馈」）。
+     *
+     * 现在：只要有 tick 且不是 none，就带上它的值。
+     */
+    frameAt: tick && tick.kind !== 'none' ? tick.v : null,
     /* **文案要区分「确实没变」和「测不到」**（2026-12-02 修）。
      * 子代理实测：几乎每次点击都收到这条警告，但实际全部生效了。
      * 原因是整屏哈希对「只有输入框一条变化」不敏感。
