@@ -50,10 +50,42 @@ const clientScreens = new Map();   // clientId -> screenId
 
 /** 这个客户端最后用的是哪块屏（daemon 每次请求前调）。 */
 export function activeFor(clientId) {
-  const id = clientScreens.get(String(clientId || 'cli'));
-  if (!id) return null;
-  const s = screens.get(id);
-  return s || null;
+  const cid = String(clientId || 'cli');
+  const id = clientScreens.get(cid);
+  if (id) {
+    const s = screens.get(id);
+    if (s) return s;
+  }
+
+  /* **新 clientId 接不上旧屏的问题**（2026-12-02 修）。
+   *
+   * 现象：对话 A 建的屏，对话 B 完全看不到，只能重新建。
+   * 根因：CLIENT_ID 是每个 MCP server 进程随机生成的 UUID，
+   * 对话结束 → UUID 消失 → 新对话的 UUID 在 clientScreens 里查不到。
+   *
+   * 但屏本身还活着（在 `screens` 里）。判定「没有屏」是错的。
+   *
+   * 修法：**新 clientId 落到「最近有人在用的那块屏」**。
+   * 这样对话 B 能直接接着用对话 A 的屏，而不是重建。
+   *
+   * 选择策略：取 lastOpAt 最新的那块（最近有操作的）。
+   * 如果都没人操作过，取最后创建的那块。
+   */
+  let best = null;
+  let bestScore = -1;
+  for (const [, s] of screens) {
+    if (!s) continue;
+    /* 只考虑还活着的屏（有 displayId） */
+    if (!s.displayId) continue;
+    const score = Number(s.lastOpAt || 0) || Number(s.createdAt || 0) || 0;
+    if (score > bestScore) { bestScore = score; best = s; }
+  }
+  if (best) {
+    /* 记下来，后续同一 clientId 就稳定用这块 */
+    clientScreens.set(cid, best.screenId);
+    return best;
+  }
+  return null;
 }
 
 

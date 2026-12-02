@@ -63,6 +63,8 @@ public final class Main {
     private static volatile long frameCount = 0;
     private static volatile boolean draining = false;
     private static ScDisplay scdRef = null;
+    private static Surface surfaceRef = null;
+    private static android.graphics.SurfaceTexture stRef = null;
     private static HandlerThread frameThread;
 
     public static void main(String[] args) {
@@ -95,25 +97,64 @@ public final class Main {
     }
 
     /** 建屏。返回 null 表示成功，否则返回错误信息。 */
+    /** 当前系统里的 displayId 集合（用 DisplayManagerGlobal.getDisplayIds()）。 */
+    private static Set<String> listDisplayIds() {
+        Set<String> ids = new LinkedHashSet<>();
+        try {
+            Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object inst = dmg.getDeclaredMethod("getInstance").invoke(null);
+            Method gd = dmg.getDeclaredMethod("getDisplayIds");
+            gd.setAccessible(true);
+            int[] arr = (int[]) gd.invoke(inst);
+            if (arr != null) for (int i : arr) ids.add(String.valueOf(i));
+        } catch (Throwable t) {
+            /* 兜底：查不到就返回空，由调用方超时 */
+        }
+        return ids;
+    }
+
     private static synchronized String doCreate(int w, int h) {
         if (displayId > 0 && vd != null) {
             return null;   // 已有，直接复用
         }
         try {
-            /* **用 SurfaceControl 建屏，不用 DisplayManager**（2026-12-02 改）。
+            /* **用 DisplayManager 的静态 createVirtualDisplay**（2026-12-02 改回）。
              *
-             * DisplayManager.createVirtualDisplay 的问题：
-             *   · 传 null Surface → 屏 state OFF
-             *   · 传 ImageReader  → 屏 state ON，但 App 画面被画到那个 Surface 上，
-             *                       scrcpy 抓出来全黑（实测 9 格全黑）
+             * 走过的弯路：
+             *   ① SurfaceControl.createDisplay → Android 16 已删除这个方法，
+             *      报 NoSuchMethodException（这就是「DisplayHost 一直降级」的原因）
+             *   ② DisplayManager 实例方法 → SecurityException: packageName
+             *      must match the calling uid（app_process 的包名是 "android"，
+             *      而 uid 2000 对应 com.android.shell）
+             *   ③ DisplayManager 静态方法 + ImageReader.getSurface()
+             *      → 屏 state ON，但 App 画面被画进 ImageReader，
+             *        scrcpy 抓出来全黑
              *
-             * SurfaceControl 只创建 display token，渲染归 SurfaceFlinger，
-             * 不会把内容绑到我们给的 Surface 上 —— 这是 scrcpy 能正常抓屏的原因。
+             * 现在试的是 ③ 的变体：**传一个不消费内容的 Surface**。
+             * 用 SurfaceTexture 但不 attach 到 GL —— 内容被丢弃，
+             * 但屏有合法输出目标，所以 state 是 ON。
              */
             Set<String> before = listDisplayIds();
-            ScDisplay scd = new ScDisplay();
-            int layerStack = 2000 + (int)(System.currentTimeMillis() % 1000);
-            scd.create("dsh-host", w, h, layerStack);
+
+            /* **SurfaceTexture 当输出目标**：
+             * 创建一个 SurfaceTexture，默认不会消费任何帧（除非 attach 到 GL 并 updateTexImage）。
+             * 这样屏有合法 surface → state ON，但内容不会被我们截走。
+             */
+            android.graphics.SurfaceTexture st =
+                new android.graphics.SurfaceTexture(0);
+            st.setDefaultBufferSize(w, h);
+            Surface surface = new Surface(st);
+
+            Method m = DisplayManager.class.getDeclaredMethod("createVirtualDisplay",
+                    String.class, int.class, int.class, int.class, Surface.class);
+            m.setAccessible(true);
+            /* **静态方法**：第一个参数 null。
+             * 实例版会用 app_process 的 "android" 包名，被系统拒绝。
+             */
+            VirtualDisplay nvd = (VirtualDisplay) m.invoke(null, "dsh-host", w, h, -1, surface);
+            if (nvd == null) {
+                return "createVirtualDisplay 返回 null";
+            }
 
             /* 等屏出现（差集） */
             int newId = -1;
@@ -128,11 +169,13 @@ public final class Main {
                 if (newId > 0) break;
             }
             if (newId <= 0) {
-                scd.destroy();
+                try { nvd.release(); } catch (Throwable t) { }
                 return "建屏后没查到新 displayId";
             }
 
-            scdRef = scd;
+            surfaceRef = surface;
+            stRef = st;
+            vd = nvd;
             width = w;
             height = h;
             displayId = newId;
@@ -143,24 +186,6 @@ public final class Main {
             while (r.getCause() != null && r.getCause() != r) r = r.getCause();
             return r.getClass().getSimpleName() + ": " + String.valueOf(r.getMessage()).split("\n")[0];
         }
-    }
-
-    /** 当前系统里的 displayId 集合（读 dumpsys 太慢，用 SurfaceControl 的静态表更直接，
-     *  但 uid 2000 拿不到，所以退回读 /sys/class/graphics 之外的公开接口 —— 这里用
-     *  DisplayManager.getDisplays() 即可。 */
-    private static Set<String> listDisplayIds() {
-        Set<String> ids = new LinkedHashSet<>();
-        try {
-            Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
-            Object inst = dmg.getDeclaredMethod("getInstance").invoke(null);
-            Method gd = dmg.getDeclaredMethod("getDisplayIds");
-            gd.setAccessible(true);
-            int[] arr = (int[]) gd.invoke(inst);
-            if (arr != null) for (int i : arr) ids.add(String.valueOf(i));
-        } catch (Throwable t) {
-            /* 兜底：读 sysfs 不行就返回空，由调用方超时 */
-        }
-        return ids;
     }
 
     /** 持续读帧，否则 ImageReader 缓冲满了屏不更新。 */
@@ -185,8 +210,10 @@ public final class Main {
     private static synchronized void doDestroy() {
         try { if (reader != null) { reader.setOnImageAvailableListener(null, null); reader.close(); } }
         catch (Throwable t) { }
-        try { if (scdRef != null) { scdRef.destroy(); } } catch (Throwable t) { }
-        scdRef = null;
+        try { if (vd != null) { vd.setSurface(null); vd.release(); } } catch (Throwable t) { }
+        try { if (surfaceRef != null) { surfaceRef.release(); } } catch (Throwable t) { }
+        try { if (stRef != null) { stRef.release(); } } catch (Throwable t) { }
+        scdRef = null; surfaceRef = null; stRef = null;
         reader = null; vd = null; displayId = -1; width = 0; height = 0; frameCount = 0;
         draining = false;
     }
