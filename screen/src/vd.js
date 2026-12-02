@@ -716,6 +716,36 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
       // 只保留「用户明确要求关闭」的语义，不做任何 setprop
     }
 
+  /* ═══ **先让 DisplayHost 建屏，scrcpy 只当编码器** ═══
+   *（2026-12-02 架构改造）
+   *
+   * **为什么改**：原来屏是 scrcpy 用 `new_display` 建的，
+   * 生命周期绑死在 scrcpy 进程上。scrcpy 一退出（daemon 重启、
+   * 网络抖动、EPIPE 写失败），VirtualDisplay.release() 就被调用，
+   * 屏直接消失。AI 那边表现是「屏还在但看不到画面」。
+   *
+   * **现在**：DisplayHost（独立 Java 进程）持有屏，
+   * scrcpy 用 display_id= 连它，只负责编码推流。
+   * scrcpy 崩了 → 重启重连即可，屏和 App 全都还在。
+   *
+   * **降级**：DisplayHost 起不来就退回 new_display 老路。
+   */
+  let _hostDisplayId = 0;
+  try {
+    const dh = await import('./disphost.js');
+    const hr = await dh.ensure({ width: finalWidth, height: finalHeight });
+    if (hr.ok && hr.displayId > 0) {
+      _hostDisplayId = Number(hr.displayId);
+      console.error('[vd] DisplayHost 建的屏: displayId=' + _hostDisplayId);
+    } else {
+      console.error('[vd] DisplayHost 不可用，退回 new_display: ' + (hr.why || '未知'));
+    }
+  } catch (e) {
+    console.error('[vd] DisplayHost 异常，退回 new_display: ' + (e?.message || e));
+  }
+
+  /* 有 DisplayHost 屏就用 display_id，否则老路 new_display */
+  const _useHost = _hostDisplayId > 0;
   const scid = (1 + Math.floor(Math.random() * 0x7ffffffe)).toString(16).padStart(8, '0');
   const port = 28000 + Math.floor(Math.random() * 900);
   state.scid = scid;
@@ -736,7 +766,17 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     // vd_system_decorations=false（scrcpy ≥3.1）：不加这个，虚拟屏上会自带
     // 二级桌面 launcher、导航栏和权限弹窗——AI 截图会把这些系统 UI 一起截进去，
     // 以为是自己要操作的界面。实测关掉后屏上窗口数=0，画面干净。
-    + `log_level=info tunnel_forward=true display_ime_policy=${imePolicy} vd_system_decorations=${systemDecorations ? 'true' : 'false'} new_display=${finalWidth}x${finalHeight}/${dpi} `
+    + `log_level=info tunnel_forward=true display_ime_policy=${imePolicy} vd_system_decorations=${systemDecorations ? 'true' : 'false'} `
+    /* **有 DisplayHost 屏就连它，没有才自己建**（2026-12-02 架构改造）。
+     *
+     * display_id= 和 new_display= 互斥：
+     *   · display_id=   → ScreenCapture，连已有屏，**不持有**
+     *   · new_display=  → NewDisplayCapture，自己建自己销毁
+     *
+     * 用 display_id 时 scrcpy 崩溃/重启不影响屏，
+     * 这是「热重启」的关键。
+     */
+    + (_useHost ? `display_id=${_hostDisplayId} ` : `new_display=${finalWidth}x${finalHeight}/${dpi} `)
     + `control=true audio=false scid=${scid}`
     // **max_fps 以前从来没传过 —— 等于无限帧率。**
     // 实测 MC 跑起来视频流 145fps（远超 60），CPU 和带宽都白烧。
@@ -945,6 +985,22 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
           /* 只新增了 0 或者解析异常 —— 这一轮跳过，别把主屏当新屏 */
           await sleep(300);
           continue;
+        }
+        /* **有 DisplayHost 屏就直接用它，不走差集判断**（2026-12-02）。
+         *
+         * 差集判断本来就不靠谱：并发建屏时 before 集合可能取空，
+         * added 变成全集，sort 后 0 排第一 → 把主屏当新屏（子代理实测事故）。
+         *
+         * 有了 DisplayHost，屏的 id 是确定的，直接用，不猜。
+         */
+        if (_useHost) {
+          state.displayId = _hostDisplayId;
+          state.width = finalWidth; state.height = finalHeight;
+          state.dpi = dpi;
+          state.hwc = hwc;
+          state.systemDecorations = systemDecorations;
+          state.byHost = true;    // 标记：这块屏是 DisplayHost 持有的
+          break;
         }
         state.displayId = _cand[0];
       state.width = finalWidth; state.height = finalHeight;
