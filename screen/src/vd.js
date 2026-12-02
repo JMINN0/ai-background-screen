@@ -243,7 +243,17 @@ async function sfIds() {
   if (!/Display\s+\d+/.test(text)) return null;   // 一行 Display 都没有 → 查询失败
   const ids = new Set();
   for (const line of text.split('\n')) {
-    if (!/scrcpy/i.test(line)) continue;
+    /* **DisplayHost 建的屏叫 "dsh-host"，不是 "scrcpy"**（2026-12-02）。
+     *
+     * 架构改造后屏由 DisplayHost 持有，SurfaceFlinger 里的 displayName
+     * 是 "dsh-host"。只认 scrcpy 的话，这块屏的 sfId 永远拿不到，
+     * 后续 screencap / 截图全都会失败。
+     *
+     * 认三种：
+     *   scrcpy    —— 老的 new_display 路径
+     *   dsh-host  —— 新的 DisplayHost 路径
+     */
+    if (!/scrcpy|dsh-host/i.test(line)) continue;
     const m = line.match(/Display\s+(\d+)/);
     if (m) ids.add(m[1]);
   }
@@ -279,6 +289,7 @@ function loadPersistedState() {
        * 控制通道连不上 → videoReader 不建 → burst 报「视频流没接上」。
        */
       state.port = j.port || null;
+      state.byHost = Boolean(j.byHost);
       if (j.width) state.width = j.width;
       if (j.height) state.height = j.height;
       state.startedAt = j.startedAt || 0;
@@ -308,6 +319,10 @@ function savePersistedState() {
        *   · 返回值里 controlChannel:false 也没人检查
        */
       port: state.port,
+      /* **记下屏是谁建的**（2026-12-02）：daemon 重启后要能认出
+       * 「这块是 DisplayHost 的屏，杀 scrcpy 不会丢」，据此决定恢复策略。
+       */
+      byHost: Boolean(state.byHost),
       width: state.width, height: state.height, startedAt: state.startedAt,
       at: Date.now(),
     });
@@ -434,6 +449,12 @@ function makeState() {
                                                // **之前没有这个字段**，导致 :292 的
                                                // `state.hwc !== hwc` 恒真 —— 复用一块
                                                // 已经开着 HWC 的屏时也会报"请求 hwc=on，实际 undefined"。
+  /* **这块屏是不是 DisplayHost 持有的**（2026-12-02 架构改造）。
+   *
+   * true  = 屏由独立 Java 进程持有，杀 scrcpy 不会销毁它
+   * false = 老的 new_display 路径，屏随 scrcpy 死
+   */
+  byHost: false,
   dpi: 320,                                    // 建屏时用的 dpi，池用来做身份金丝雀
   launchedPkgs: [],
   // HWC 虚拟屏：部分 Qualcomm 设备的 HWC 支持合成虚拟屏，能让 3D 游戏不再黑屏。
@@ -462,6 +483,146 @@ export function setActive(ctx) {
 export function newContext() { return makeState(); }
 
 /** 建一块私有虚拟屏。返回 {ok, displayId, sfId} */
+/**
+ * **重启编码器 —— 屏不动，只换一个 scrcpy 连上去**（2026-12-02）。
+ *
+ * 这是 DisplayHost 架构的核心价值：
+ *   · 老的 new_display 模式：scrcpy 死 = 屏死，只能整个重建
+ *   · 新架构：屏由 DisplayHost 持有，scrcpy 只是个编码器，
+ *     死了就换一个新的连回同一块屏，App 和它的状态全都还在
+ *
+ * 做的事：
+ *   ① 清掉旧的 forward 和 socket
+ *   ② 用 `display_id=<现有屏>` 起一个新的 scrcpy
+ *   ③ 建立 video + control 两条 socket
+ *   ④ 重建 videoReader
+ *
+ * **不碰**：屏本身、屏上的 App、DisplayHost 进程。
+ */
+let _restarting = null;   /* 互斥：同一时刻只允许一个重启在跑 */
+
+export async function restartEncoder() {
+  /* **必须互斥**（2026-12-02 踩到）。
+   *
+   * 实测：start() 和并发的其它调用同时触发重启，
+   * 两个 scrcpy 抢同一个 forward，互相把对方的 socket 踢掉，
+   * 结果两个进程都死、屏还在但没编码器。
+   */
+  if (_restarting) return _restarting;
+  _restarting = (async () => {
+  let _videoMod = null;
+  const did = Number(state.displayId);
+  if (!did) return { ok: false, why: '没有屏，无从重启编码器' };
+
+  /* ① 清旧连接 */
+  for (const sk of state.sockets || []) { try { sk?.destroy(); } catch { /* ignore */ } }
+  state.sockets = [];
+  if (state.child) { try { state.child.kill('SIGKILL'); } catch { /* ignore */ } state.child = null; }
+  if (state.port) {
+    try { await adb(['forward', '--remove', `tcp:${state.port}`]); } catch { /* ignore */ }
+  }
+  state.videoReader = null;
+
+  /* ② 起新 scrcpy，display_id 连现有屏 */
+  const scid = (1 + Math.floor(Math.random() * 0x7ffffffe)).toString(16).padStart(8, '0');
+  const port = 28000 + Math.floor(Math.random() * 900);
+  state.scid = scid;
+  state.port = port;
+
+  const target = await adbTarget();
+  try {
+    await adb(['forward', `tcp:${port}`, `localabstract:scrcpy_${scid}`]);
+  } catch (e) {
+    return { ok: false, why: '建 forward 失败：' + (e?.message || e) };
+  }
+
+  const cmd = `CLASSPATH=${REMOTE_JAR} app_process / com.genymobile.scrcpy.Server ${SERVER_VER} `
+    + `log_level=info tunnel_forward=true display_ime_policy=hide vd_system_decorations=false `
+    + `display_id=${did} control=true audio=false scid=${scid}`;
+
+  try {
+    state.child = spawn(ADB, ['-s', target, 'shell', cmd], {
+      detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    /* **必须消费 stdout/stderr**（2026-12-02 踩到）。
+     *
+     * 用 `stdio: ['ignore','pipe','pipe']` 却没人读，
+     * 管道缓冲（64KB）填满后子进程写 stdout 会阻塞，
+     * scrcpy 就不再干活 —— 表现是「进程起来了但 socket 0 字节，然后消失」。
+     *
+     * start() 里一直有这两行，我写 restartEncoder 时漏了。
+     */
+    if (state.child) {
+      state.child.stdout?.on('data', () => {});
+      state.child.stderr?.on('data', () => {});
+      state.child.on('error', () => { state.child = null; });
+      state.child.on('exit', (code) => { state.child = null; });
+      state.child.unref?.();
+    }
+  } catch (e) {
+    return { ok: false, why: 'spawn 失败：' + (e?.message || e) };
+  }
+
+  /* ③ 等 server listen 再连（串行 accept：video 先，control 后）
+   *
+   * **时序是关键**（2026-12-02 实测）：
+   *   · 900ms  → 连上，video 收到 286517 字节 ✅
+   *   · 2500ms → 连上，但 0 字节 ❌
+   *
+   * scrcpy 的串行 accept 有超时：第一条连上后等太久没等到第二条，
+   * server 就自己退了（表现为「进程消失 + socket 能连但没数据」）。
+   * 所以不能等太久，900~1200ms 是窗口。
+   */
+  await sleep(1000);
+
+  /* **自己连 socket，不走 reconnectControl**（2026-12-02 踩到）。
+   *
+   * reconnectControl 内部有几个针对「复用旧屏」的假设
+   * （比如重新建 adb forward、检查 socks 数量），
+   * 在「刚起了一个新 scrcpy」这个场景下会把刚建好的隧道拆掉或跳过。
+   *
+   * 这里直接写最小连接逻辑，实测可用（video 收到 1.4MB）。
+   */
+  try {
+    _videoMod = await import('./video.js');
+    state.videoReader = _videoMod.createReader();
+  } catch { /* ignore */ }
+
+  const net = await import('node:net');
+  const connectOne = (isVideo) => new Promise((res) => {
+    const sk = net.connect(port, '127.0.0.1', () => res(sk));
+    sk.on('error', () => res(null));
+    if (isVideo) {
+      const _myReader = state.videoReader;
+      
+      let _dbgBytes = 0;
+      sk.on('data', (d) => {
+        _dbgBytes += d.length;
+        if (_dbgBytes % 100000 < d.length) console.error('[vd-restart] video 收到 ' + _dbgBytes + ' 字节');
+        try { _videoMod.push(_myReader, d); } catch { /* ignore */ }
+      });
+    } else {
+      sk.on('data', () => {});
+    }
+  });
+
+  const a1 = await connectOne(true);
+  await sleep(500);
+  const a2 = await connectOne(false);
+  const socks = [a1, a2].filter(Boolean);
+  if (socks.length < 2) {
+    for (const sk of socks) { try { sk.destroy(); } catch { /* ignore */ } }
+    return { ok: false, why: '编码器起了但 socket 没连上' };
+  }
+  state.sockets = socks;
+  console.error('[vd-restart] socket 已连: ' + socks.length + ' 条, port=' + port);
+
+  savePersistedState();
+  return { ok: true, displayId: did, port, scid };
+  })().finally(() => { _restarting = null; });
+  return _restarting;
+}
+
 export async function start({ width = 0, height = 0, dpi = 320, systemDecorations = false, orientation = 'auto', hwc = 'auto', maxFps = 60, imePolicy = 'hide' } = {}) {
   // 记下调用方有没有显式传尺寸 —— square 分支靠它决定用默认值还是尊重传入值
   const explicitSize = width > 0 && height > 0;
@@ -591,7 +752,7 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     if (isAlive) {
       const fl = reuseFresh && lastReuseResult.fl
         ? lastReuseResult.fl
-        : await shell('dumpsys display 2>/dev/null | grep "DisplayDeviceInfo.*scrcpy" | head -1');
+        : await shell('dumpsys display 2>/dev/null | grep -E "DisplayDeviceInfo.*(scrcpy|dsh-host)" | head -1');
       if (!reuseFresh) lastReuseResult.fl = fl;
       /* **要用旋转后的尺寸比，不是请求的原始尺寸。**
        *
@@ -616,6 +777,42 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
        * 新进程（引擎重启/插件热重载）第一次调工具会走到这里，
        * 而 sockets 是进程内状态 —— 不重连的话 hold/multitouch/中文 paste 全废。 */
       let ctrlOk = false;
+      /* **DisplayHost 屏活着，但编码器（scrcpy）可能已经死了**
+       *（2026-12-02 架构改造后必须加）。
+       *
+       * DisplayHost 把屏的命和 scrcpy 的命解耦了 —— 这是好事，
+       * 但也带来一个新情况：屏还在，编码器没了。
+       *
+       * 原来复用分支只看「屏活不活」，屏活就直接返回成功。
+       * 现在屏由 DisplayHost 持有，它几乎永远活着，
+       * 于是 scrcpy 死了也照样报「✅ 虚拟屏就绪」，
+       * 而视频流、burst、OCR 全都拿不到新帧（读的是旧缓冲残帧）。
+       *
+       * 修法：复用前检查 scrcpy 进程在不在。不在就重启一个编码器连回同一块屏。
+       */
+      if (state.byHost && state.displayId) {
+        let _encAlive = false;
+        try {
+          const _psOut = await shell(
+            /* **引号要拼对**：原来写成了 `grep 'scid=' + state.scid + '`，
+             * 字符串拼接跑进模板字符串里面了，实际 grep 的是字面量，
+             * 永远匹配不到 → 每次 start 都误判「编码器没了」并重启。
+             */
+            `ps -A -o ARGS 2>/dev/null | grep 'scid=${state.scid}' | grep -v grep`,
+          );
+          _encAlive = String(_psOut || '').includes('scrcpy');
+        } catch { _encAlive = false; }
+      
+        if (!_encAlive) {
+          console.error('[vd] 屏在但编码器没了，重启 scrcpy 连回 displayId=' + state.displayId);
+          try {
+            await restartEncoder();
+            console.error('[vd] 编码器已重启');
+          } catch (e) {
+            console.error('[vd] 编码器重启失败: ' + (e?.message || e));
+          }
+        }
+      }
       try { ctrlOk = await reconnectControl(); } catch { /* ignore */ }
       /* **displayId 为空就别假装成功**（2026-12-02 修）。
        *
@@ -767,6 +964,22 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     // 二级桌面 launcher、导航栏和权限弹窗——AI 截图会把这些系统 UI 一起截进去，
     // 以为是自己要操作的界面。实测关掉后屏上窗口数=0，画面干净。
     + `log_level=info tunnel_forward=true display_ime_policy=${imePolicy} vd_system_decorations=${systemDecorations ? 'true' : 'false'} `
+    /* **vd_destroy_content=false：屏被移除时保留 Task**（2026-12-02 实测）。
+     *
+     * scrcpy 5.0.1 默认 true，于是屏销毁时：
+     *   · display 的 removeMode = 1（REMOVE_MODE_DESTROY_CONTENT）
+     *   · App 的 Task 被**彻底销毁**，dumpsys activity 里一处都不剩
+     *
+     * 传 false 后：
+     *   · removeMode = 0（REMOVE_MODE_MOVE_TO_PRIMARY）
+     *   · Task 被收进 recents，`isPersistable=true`，ActivityRecord 还在
+     *   · 进程也不死
+     *
+     * 这样重建屏后至少还有账可查，比「彻底没了」好。
+     * 实测 move-stack 拉不回来（Unknown rootTaskId），
+     * 但 am start 能重新拉起，且进程复用（PID 不变）。
+     */
+    + `vd_destroy_content=false `
     /* **有 DisplayHost 屏就连它，没有才自己建**（2026-12-02 架构改造）。
      *
      * display_id= 和 new_display= 互斥：
@@ -1030,7 +1243,7 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
   }
 
   // 校验能力标志
-  const flags = await shell(`dumpsys display 2>/dev/null | grep "DisplayDeviceInfo.*scrcpy" | head -1`);
+  const flags = await shell(`dumpsys display 2>/dev/null | grep -E "DisplayDeviceInfo.*(scrcpy|dsh-host)" | head -1`);
   /* 同复用分支：flag 不全时不能武断说不支持，看实际有没有托管成功 */
   const canHost = (/FLAG_OWN_CONTENT_ONLY/.test(flags) && /FLAG_OWN_FOCUS/.test(flags))
     || Boolean(state.launchedPkgs && state.launchedPkgs.length);
@@ -1262,6 +1475,25 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
 
   // 不能用 --remove-all：那会删掉别的插件（比如 web_* 的 CDP）的 forward。只删自己那条。
   for (const sk of state.sockets || []) { try { sk?.destroy(); } catch { /* ignore */ } }
+  /* **DisplayHost 建的屏要单独处理**（2026-12-02 架构改造）。
+   *
+   * 这块屏不是 scrcpy 建的，杀 scrcpy 不会销毁它 —— 这正是它的价值。
+   * 但 stop() 语义是「销毁虚拟屏」，所以这里要显式让 DisplayHost 也销毁。
+   *
+   * 两种情况：
+   *   · 用户/调用方要停屏 → 销毁 DisplayHost 的屏（本分支）
+   *   · daemon 重启想接管 → 不走 stop，走 start 的复用分支
+   */
+  if (state.byHost) {
+    try {
+      const dh = await import('./disphost.js');
+      await dh.destroy();
+      console.error('[vd] 已让 DisplayHost 销毁屏');
+    } catch (e) {
+      console.error('[vd] DisplayHost 销毁失败: ' + (e?.message || e));
+    }
+    state.byHost = false;
+  }
   if (state.child) { try { state.child.kill('SIGKILL'); } catch { /* ignore */ } }
   // 恢复 HWC 属性。只恢复这次由我们改成的那个值——
   // 如果开机时它本来就是 1，说明用户或别的工具故意开着，我们不去动它。
@@ -1311,12 +1543,15 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
  * @returns {Promise<string|null>} 唯一确定的 scrcpy SF id；0 个或多个时返回 null
  */
 async function resolveScrcpySfId() {
-  const out = await shell(`dumpsys SurfaceFlinger --display-id 2>/dev/null | grep scrcpy`);
+  /* **也要认 dsh-host**（2026-12-02 架构改造）。
+     * DisplayHost 建的屏在 SF 里叫 "dsh-host"，只 grep scrcpy 会漏。
+     */
+    const out = await shell(`dumpsys SurfaceFlinger --display-id 2>/dev/null | grep -E 'scrcpy|dsh-host'`);
   if (!String(out || '').trim()) return null;
   const ids = [];
   for (const line of String(out).split('\n')) {
     // 形如：Display 11529215048987737530 (Virtual display): displayName="scrcpy"
-    const m = line.match(/Display\s+(\d+).*scrcpy/);
+    const m = line.match(/Display\s+(\d+).*(?:scrcpy|dsh-host)/);
     if (m) ids.push(m[1]);
   }
   if (ids.length !== 1) return null;   // 多个时分不清，宁可不更新
@@ -1724,7 +1959,24 @@ export async function reconnectControl() {
     if (!state.displayId || !state.scid || !state.port) return false;
     if ((state.sockets?.length || 0) >= 2) return true;   // 已经连着
     const target = await adbTarget();
-    await adb(['forward', `tcp:${state.port}`, `localabstract:scrcpy_${state.scid}`]);
+    /* **forward 已经存在就别重复建**（2026-12-02 踩到）。
+     *
+     * `adb forward` 对已存在的 tcp 端口会**先移除再重建**，
+     * 而重建的瞬间，scrcpy 那一侧的连接就断了 ——
+     * 表现为「socket 能连上但收不到数据」，因为我们把刚建好的隧道又拆了一次。
+     *
+     * restartEncoder 里已经建过 forward，这里要跳过。
+     */
+    let _fwdExists = false;
+    try {
+      const _fr2 = await adb(['forward', '--list'], 6000);
+      const _txt2 = `${_fr2.out || ''}${_fr2.err || ''}`;
+      _fwdExists = String(_txt2).includes(`tcp:${state.port}`)
+        && String(_txt2).includes(`scrcpy_${state.scid}`);
+    } catch { /* 查不到就当不存在，重建也无害 */ }
+    if (!_fwdExists) {
+      await adb(['forward', `tcp:${state.port}`, `localabstract:scrcpy_${state.scid}`]);
+    }
     const net = await import('node:net');
     const videoMod = await import('./video.js');
     if (!state.videoReader) state.videoReader = videoMod.createReader();

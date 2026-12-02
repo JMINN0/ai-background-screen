@@ -1159,7 +1159,7 @@ async function reconcileLeftovers() {
     if (hwc !== '1') return;
 
     const n = String(await vd.shell(
-      'dumpsys display 2>/dev/null | grep -c \'DisplayDeviceInfo{"scrcpy"\'',
+      'dumpsys display 2>/dev/null | grep -cE \'DisplayDeviceInfo\{"(scrcpy|dsh-host)"\'',
     )).trim();
     if (Number(n) > 0) return;   // 还有虚拟屏在用，别动
 

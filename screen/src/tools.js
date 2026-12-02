@@ -759,17 +759,38 @@ export async function selfCheck(args = {}) {
    * 亮度都 > 8，都会让上一项通过。真正的判据是那一屏的前台 App 对得上。
    */
   if (args?.expectPkg) {
-    let focus = '';
-    try {
-      const { execFile } = await import('node:child_process');
-      const { promisify } = await import('node:util');
-      const run = promisify(execFile);
-      const target = await adbTarget();
-      const r = await run('adb', ['-s', target, 'shell',
-        'dumpsys window displays 2>/dev/null | grep -A30 "mDisplayId=' + wantId + '" | grep -m1 mCurrentFocus'],
-        { timeout: 8000 }).catch(() => ({ stdout: '' }));
-      focus = String(r.stdout || '').trim();
-    } catch { /* 查不到当失败 */ }
+      /* **PRIVATE 屏拿不到 mCurrentFocus，要用 topResumedActivity 兜底**
+       *（2026-12-02 架构改造后踩到）。
+       *
+       * DisplayHost 建的屏是 FLAG_PRIVATE，Android 不会给它窗口焦点，
+       * 所以 `dumpsys window displays | grep mCurrentFocus` 永远返回 null。
+       * 但 `dumpsys activity activities` 里的 topResumedActivity 是准的。
+       *
+       * 先查 mCurrentFocus（普通屏快），查不到再查 topResumedActivity。
+       */
+      let focus = '';
+      try {
+        const { execFile } = await import('node:child_process');
+        const { promisify } = await import('node:util');
+        const run = promisify(execFile);
+        const target = await adbTarget();
+        const r = await run('adb', ['-s', target, 'shell',
+          'dumpsys window displays 2>/dev/null | grep -A30 "mDisplayId=' + wantId + '" | grep -m1 mCurrentFocus'],
+          { timeout: 8000 }).catch(() => ({ stdout: '' }));
+        focus = String(r.stdout || '').trim();
+      
+        /* 查不到（PRIVATE 屏）→ 用 activity 栈兜底 */
+/* **判断标准不是「空」，是「有没有解析出包名」**。
+         * PRIVATE 屏返回的是字面量 "mCurrentFocus=null"，非空字符串，
+         * 所以 `if (!focus)` 永远不触发兜底。
+         */
+        if (!/\s([a-zA-Z][\w.]*)\//.test(focus)) {
+          const r2 = await run('adb', ['-s', target, 'shell',
+            'dumpsys activity activities 2>/dev/null | sed -n "/Display #' + wantId + '/,/Display #/p" | grep -m1 topResumedActivity'],
+            { timeout: 8000 }).catch(() => ({ stdout: '' }));
+          focus = String(r2.stdout || '').trim();
+        }
+      } catch { /* 查不到当失败 */ }
       /* **证据只给包名，不给原始 dumpsys 行**（2026-12-01 改）。
        * 原来输出 `前台=mCurrentFocus=Window{bc8ffc5 u0 com.android.settings/
        * com.android.settings.Settings` 这种截断的原始行，看不出来对不对。

@@ -17,6 +17,8 @@ import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.util.LinkedHashSet;
+import java.util.Set;
 
 /**
  * **DisplayHost —— 独立持有虚拟屏的守护进程。**
@@ -60,6 +62,7 @@ public final class Main {
     private static volatile int width = 0, height = 0;
     private static volatile long frameCount = 0;
     private static volatile boolean draining = false;
+    private static ScDisplay scdRef = null;
     private static HandlerThread frameThread;
 
     public static void main(String[] args) {
@@ -97,35 +100,67 @@ public final class Main {
             return null;   // 已有，直接复用
         }
         try {
-            /* **真实 Surface 是关键**：传 null 会得到 state OFF 的屏。 */
-            ImageReader nr = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
-            Surface surface = nr.getSurface();
-
-            Method m = DisplayManager.class.getDeclaredMethod("createVirtualDisplay",
-                    String.class, int.class, int.class, int.class, Surface.class);
-            m.setAccessible(true);
-            /* **静态方法**：第一个参数传 null。
-             * 实例版会用 app_process 的 "android" 包名，被系统拒绝。
+            /* **用 SurfaceControl 建屏，不用 DisplayManager**（2026-12-02 改）。
+             *
+             * DisplayManager.createVirtualDisplay 的问题：
+             *   · 传 null Surface → 屏 state OFF
+             *   · 传 ImageReader  → 屏 state ON，但 App 画面被画到那个 Surface 上，
+             *                       scrcpy 抓出来全黑（实测 9 格全黑）
+             *
+             * SurfaceControl 只创建 display token，渲染归 SurfaceFlinger，
+             * 不会把内容绑到我们给的 Surface 上 —— 这是 scrcpy 能正常抓屏的原因。
              */
-            VirtualDisplay nvd = (VirtualDisplay) m.invoke(null, "dsh-host", w, h, -1, surface);
-            if (nvd == null) {
-                try { nr.close(); } catch (Throwable t) { }
-                return "createVirtualDisplay 返回 null";
+            Set<String> before = listDisplayIds();
+            ScDisplay scd = new ScDisplay();
+            int layerStack = 2000 + (int)(System.currentTimeMillis() % 1000);
+            scd.create("dsh-host", w, h, layerStack);
+
+            /* 等屏出现（差集） */
+            int newId = -1;
+            for (int i = 0; i < 25; i++) {
+                Thread.sleep(120);
+                Set<String> now = listDisplayIds();
+                for (String id : now) {
+                    if (!before.contains(id) && !id.equals("0")) {
+                        newId = Integer.parseInt(id);
+                    }
+                }
+                if (newId > 0) break;
+            }
+            if (newId <= 0) {
+                scd.destroy();
+                return "建屏后没查到新 displayId";
             }
 
-            reader = nr;
-            vd = nvd;
+            scdRef = scd;
             width = w;
             height = h;
-            displayId = nvd.getDisplay().getDisplayId();
+            displayId = newId;
             frameCount = 0;
-            startDrain();
             return null;
         } catch (Throwable t) {
             Throwable r = t;
             while (r.getCause() != null && r.getCause() != r) r = r.getCause();
             return r.getClass().getSimpleName() + ": " + String.valueOf(r.getMessage()).split("\n")[0];
         }
+    }
+
+    /** 当前系统里的 displayId 集合（读 dumpsys 太慢，用 SurfaceControl 的静态表更直接，
+     *  但 uid 2000 拿不到，所以退回读 /sys/class/graphics 之外的公开接口 —— 这里用
+     *  DisplayManager.getDisplays() 即可。 */
+    private static Set<String> listDisplayIds() {
+        Set<String> ids = new LinkedHashSet<>();
+        try {
+            Class<?> dmg = Class.forName("android.hardware.display.DisplayManagerGlobal");
+            Object inst = dmg.getDeclaredMethod("getInstance").invoke(null);
+            Method gd = dmg.getDeclaredMethod("getDisplayIds");
+            gd.setAccessible(true);
+            int[] arr = (int[]) gd.invoke(inst);
+            if (arr != null) for (int i : arr) ids.add(String.valueOf(i));
+        } catch (Throwable t) {
+            /* 兜底：读 sysfs 不行就返回空，由调用方超时 */
+        }
+        return ids;
     }
 
     /** 持续读帧，否则 ImageReader 缓冲满了屏不更新。 */
@@ -150,7 +185,8 @@ public final class Main {
     private static synchronized void doDestroy() {
         try { if (reader != null) { reader.setOnImageAvailableListener(null, null); reader.close(); } }
         catch (Throwable t) { }
-        try { if (vd != null) { vd.setSurface(null); vd.release(); } } catch (Throwable t) { }
+        try { if (scdRef != null) { scdRef.destroy(); } } catch (Throwable t) { }
+        scdRef = null;
         reader = null; vd = null; displayId = -1; width = 0; height = 0; frameCount = 0;
         draining = false;
     }
