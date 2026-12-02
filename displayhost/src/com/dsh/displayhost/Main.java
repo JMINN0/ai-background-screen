@@ -69,6 +69,7 @@ public final class Main {
     private static HandlerThread createThread = null;
     private static Handler createHandler = null;
     private static Encoder encRef = null;
+    private static Decoder decRef = null;
     private static android.graphics.SurfaceTexture stRef = null;
     private static HandlerThread frameThread;
 
@@ -96,6 +97,7 @@ public final class Main {
             if (err != null) System.out.println("HOST_CREATE_FAIL " + err);
         }
 
+        startSelfWatch();
         startHttp(port);
         System.out.println("HOST_LISTEN " + port);
         Looper.loop();
@@ -204,6 +206,60 @@ public final class Main {
 
             vdRef2 = nvd;
             encRef = enc;
+
+            /* **解码器必须等屏建好之后才起**（2026-12-02 修时序）。
+             *
+             * 时序：编码器 → 屏 → App 画面进编码器 → 才产生 CSD(SPS/PPS) → 解码器才能配置
+             * 所以不能在 enc.start() 之后立刻起解码器（那时 CSD 还不存在）。
+             *
+             * 这里异步起：建屏立刻返回（快），解码器在后台等 CSD 然后自己启动。
+             */
+            final int fw2 = w, fh2 = h;
+            Thread decThread = new Thread(new Runnable() {
+                @Override public void run() {
+                    try {
+                        /* 等 CSD 出现（最多 15 秒） */
+                        for (int i = 0; i < 150; i++) {
+                            Encoder e = encRef;
+                            if (e != null && e.csd() != null) break;
+                            Thread.sleep(100);
+                        }
+                        Encoder e = encRef;
+                        if (e == null || e.csd() == null) {
+                            System.out.println("HOST_DEC_FAIL 等不到 CSD");
+                            return;
+                        }
+                        Decoder dec = new Decoder();
+                        Decoder.setSources(
+                            new Decoder.PacketSource() {
+                                @Override public byte[] poll(long ms) throws InterruptedException {
+                                    Encoder ee = encRef;
+                                    return ee == null ? null : ee.pollPacket(ms);
+                                }
+                            },
+                            new Decoder.CsdSource() {
+                                @Override public java.nio.ByteBuffer get() {
+                                    Encoder ee = encRef;
+                                    return ee == null ? null : ee.csd();
+                                }
+                            });
+                        String decErr = dec.start(fw2, fh2);
+                        if (decErr != null) {
+                            System.out.println("HOST_DEC_FAIL " + decErr);
+                        } else {
+                            decRef = dec;
+                            System.out.println("HOST_DEC_OK hevc->rgba async");
+                        }
+                    } catch (Throwable t) {
+                        System.out.println("HOST_DEC_FAIL " + t);
+                    }
+                }
+            }, "dec-init");
+            decThread.setDaemon(true);
+            decThread.start();
+
+
+            encRef = enc;
             width = w;
             height = h;
             displayId = newId;
@@ -244,6 +300,14 @@ public final class Main {
         try { if (surfaceRef != null) { surfaceRef.release(); } } catch (Throwable t) { }
         try { if (stRef != null) { stRef.release(); } } catch (Throwable t) { }
         scdRef = null; surfaceRef = null; stRef = null;
+        /* **销毁时也要停编码器**（2026-12-02 修）。
+         * 原来只停了 VirtualDisplay，编码器还在空转（实测：屏没了但
+         * encFrames 一直涨、进程不退，白占 CPU 和内存）。
+         */
+        try { if (decRef != null) { decRef.stop(); } } catch (Throwable t) { }
+        decRef = null;
+        try { if (encRef != null) { encRef.stop(); } } catch (Throwable t) { }
+        encRef = null;
         reader = null; vd = null; displayId = -1; width = 0; height = 0; frameCount = 0;
         draining = false;
     }
@@ -265,7 +329,39 @@ public final class Main {
                 + ",\"encBytes\":" + encBytes
                 + ",\"hasKeyFrame\":" + hasKey
                 + ",\"codec\":\"hevc\""
+                + ",\"decFrames\":" + (decRef != null ? decRef.frames() : 0)
                 + ",\"ready\":" + (displayId > 0) + "}";
+    }
+
+    /** 屏没了多久就退出进程（避免僵尸）。 */
+    private static volatile long emptySince = 0;
+    private static final long EMPTY_EXIT_MS = 60 * 1000;
+
+    /** 后台看护：屏被外部销掉后自己退出，别占着内存。 */
+    private static void startSelfWatch() {
+        Thread t = new Thread(new Runnable() {
+            @Override public void run() {
+                while (true) {
+                    try {
+                        Thread.sleep(5000);
+                        if (displayId <= 0) {
+                            if (emptySince == 0) emptySince = System.currentTimeMillis();
+                            else if (System.currentTimeMillis() - emptySince > EMPTY_EXIT_MS) {
+                                System.out.println("HOST_EXIT 空置超时，退出");
+                                doDestroy();
+                                System.exit(0);
+                            }
+                        } else {
+                            emptySince = 0;
+                        }
+                    } catch (Throwable e) {
+                        try { Thread.sleep(5000); } catch (InterruptedException ie) { break; }
+                    }
+                }
+            }
+        }, "self-watch");
+        t.setDaemon(true);
+        t.start();
     }
 
     private static void startHttp(final int port) {

@@ -83,6 +83,16 @@ final class Encoder {
             codec.start();
 
             startDrainLoop();
+
+            /* **主动等 CSD 出现**（2026-12-02 修时序问题）。
+             * 编码器的 format（含 SPS/PPS）要等第一个关键帧编码完才产生。
+             * 原来解码器在 start 之后立刻要 CSD，等不到就失败。
+             * 现在在这里等，最多 5 秒。
+             */
+            for (int i = 0; i < 50 && csd0 == null; i++) {
+                Thread.sleep(100);
+            }
+            System.out.println("ENC_CSD " + (csd0 == null ? "MISS" : "OK " + csd0.remaining()));
             return null;
         } catch (Throwable t) {
             return t.getClass().getSimpleName() + ": " + String.valueOf(t.getMessage()).split("\n")[0];
@@ -97,6 +107,19 @@ final class Encoder {
     long frames() { return frameCount; }
     long bytes() { return totalBytes; }
     byte[] keyFrame() { return lastKeyFrame; }
+
+    /** **码流队列**（给 Decoder 按顺序喂）。
+     * 解码器必须收到完整连续流，不能跳帧 —— 只存最新包解不出来。
+     */
+    private final java.util.concurrent.LinkedBlockingQueue<byte[]> packetQueue =
+            new java.util.concurrent.LinkedBlockingQueue<>(200);
+    byte[] pollPacket(long ms) throws InterruptedException {
+        return packetQueue.poll(ms, java.util.concurrent.TimeUnit.MILLISECONDS);
+    }
+
+    /** 编码器输出的 CSD（SPS/PPS），解码前必须喂给解码器。 */
+    private volatile java.nio.ByteBuffer csd0 = null;
+    java.nio.ByteBuffer csd() { return csd0; }
 
     /** 后台线程：不停取编码输出，存到 ring buffer / 关键帧缓存。 */
     private void startDrainLoop() {
@@ -117,11 +140,18 @@ final class Encoder {
                                 /* 关键帧（IDR）存起来，给新接入的消费者 */
                                 boolean isKey = (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0;
                                 if (isKey) lastKeyFrame = data;
+                                try { packetQueue.offer(data); } catch (Throwable t) { /* 满了丢 */ }
                             }
                             codec.releaseOutputBuffer(idx, false);
                         } else if (idx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                             MediaFormat of = codec.getOutputFormat();
                             System.out.println("ENC_FORMAT " + of);
+                            /* **存 CSD**：H.265 的 SPS/PPS 在 csd-0 里，
+                             * 解码器建好后必须先喂它，否则一帧都解不出。 */
+                            try {
+                                if (of.containsKey("csd-0")) csd0 = of.getByteBuffer("csd-0");
+                                else if (of.containsKey("csd-1")) csd0 = of.getByteBuffer("csd-1");
+                            } catch (Throwable t) { /* ignore */ }
                         }
                     } catch (Throwable e) {
                         if (codec == null) break;
