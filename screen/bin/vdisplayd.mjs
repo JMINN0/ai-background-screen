@@ -1275,6 +1275,35 @@ async function main() {
 
   await reconcileLeftovers();
 
+  /* **预热 DisplayHost**（2026-12-02 加）。
+   *
+   * 实测：daemon 收到第一个 start 时才去起 DisplayHost，
+   * 那时进程刚 spawn，探活要等好几秒 —— 经常超时降级到 scrcpy。
+   *
+   * 在 daemon 启动阶段就把它拉起来（异步，不阻塞主流程），
+   * 等真正要建屏时它已经热了。
+   */
+  setTimeout(async () => {
+    try {
+      const dh = await import('../src/disphost.js');
+      const running = await dh.isRunning();
+      if (running) {
+        console.error('[vdisplayd] DisplayHost 已在跑');
+        return;
+      }
+      console.error('[vdisplayd] 预热 DisplayHost 进程（不建屏）…');
+      /* **只起进程，不建屏**：建屏的尺寸由调用方决定，
+       * 这里建一块固定尺寸的屏反而会和后续请求冲突（被尺寸校验拒绝）。
+       */
+      const r = await dh.warmUp();
+      console.error('[vdisplayd] 预热结果: ' + JSON.stringify({
+        ok: r.ok, why: r.why,
+      }).slice(0, 160));
+    } catch (e) {
+      console.error('[vdisplayd] 预热失败: ' + (e?.message || e));
+    }
+  }, 300);   // 300ms 后开始，不挡启动
+
   server = createServer((req, res) => {
     handle(req, res).catch((e) => send(res, 500, { error: e?.message || String(e) }));
   });

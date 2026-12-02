@@ -1006,13 +1006,32 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
    *
    * **降级**：DisplayHost 起不来就退回 new_display 老路。
    */
+  /* ═══ **先让 DisplayHost 建屏，scrcpy 只当编码器** ═══
+   *（2026-12-02 架构改造）
+   *
+   * **为什么改**：原来屏是 scrcpy 用 `new_display` 建的，
+   * 生命周期绑死在 scrcpy 进程上。scrcpy 一退出，`VirtualDisplay.release()`
+   * 就被调用，屏直接消失。
+   *
+   * **现在**：DisplayHost（独立 Java 进程）持有屏，
+   * scrcpy 用 display_id= 连它，只负责编码推流。
+   * scrcpy 崩了 → 重启重连即可，屏和 App 全都还在。
+   *
+   * **顺序很重要**（2026-12-02 对抗审查抓到）：
+   * 原来 `before` 集合在建屏**之前**取，DisplayHost 复用时那块屏
+   * 已经在 before 里 → 差集为空 → 白等 20×400ms = 8 秒，
+   * 然后报「没等到新屏」并**把刚起的 scrcpy 杀掉**。
+   *
+   * 现在：DisplayHost 成功后**直接赋值**，跳过差集轮询。
+   */
   let _hostDisplayId = 0;
   try {
     const dh = await import('./disphost.js');
     const hr = await dh.ensure({ width: finalWidth, height: finalHeight });
     if (hr.ok && hr.displayId > 0) {
       _hostDisplayId = Number(hr.displayId);
-      console.error('[vd] DisplayHost 建的屏: displayId=' + _hostDisplayId);
+      console.error('[vd] DisplayHost 建的屏: displayId=' + _hostDisplayId
+        + (hr.reused ? '（复用）' : '（新建）'));
     } else {
       console.error('[vd] DisplayHost 不可用，退回 new_display: ' + (hr.why || '未知'));
     }
@@ -1020,7 +1039,17 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     console.error('[vd] DisplayHost 异常，退回 new_display: ' + (e?.message || e));
   }
 
-  /* 有 DisplayHost 屏就用 display_id，否则老路 new_display */
+  /* **DisplayHost 成功就立刻落定 displayId**，不让后面的差集轮询白等 */
+  if (_hostDisplayId > 0) {
+    state.displayId = _hostDisplayId;
+    state.width = finalWidth; state.height = finalHeight;
+    state.dpi = dpi;
+    state.hwc = hwc;
+    state.systemDecorations = systemDecorations;
+    state.byHost = true;
+  }
+
+/* 有 DisplayHost 屏就用 display_id，否则老路 new_display */
   const _useHost = _hostDisplayId > 0;
   const scid = (1 + Math.floor(Math.random() * 0x7ffffffe)).toString(16).padStart(8, '0');
   const port = 28000 + Math.floor(Math.random() * 900);
@@ -1319,7 +1348,15 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
   }
 
   // 校验能力标志
-  const flags = await shell(`dumpsys display 2>/dev/null | grep -E "DisplayDeviceInfo.*(scrcpy|dsh-host)" | head -1`);
+  /* **锚到 dsh-host**（2026-12-02 修）：两块屏同时在时，原来的正则
+   * 取到哪块不确定 —— 镜像层（scrcpy）没有 OWN_CONTENT_ONLY，
+   * 会误报「这块屏不能托管 App」。
+   * 优先取 dsh-host（真正托管 App 的那块），没有才退回 scrcpy。
+   */
+  let flags = await shell(`dumpsys display 2>/dev/null | grep -E "DisplayDeviceInfo.*dsh-host"`);
+  if (!String(flags || '').trim()) {
+    flags = await shell(`dumpsys display 2>/dev/null | grep -E "DisplayDeviceInfo.*scrcpy"`);
+  }
   /* 同复用分支：flag 不全时不能武断说不支持，看实际有没有托管成功 */
   const canHost = (/FLAG_OWN_CONTENT_ONLY/.test(flags) && /FLAG_OWN_FOCUS/.test(flags))
     || Boolean(state.launchedPkgs && state.launchedPkgs.length);
@@ -1661,14 +1698,31 @@ async function resolveScrcpySfId() {
      */
     const out = await shell(`dumpsys SurfaceFlinger --display-id 2>/dev/null | grep -E 'scrcpy|dsh-host'`);
   if (!String(out || '').trim()) return null;
-  const ids = [];
+  /* **要区分「我们的屏」和「镜像层」**（2026-12-02 修，对抗审查抓到）。
+   *
+   * 现在同一时刻有两块虚拟屏：
+   *   · dsh-host     ← DisplayHost 建的，托管 App 的那块（要用的）
+   *   · scrcpy       ← 编码器的镜像层，内容是 dsh-host 的副本
+   *
+   * 原来收集完 `if (ids.length !== 1) return null` —— 两块都在，
+   * 永远命中这个分支，**恒返回 null**。于是 state.sfId 永远更新不了，
+   * 截图/OCR 全都受影响。
+   *
+   * 修法：**优先取 dsh-host**；没有就看 scrcpy（老路径）；再多个才放弃。
+   */
+  let hostId = null;
+  let legacyId = null;
   for (const line of String(out).split('\n')) {
-    // 形如：Display 11529215048987737530 (Virtual display): displayName="scrcpy"
-    const m = line.match(/Display\s+(\d+).*(?:scrcpy|dsh-host)/);
-    if (m) ids.push(m[1]);
+    const m = line.match(/Display\s+(\d+).*displayName="([^"]+)"/);
+    if (!m) continue;
+    if (/dsh-host/.test(m[2])) { if (!hostId) hostId = m[1]; }
+    else if (/scrcpy/.test(m[2])) { if (!legacyId) legacyId = m[1]; }
   }
-  if (ids.length !== 1) return null;   // 多个时分不清，宁可不更新
-  return ids[0];
+  /* 有 dsh-host 就用它（那是真正托管 App 的屏） */
+  if (hostId) return hostId;
+  /* 退回老的 scrcpy 屏 */
+  if (legacyId) return legacyId;
+  return null;
 }
 
 /** 确保 state.sfId 是当前有效的；变了就更新，**不重建屏**。 */

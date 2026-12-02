@@ -46,6 +46,21 @@ const REMOTE_DIR = '/data/local/tmp/dshhost';
 const REMOTE_DEX = REMOTE_DIR + '/displayhost.dex';
 const HOST_PORT = 38890;
 
+/* **全局互斥锁**（2026-12-02 加）。
+ *
+ * 实测：daemon 启动时预热（warmUp）还没完成，第一个 start 请求就来了，
+ * 两个 ensure/warmUp 并发跑同一套 adb 命令 → 互相干扰 → 都失败。
+ *
+ * 用最简单的 Promise 链串行化。
+ */
+let _opChain = Promise.resolve();
+function serialize(fn) {
+  const next = _opChain.then(fn, fn);
+  /* 无论成败都让链继续，不把异常传下去 */
+  _opChain = next.then(() => {}, () => {});
+  return next;
+}
+
 /** 找本地 dex（多路径兜底，和 framesrv 一样的思路）。 */
 function localDex() {
   const here = dirname(fileURLToPath(import.meta.url));
@@ -59,15 +74,33 @@ function localDex() {
 }
 
 /** 当前 daemon 用的 adb target。 */
+let _cachedTarget = null;
+
 async function adbTarget() {
   if (process.env.DSH_ADB_TARGET) return process.env.DSH_ADB_TARGET;
+  /* **缓存一下**（2026-12-02 加）：每次调 adb devices 要 100-300ms，
+   * ensure 里几十次调用会累积成几秒，看起来像"无响应"。
+   */
+  if (_cachedTarget) return _cachedTarget;
   try {
     const { stdout } = await run('adb', ['devices'], { timeout: 8000 });
     const lines = String(stdout || '').split('\n')
       .map((l) => l.trim()).filter((l) => /\d+\.\d+\.\d+\.\d+:\d+\s+device/.test(l));
-    if (lines.length) return lines[0].split(/\s+/)[0];
+    if (lines.length) {
+      _cachedTarget = lines[0].split(/\s+/)[0];
+      return _cachedTarget;
+    }
   } catch { /* ignore */ }
-  return '127.0.0.1:5555';
+  /* **退回 vd.js 已经解析好的目标**，它更可靠（有 fallback 列表） */
+  try {
+    const vd = await import('./vd.js');
+    if (typeof vd.adbTarget === 'function') {
+      const t = await vd.adbTarget();
+      if (t) { _cachedTarget = t; return t; }
+    }
+  } catch { /* ignore */ }
+  _cachedTarget = '127.0.0.1:5555';
+  return _cachedTarget;
 }
 
 async function adb(args, timeout = 30000) {
@@ -84,9 +117,18 @@ async function httpGet(path, timeoutMs = 8000) {
   /* **execFile 在非零退出时会抛**，而 curl 连不上就是 exit 7 —— 那是正常情况
    * （DisplayHost 还没起来），不是错误。所以要把异常当「没响应」处理。
    */
+  /* **curl 的 -m 必须跟随 timeoutMs**（2026-12-02 修，关键 bug）。
+   *
+   * 原来写死 `curl -m 5`（5 秒），而 /create 要建屏 + 起编码器，
+   * 实测要 10-15 秒 → curl 提前断开 → httpGet 返回 null →
+   * ensure 报「无响应」→ 降级 scrcpy。
+   *
+   * 这就是「DisplayHost 明明在工作，daemon 却一直说无响应」的根因。
+   */
+  const curlMax = Math.max(3, Math.floor((timeoutMs - 1000) / 1000));
   let stdout = '';
   try {
-    const r = await adb(['shell', `curl -s --noproxy '*' -m 5 "http://127.0.0.1:${HOST_PORT}${path}" 2>/dev/null`], timeoutMs);
+    const r = await adb(['shell', `curl -s --noproxy '*' -m ${curlMax} "http://127.0.0.1:${HOST_PORT}${path}" 2>/dev/null`], timeoutMs);
     stdout = String(r?.stdout || '');
   } catch (e) {
     stdout = String(e?.stdout || '');
@@ -127,39 +169,96 @@ async function deployDex() {
  * @param {{width?:number, height?:number}} [o]
  * @returns {Promise<{ok:boolean, displayId?:number, width?:number, height?:number, why?:string}>}
  */
-export async function ensure(o = {}) {
+export function ensure(o = {}) {
+  return serialize(() => _ensureInner(o));
+}
+
+async function _ensureInner(o = {}) {
   const w = Number(o.width) || 720;
   const h = Number(o.height) || 1592;
+  console.error('[disphost] ensure 开始 ' + w + 'x' + h);
+
+  /* 立刻探一次，把结果打出来，方便看是真没响应还是别的问题 */
+  const _probe0 = await status();
+  console.error('[disphost] 初次探活: ' + JSON.stringify(_probe0).slice(0, 160));
 
   /* 已经活着：直接返回现有屏 */
   let st = await status();
   if (st && st.ok && st.ready && st.displayId > 0) {
+    /* **尺寸不符要明确报错**（2026-12-02 对抗审查抓到）。
+     *
+     * DisplayHost 是单例（端口写死 38890），但 pool.create() 可能
+     * 想要第二块不同尺寸的屏。原来这里无条件返回现有的那块，
+     * 于是 screen_new 建两块屏拿到同一个 displayId，两个 AI 互相踩。
+     *
+     * 现在：尺寸一致才复用，不一致明确报错让调用方知道。
+     */
+    if (Number(st.width) !== w || Number(st.height) !== h) {
+      return {
+        ok: false,
+        why: `已有的屏是 ${st.width}x${st.height}，本次请求 ${w}x${h}。`
+          + 'DisplayHost 目前单实例，不支持同时存在两块不同尺寸的屏。'
+          + '需要多屏请先 vdisplay_stop 再建。',
+        sizeMismatch: true,
+        currentWidth: st.width, currentHeight: st.height,
+      };
+    }
     return { ok: true, displayId: st.displayId, width: st.width, height: st.height, reused: true };
   }
 
   /* 没在跑：部署 + 启动 */
   if (!st) {
     const dep = await deployDex();
+    console.error('[disphost] deployDex: ' + JSON.stringify(dep).slice(0, 120));
     if (!dep.ok) return { ok: false, why: dep.why };
     try {
       await adb(['shell',
         `cd ${REMOTE_DIR} && CLASSPATH=displayhost.dex nohup app_process / com.dsh.displayhost.Main --port=${HOST_PORT} > /data/local/tmp/dshhost/h.log 2>&1 &`], 15000);
     } catch { /* spawn 的返回码不一定是 0，继续探活 */ }
 
-    /* 等它起来 */
-    for (let i = 0; i < 30; i += 1) {
-      await new Promise((r) => setTimeout(r, 300));
+    /* **等它起来**（2026-12-02 修：原来 30×300ms=9 秒不够）。
+     *
+     * 实测：daemon 第一次调用时 DisplayHost 还没就绪，
+     * 9 秒内探活失败 → 降级 scrcpy。而手动调用时它是热的 → 成功。
+     *
+     * 现在：最多等 20 秒（50×400ms），并且每次失败都记下原因，
+     * 真起不来时能看出卡在哪一步。
+     */
+    let _lastWhy = '';
+    for (let i = 0; i < 50; i += 1) {
+      await new Promise((r) => setTimeout(r, 400));
       st = await status();
       if (st && st.ok) break;
+      /* 每 5 次看一眼设备上进程在不在 */
+      if (i % 5 === 4) {
+        try {
+          const psOut = await adb(['shell',
+            `ps -A -o PID,ARGS 2>/dev/null | grep 'com.dsh.displayhost.Main' | grep -v grep`], 8000);
+          const t = String(psOut?.stdout || '');
+          if (!t.trim()) _lastWhy = '进程不在了（可能启动就崩了）';
+        } catch { /* ignore */ }
+      }
     }
     if (!st || !st.ok) {
-      return { ok: false, why: 'DisplayHost 起不来（看 /data/local/tmp/dshhost/h.log）' };
+      let logTail = '';
+      try {
+        const lg = await adb(['shell', 'cat /data/local/tmp/dshhost/h.log 2>/dev/null | tail -5'], 8000);
+        logTail = String(lg?.stdout || '').trim().slice(-200);
+      } catch { /* ignore */ }
+      return {
+        ok: false,
+        why: 'DisplayHost 起不来'
+          + (_lastWhy ? '（' + _lastWhy + '）' : '')
+          + (logTail ? '：' + logTail : ''),
+      };
     }
   }
 
   /* 起来了但没屏：建一块 */
   if (!st.ready || !(st.displayId > 0)) {
-    const j = await httpGet(`/create?w=${w}&h=${h}`, 20000);
+    console.error('[disphost] 调 /create…');
+    const j = await httpGet(`/create?w=${w}&h=${h}`, 40000);
+    console.error('[disphost] /create 返回: ' + JSON.stringify(j).slice(0, 200));
     if (!j || !j.ok) {
       return { ok: false, why: '建屏失败：' + String(j?.error || '无响应').slice(0, 160) };
     }
@@ -170,6 +269,86 @@ export async function ensure(o = {}) {
 }
 
 /** 销毁屏（进程留着，下次还能建）。 */
+/**
+ * **取最近 N 毫秒的 H.265 裸流**（2026-12-02 加）。
+ *
+ * 这是替代 scrcpy 视频流的关键：DisplayHost 的编码器一直在跑，
+ * 环形缓冲里存着最近几秒的包。取出来写进临时文件，
+ * ffmpeg 就能解（含 VPS/SPS/PPS，已经在设备端拼好了）。
+ *
+ * @param {number} [ms=5000] 取多少毫秒
+ * @param {string} [outPath] 写到哪个文件（不传就返回 Buffer）
+ * @returns {Promise<{ok:boolean, bytes?:number, path?:string, buf?:Buffer, packets?:number, spanMs?:number, why?:string}>}
+ */
+export async function streamH265(ms = 5000, outPath = null) {
+  /* **必须走 adb 取二进制**：DisplayHost 在设备的回环地址上，
+   * proot 里的 Node 连不到。用 `adb shell curl` 输出到设备文件，
+   * 再 adb pull 回来。
+   */
+  const devPath = `/data/local/tmp/dshhost/last.h265`;
+  try {
+    const r = await adb(['shell',
+      `curl -s --noproxy '*' -m 20 "http://127.0.0.1:${HOST_PORT}/stream.h265?ms=${Number(ms) || 5000}" -o ${devPath} -w "\nHTTPCODE:%{http_code}\nPACKETS:%{size_download}"`], 30000);
+    const out = String(r?.stdout || '') + String(r?.stderr || '');
+    if (!out.includes('HTTPCODE:200')) {
+      return { ok: false, why: '取流失败：' + out.slice(-120) };
+    }
+    /* 设备上的文件大小 */
+    const sizeOut = await adb(['shell', `stat -c %s ${devPath} 2>/dev/null || echo 0`], 8000);
+    const bytes = Number(String(sizeOut?.stdout || '0').trim()) || 0;
+    if (bytes < 100) return { ok: false, why: '流太小（' + bytes + ' 字节），编码器可能还没出帧' };
+
+    if (outPath) {
+      const { execFile } = await import('node:child_process');
+      const { promisify } = await import('node:util');
+      const run = promisify(execFile);
+      const target = await adbTarget();
+      await run('adb', ['-s', target, 'pull', devPath, outPath], { timeout: 30000 });
+      return { ok: true, bytes, path: outPath };
+    }
+
+    /* 不传路径就拉成 Buffer（走 base64 避免二进制损坏） */
+    const b64 = await adb(['shell', `base64 -w0 ${devPath}`], 40000);
+    const buf = Buffer.from(String(b64?.stdout || '').trim(), 'base64');
+    return { ok: true, bytes: buf.length, buf };
+  } catch (e) {
+    return { ok: false, why: String(e?.message || e).slice(0, 160) };
+  }
+}
+
+/**
+ * **只确保 DisplayHost 进程在跑，不建屏**（2026-12-02 加）。
+ *
+ * 用途：daemon 启动时预热。等真正要建屏时进程已经热了，
+ * 不会因为「刚 spawn 还没就绪」而超时降级。
+ *
+ * 不建屏的原因：屏的尺寸由调用方决定，这里建一块固定尺寸的
+ * 反而会和后续请求冲突（被尺寸校验拒绝）。
+ */
+export function warmUp() {
+  return serialize(() => _warmUpInner());
+}
+
+async function _warmUpInner() {
+  const st = await status();
+  if (st && st.ok) return { ok: true, reused: true };
+
+  const dep = await deployDex();
+  if (!dep.ok) return { ok: false, why: dep.why };
+
+  try {
+    await adb(['shell',
+      `cd ${REMOTE_DIR} && CLASSPATH=displayhost.dex nohup app_process / com.dsh.displayhost.Main --port=${HOST_PORT} > /data/local/tmp/dshhost/h.log 2>&1 &`], 15000);
+  } catch { /* spawn 的返回码不一定是 0，继续探活 */ }
+
+  for (let i = 0; i < 50; i += 1) {
+    await new Promise((r) => setTimeout(r, 400));
+    const s2 = await status();
+    if (s2 && s2.ok) return { ok: true, spawned: true };
+  }
+  return { ok: false, why: 'warmUp 超时（20 秒）' };
+}
+
 export async function destroy() {
   const j = await httpGet('/destroy');
   return { ok: Boolean(j && j.ok) };

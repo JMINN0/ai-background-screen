@@ -105,6 +105,19 @@ final class Encoder {
     }
 
     long frames() { return frameCount; }
+
+    /** **编码器还活着吗**（2026-12-02 加）。
+     *
+     * 判据：codec 对象非空 且 没有 stop 过。
+     * 为什么不能只看 `encRef != null`：对象还在但底层 codec 已经死了，
+     * 表现出来就是「屏在、进程在、但 encFrames 一直是 0」。
+     */
+    boolean alive() {
+        if (codec == null || inputSurface == null) return false;
+        /* isReleased() 是 API 30+ 的，但 android-30.jar 里可能没有，
+         * 用 isValid() 替代（API 1 就有）。 */
+        try { return inputSurface.isValid(); } catch (Throwable t) { return true; }
+    }
     long bytes() { return totalBytes; }
     byte[] keyFrame() { return lastKeyFrame; }
 

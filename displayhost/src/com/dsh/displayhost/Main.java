@@ -121,8 +121,28 @@ public final class Main {
     }
 
     private static synchronized String doCreate(int w, int h) {
-        if (displayId > 0 && vdRef2 != null) {
-            return null;   // 已有，直接复用
+        /* **编码器死了要重建**（2026-12-02 修）。
+         * 原来只判 vdRef2，会出现「屏在但编码器没了」还复用的死状态。
+         */
+        /* **判据要精确**（2026-12-02 修，之前一直误判导致降级）。
+         *
+         * 原来 `encRef != null` 只说明「对象存在」，不能说明「还在工作」。
+         * 实测踩到：屏 49 在、进程在、但 encFrames 一直是 0 ——
+         * 底层 codec 已经死了，encRef 却不为 null，于是每次都
+         * 「复用」一块拿不到画面的屏。
+         */
+        boolean encOk = encRef != null && encRef.alive();
+        if (displayId > 0 && vdRef2 != null && encOk) {
+            System.out.println("HOST_REUSE displayId=" + displayId
+                + " encFrames=" + encRef.frames());
+            return null;   // 屏和编码器都活着，直接复用
+        }
+        if (displayId > 0) {
+            /* 屏在但编码器死了（或从没出过帧）→ 整块重建。
+             * 不能只补编码器：屏的渲染目标就是那个编码器的 Surface。 */
+            System.out.println("HOST_REBUILD 编码器不健康（encOk=" + encOk
+                + " frames=" + (encRef == null ? -1 : encRef.frames()) + "），重建整块屏");
+            doDestroy();
         }
         /* **必须跑到有 Looper 的线程上**（2026-12-02 踩到）。
          * HTTP 请求处理在普通 Thread 里，没有 Looper，
@@ -206,6 +226,17 @@ public final class Main {
 
             vdRef2 = nvd;
             encRef = enc;
+
+            /* **不能等编码器出帧**（2026-12-02 修正）。
+             *
+             * 踩到的坑：我在 create 里等 enc.frames() > 0 再返回，
+             * 但那时屏上还没有 App —— 没有画面绘制就没有帧可编码，
+             * 等 8 秒也等不到，然后误报失败。
+             *
+             * 正确的 ready 语义是「编码器配置好了、能接受画面了」，
+             * 而不是「已经出过帧了」。出帧要等调用方把 App 投上去。
+             */
+            System.out.println("HOST_ENC_READY codec=hevc surface=" + (enc.surface() != null));
 
             /* **解码器必须等屏建好之后才起**（2026-12-02 修时序）。
              *
@@ -332,7 +363,14 @@ public final class Main {
                 + ",\"decFrames\":" + (decRef != null ? decRef.frames() : 0)
                 + ",\"ringPackets\":" + (encRef != null ? encRef.ringCount() : 0)
                 + ",\"ringSpanMs\":" + (encRef != null ? encRef.ringSpanMs() : 0)
-                + ",\"ready\":" + (displayId > 0) + "}";
+                /* **ready 必须包含编码器状态**（2026-12-02 修）。
+                 * 原来只看 displayId > 0，会出现「屏在但编码器死了」
+                 * 仍报 ready:true → 调用方复用一块拿不到画面的屏。
+                 */
+                /* ready = 屏在 + 编码器健康。**不要求出过帧** ——
+                 * 帧要等 App 投上来才有，create 阶段不该等。
+                 */
+                + ",\"ready\":" + (displayId > 0 && encRef != null && encRef.alive()) + "}";
     }
 
     /** 屏没了多久就退出进程（避免僵尸）。 */
