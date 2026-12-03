@@ -377,10 +377,6 @@ export function stats(st) {
      */
     let fpsNow;
     let _realFrames = 0;
-    console.error('[burst-TYPE] isRawH265=' + isRawH265
-      + ' stIsBuffer=' + Buffer.isBuffer(st)
-      + ' stType=' + typeof st
-      + ' stLen=' + (st?.length || 0));
     if (isRawH265) {
       try {
         const { promisify } = await import('node:util');
@@ -390,7 +386,7 @@ export function stats(st) {
           '-show_entries', 'stream=nb_read_frames', '-of', 'csv=p=0', tmpIn,
         ], { timeout: 12000 });
         _realFrames = Number(String(pr.stdout || '').trim()) || 0;
-        console.error('[burst-PROBE] frames=' + _realFrames + ' stdout=' + JSON.stringify(String(pr.stdout||'')));
+
       } catch (e) {
         console.error('[burst-PROBE] 失败: ' + String(e?.message || e).slice(0, 120)
           + ' tmpIn=' + tmpIn);
@@ -584,6 +580,60 @@ const mark = (nx, ny, color, isNew = true) => {
       `drawbox=x=${x}:y=${y}:w=${w}:h=${h}`
       + `:color=${c}@${(a * base).toFixed(2)}:t=fill`);
   };
+  /* ═══ **水滴式三层同心圆环**（2026-12-03 改，用户要求）═══
+   *
+   * 用户原话：「悬浮窗显示的点击反馈是类似水滴那样的圆形扩散，
+   * 跟你那拼图的点击反馈是正方形的不一样啊，
+   * 我觉得悬浮窗的那个点击样式更好看」
+   *
+   * 改成水滴扩散：
+   *   · 内层：实心白点（落点中心）
+   *   · 中层：紧贴的圆环（刚砸下去那圈）
+   *   · 外层：更淡更大的圆环（扩散开的涟漪）
+   *
+   * 为什么不用四角括号：括号是「取景框」语义，水滴才是「点击」语义。
+   * 而且三层圆环的视觉重心就在点击点上，比四个角更直观。
+   *
+   * 遮挡问题：圆环是空心的，中心 6×6 只有一个小白点，
+   * 内容基本不受影响（比实心方块好得多）。
+   */
+  const ring = (r, c, a, t = 2, n = 16) => {
+    /* n 越大越圆。16 点在 R=12 时已经足够顺滑，
+     * 再多 ffmpeg 的 drawbox 数量会明显拖慢。 */
+    for (let i = 0; i < n; i += 1) {
+      const ang = (2 * Math.PI * i) / n;
+      box(Math.round(px + r * Math.cos(ang)) - Math.ceil(t / 2),
+          Math.round(py + r * Math.sin(ang)) - Math.ceil(t / 2),
+          t, t, c, a * base);
+    }
+  };
+
+  /* ① 落点中心：小白点（告诉 AI 精确位置）*/
+  box(px - 1, py - 1, 3, 3, '0x000000', 0.55 * base);   // 描边，保证浅色背景也看得见
+  box(px, py, 1, 1, '0xFFFFFF', 1.0 * base);
+
+  /* ═══ 三层扩散环（2026-12-03 调）═══
+   *
+   * 第一版的三个坑（实测看过图）：
+   *   ① 用了传入的 color（红 0xFF3344）→ 看起来像"禁止"标志，
+   *      而悬浮窗那个是青色的水波纹，用户要的是那个观感
+   *   ② 三层半径只差 5px，挤成一个粗环，完全看不出扩散
+   *   ③ 最外环 alpha 0.16 太淡，在深色背景上几乎看不见
+   *
+   * 现在：固定青色（和悬浮窗一致），半径拉开到 5/11/18，
+   * 每层 alpha 递减但都保证可见。
+   */
+  const RIPPLE = '0x2BE8FF';   // 青，和悬浮窗的水波纹同色
+
+  /* ② 内环：紧贴落点，最亮（刚砸下去那一圈）*/
+  ring(Math.max(5, Math.round(cellW * 0.026)), RIPPLE, 1.0, 2, 16);
+
+  /* ③ 中环：扩散开到约 2 倍半径 */
+  ring(Math.max(10, Math.round(cellW * 0.056)), RIPPLE, 0.55, 2, 20);
+
+  /* ④ 外环：最外的涟漪，进一步扩散且变淡 */
+  ring(Math.max(16, Math.round(cellW * 0.090)), RIPPLE, 0.28, 1, 24);
+  };
 
 const markSwipe = (nx1, ny1, nx2, ny2) => {
   const x0 = Math.round(nx1 * cellW), y0 = Math.round(ny1 * cellH);
@@ -641,60 +691,7 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
   dotAt(x1, y1);
 };
 
-  /* ═══ **水滴式三层同心圆环**（2026-12-03 改，用户要求）═══
-   *
-   * 用户原话：「悬浮窗显示的点击反馈是类似水滴那样的圆形扩散，
-   * 跟你那拼图的点击反馈是正方形的不一样啊，
-   * 我觉得悬浮窗的那个点击样式更好看」
-   *
-   * 改成水滴扩散：
-   *   · 内层：实心白点（落点中心）
-   *   · 中层：紧贴的圆环（刚砸下去那圈）
-   *   · 外层：更淡更大的圆环（扩散开的涟漪）
-   *
-   * 为什么不用四角括号：括号是「取景框」语义，水滴才是「点击」语义。
-   * 而且三层圆环的视觉重心就在点击点上，比四个角更直观。
-   *
-   * 遮挡问题：圆环是空心的，中心 6×6 只有一个小白点，
-   * 内容基本不受影响（比实心方块好得多）。
-   */
-  const ring = (r, c, a, t = 2, n = 16) => {
-    /* n 越大越圆。16 点在 R=12 时已经足够顺滑，
-     * 再多 ffmpeg 的 drawbox 数量会明显拖慢。 */
-    for (let i = 0; i < n; i += 1) {
-      const ang = (2 * Math.PI * i) / n;
-      box(Math.round(px + r * Math.cos(ang)) - Math.ceil(t / 2),
-          Math.round(py + r * Math.sin(ang)) - Math.ceil(t / 2),
-          t, t, c, a * base);
-    }
-  };
 
-  /* ① 落点中心：小白点（告诉 AI 精确位置）*/
-  box(px - 1, py - 1, 3, 3, '0x000000', 0.55 * base);   // 描边，保证浅色背景也看得见
-  box(px, py, 1, 1, '0xFFFFFF', 1.0 * base);
-
-  /* ═══ 三层扩散环（2026-12-03 调）═══
-   *
-   * 第一版的三个坑（实测看过图）：
-   *   ① 用了传入的 color（红 0xFF3344）→ 看起来像"禁止"标志，
-   *      而悬浮窗那个是青色的水波纹，用户要的是那个观感
-   *   ② 三层半径只差 5px，挤成一个粗环，完全看不出扩散
-   *   ③ 最外环 alpha 0.16 太淡，在深色背景上几乎看不见
-   *
-   * 现在：固定青色（和悬浮窗一致），半径拉开到 5/11/18，
-   * 每层 alpha 递减但都保证可见。
-   */
-  const RIPPLE = '0x2BE8FF';   // 青，和悬浮窗的水波纹同色
-
-  /* ② 内环：紧贴落点，最亮（刚砸下去那一圈）*/
-  ring(Math.max(5, Math.round(cellW * 0.026)), RIPPLE, 1.0, 2, 16);
-
-  /* ③ 中环：扩散开到约 2 倍半径 */
-  ring(Math.max(10, Math.round(cellW * 0.056)), RIPPLE, 0.55, 2, 20);
-
-  /* ④ 外环：最外的涟漪，进一步扩散且变淡 */
-  ring(Math.max(16, Math.round(cellW * 0.090)), RIPPLE, 0.28, 1, 24);
-  };
 
       if (act.kind === 'tap' && act.nx != null && act.ny != null) {
         mark(act.nx, act.ny, '0xFF3344');
