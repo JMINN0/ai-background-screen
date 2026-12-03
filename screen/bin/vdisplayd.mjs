@@ -120,6 +120,65 @@ async function clearState() {
 /** 命令分发。每个 action 都是 vd.js 里的一个函数。 */
 let mutexTail = Promise.resolve();   // 全局互斥链，串行化有副作用的命令
 
+/* ═══ 屏幕操作权（见 handleCmd 里的完整说明）═══════════════════════
+ *
+ * 状态必须是**模块作用域**：写在请求处理函数里的话，每个请求都是新的一份，
+ * 记不住「谁在操作」—— 这个项目已经因为同类问题踩过三次。
+ */
+const OP_HOLD_MS = 90_000;           // 无操作多久自动释放
+let opHolder = { clientId: null, since: 0, lastAt: 0 };
+
+/** 纯读操作：不改变屏上任何东西，**不参与**操作权竞争。
+ *  为什么必须放行：第二个会话要能截图看到现场，才判断得出该不该等。 */
+const READ_ONLY_ACTIONS = new Set([
+  'status', 'shot', 'mainShot', 'burst', 'poolList', 'leasesList',
+  'checkApp', 'poolInfo', 'apps', 'focusedApp', 'mainFocus', 'setInterval',
+]);
+const READ_ONLY_TOOLS = new Set([
+  'vdisplay_shot', 'vdisplay_text', 'vdisplay_status', 'vdisplay_window',
+  'vdisplay_apps', 'vdisplay_burst', 'vdisplay_leases', 'vdisplay_pool',
+]);
+
+function isReadOnlyAction(action, args) {
+  if (READ_ONLY_ACTIONS.has(action)) return true;
+  /* runTool 是万能入口，按里面的 tool 名判断 */
+  if (action === 'runTool') return READ_ONLY_TOOLS.has(String(args?.tool || ''));
+  return false;
+}
+
+/**
+ * 检查这次写操作有没有资格 —— 没有就返回拒绝原因。
+ * 通过时顺手刷新持有者（等于「我还在用」的心跳）。
+ */
+function operatorCheck(action, args) {
+  if (isReadOnlyAction(action, args)) return { ok: true };
+  const cid = String(args?.__clientId || 'cli');
+  /* **force 可能在两层里**：runTool 的形状是 `{tool, args:{...}}`，
+   * 而直接调 input 的是 `{kind, nx, ...}`。两处都要认，否则
+   * 「强制接管」这个逃生口在最常用的 runTool 路径上根本不存在
+   * （第一版就是这么错的，实测第 4 项失败才发现的）。
+   */
+  const force = args?.force === true || args?.args?.force === true;
+  const now = Date.now();
+  const idle = now - (opHolder.lastAt || 0);
+  if (opHolder.clientId && opHolder.clientId !== cid && idle < OP_HOLD_MS && !force) {
+    return {
+      ok: false,
+      code: 'E_SCREEN_BUSY',
+      holder: opHolder.clientId,
+      remainSec: Math.max(1, Math.ceil((OP_HOLD_MS - idle) / 1000)),
+    };
+  }
+  /* 同一个 clientId 继续用 → 只刷 lastAt，不改 since；
+   * 换了人或强制接管 → since 重置成现在 */
+  opHolder = {
+    clientId: cid,
+    since: opHolder.clientId === cid ? opHolder.since : now,
+    lastAt: now,
+  };
+  return { ok: true };
+}
+
 /** **有写操作正在跑。** tick 的看门狗阶段要跳过 —— 一次 start 要跑 60 秒，
  *  期间 framesrv 还没监听是正常的，不能判死（否则重复 spawn 出两个 framesrv）。
  *  必须是模块作用域的：ACTIONS 里的 start 要用它。 */
@@ -282,7 +341,27 @@ const ACTIONS = {
     return { ...r, streamStopped };
   },
   async status() {
-    return vd.status();
+    const r = await vd.status();
+    /* **带上「现在谁在操作这块屏」**（2026-12-03）。
+     * 目的是让 AI 在动手前能主动看出来，而不是撞上 E_SCREEN_BUSY 才发现。
+     * 空持有者也算有信息量：说明现在没人占，可以直接用。
+     */
+    try {
+      const idle = Date.now() - (opHolder.lastAt || 0);
+      return {
+        ...r,
+        operator: opHolder.clientId
+          ? {
+              clientId: opHolder.clientId,
+              idleSec: Math.round(idle / 1000),
+              remainSec: Math.max(0, Math.ceil((OP_HOLD_MS - idle) / 1000)),
+              busy: idle < OP_HOLD_MS,
+            }
+          : null,
+      };
+    } catch {
+      return r;
+    }
   },
   async launch(args) {
     const pkg = String(args?.pkg || '').trim();
@@ -718,6 +797,51 @@ async function handle(req, res) {
   const fn = ACTIONS[payload.action];
   if (!fn) {
     return send(res, 400, { error: `不认识的 action「${payload.action}」`, available: Object.keys(ACTIONS) });
+  }
+
+  /* ═══ **屏幕操作权**（2026-12-03 加，用户实测踩到）═══
+   *
+   * ## 要解决的是什么
+   *
+   * 用户原话：「之前说的和子代理一起出现的 bug 也没有解决」。
+   * 现场证据（子代理报告）：
+   *   · 它不动手静置 30 秒，画面自己从 `51×8` 变成 `51×8−200÷4`
+   *   · 只按一次退格，画面反而多出 `125`
+   *   两个会话在往同一块屏里交替注入，谁的操作序列都被打散。
+   *
+   * ## 为什么现有的串行化不够
+   *
+   * 下面的 `mutexTail` 只保证「一次只有一个请求在执行」。
+   * 但问题是**交替**：A 点 1、B 点 2、A 点 3 —— 每个请求都串行成功，
+   * 合起来却是垃圾。串行化解决不了「交错」。
+   *
+   * ## 做法
+   *
+   * 记一个「谁在操作这块屏」。规则：
+   *   · 第一次写操作时把屏认领给这个 clientId
+   *   · 之后**别的** clientId 来写，只要原持有者还在活跃（90 秒内动过），就拒绝
+   *   · 原持有者 90 秒没动 → 自动释放，谁都能接（会话轮流时无感）
+   *   · 紧急情况传 `force: true` 立刻接管
+   *
+   * 90 秒的由来：一轮 AI 往返 6-9 秒，模型思考经常 20-40 秒。
+   * 设短了会误伤「同一会话两次连续操作」，设长了换会话体验差。
+   *
+   * ## 只锁写操作
+   *
+   * 截图 / OCR / 状态查询必须允许别人同时做 ——
+   * 不然第二个会话连「现在屏上是什么」都看不到，更没法判断该不该等。
+   */
+  const _opr = operatorCheck(payload.action, payload.args || {});
+  if (!_opr.ok) {
+    return send(res, 409, {
+      ok: false,
+      code: _opr.code,
+      error: `这块屏正被另一个 AI 会话操作（${_opr.remainSec} 秒无操作后自动释放）。`
+        + '两个会话同时点同一块屏，两边看到的画面都不是自己造成的，谁的操作都会乱。'
+        + '做法：① 等一会儿重试（最省事）；② 确认要立刻接手就传 force:true。',
+      remainSec: _opr.remainSec,
+      holder: _opr.holder,
+    });
   }
 
   /*

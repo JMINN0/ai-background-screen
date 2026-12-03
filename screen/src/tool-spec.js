@@ -232,6 +232,7 @@ export function inputSpec() {
       p2To: { type: 'object', additionalProperties: false, properties: { nx: { type: 'number' }, ny: { type: 'number' } }, description: 'multitouch：第二指终点。省略则第二指不动' },
       direction: { type: 'string', description: 'pinch 用："in"（两指靠拢=缩小，一屏看到更多内容，默认）或 "out"（分开=放大）。' },
       scale: { type: 'number', description: 'pinch 用：缩放倍数，默认 1.6，范围 1.1-4。' },
+      force: { type: 'boolean', description: '默认 false。这块屏正被另一个 AI 会话操作时会被拒绝（避免两边交替注入把画面搞乱）。确认要立刻接手就传 true —— 会立刻抢过操作权。' },
       jitter: {
         type: ['integer', 'string'],
         description: '点击位置抖动幅度（防风控用）。tap/swipe 默认 "medium"（±3%），hold 默认 2 逻辑像素。'
