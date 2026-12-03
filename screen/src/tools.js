@@ -125,6 +125,24 @@ async function _start(args) {
    * 第一行只放结论；异常项才展开；排查用的细节压到最后。
    */
   const parts = [`✅ 虚拟屏就绪，displayId=${r.displayId}`];
+  /* **第一行就说清「怎么操作这块屏」**（2026-12-03 加，两次实测踩到）。
+   *
+   * 两个独立的子代理都失败了，原因一模一样：建屏用了插件工具，
+   * 但按键的时候跑去 `adb shell input -d <id> tap x y` 自己敲。
+   * 而它们把截图里的像素坐标直接当设备坐标 —— 图 418 宽、屏 720 宽，
+   * 差 1.72 倍，于是「点 8 出 7」「点 0 出 00」「点 1 出 4」，
+   * 各自花十几分钟怀疑工具坏了。
+   *
+   * 对照组证明两条链路都正常：同样的坐标用 vdisplay_input 点，
+   * 或者 adb 用**正确**的设备像素点，都能一次点中。
+   * 所以问题只在「坐标体系」这一件事上，而 vdisplay_input 会自动换算。
+   *
+   * 放在第一行是因为：这是 agent 建完屏读到的第一句话，
+   * 后面那段自检明细很长，容易只扫一眼结论。
+   */
+  parts.push('👉 操作这块屏**只用 vdisplay_input / vdisplay_text / vdisplay_shot**。'
+    + '不要用 `adb shell input -d` 自己敲：它按设备像素，'
+    + '和截图宽度不是一个体系，坐标会整体偏，看起来就像"工具时灵时不灵"。');
   if (r.canHost === false) {
     parts.push('⚠️ 这块屏不能托管 App（缺 OWN_CONTENT_ONLY/OWN_FOCUS）—— 建屏参数可能不对');
   }
@@ -1237,6 +1255,33 @@ export async function input(args) {
         + _riskWarn,
     };
   }
+  /* **坐标体系提醒**（2026-12-03 加，两次实测踩到）。
+   *
+   * 两个子代理都用 x/y 传了「从 418 宽截图里量的像素」，
+   * 而设备是 720 宽 —— 偏 1.72 倍，点 8 出 7、点 1 出 4，
+   * 花十几分钟以为是工具坏了。
+   *
+   * 判据：给的 x/y 落在上次截图尺寸范围内，而截图比屏幕小 —— 高度可疑。
+   * 这时不拦（可能人家就是要点那个设备像素），但把正确的 nx/ny 算出来告诉它。
+   */
+  let _coordWarn = '';
+  if ((args?.x != null || args?.y != null) && _lastShotImgW > 0) {
+    try {
+      const _sx = Number(args.x), _sy = Number(args.y);
+      const _dw = Number((await vd.status()).width) || 0;
+      const _looksLikeImagePx = _dw > _lastShotImgW
+        && (Number.isFinite(_sx) ? _sx <= _lastShotImgW : true)
+        && (Number.isFinite(_sy) ? _sy <= _lastShotImgH : true);
+      if (_looksLikeImagePx) {
+        _coordWarn = `\n\n⚠️ **坐标体系提醒**：你给的 x=${_sx} y=${_sy} 落在刚才那张截图的范围里`
+          + `（图 ${_lastShotImgW}x${_lastShotImgH}），而设备是 ${_dw}px 宽。`
+          + `x/y 是**设备像素**，不缩放 —— 如果你是从图上量的，这一下会偏 ${(_dw / _lastShotImgW).toFixed(2)} 倍。`
+          + `换算成 nx/ny 就是 nx=${(Number.isFinite(_sx) ? (_sx / _lastShotImgW).toFixed(3) : '?')}, `
+          + `ny=${(Number.isFinite(_sy) ? (_sy / _lastShotImgH).toFixed(3) : '?')}，下次直接用这个。`;
+      }
+    } catch { /* 查不到就不提醒 */ }
+  }
+
   const r = await vd.input(kind, args || {});
 
   // shotAfter：动作后顺手截一张，省掉「再调一次 vdisplay_shot」的整轮模型往返。
@@ -1482,7 +1527,7 @@ export async function input(args) {
     }
   }
 
-  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _changedText + _thenInfo + _globalWarn };
+  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _changedText + _thenInfo + _globalWarn + _coordWarn };
 }
 
 export async function shot(args) {
@@ -1521,6 +1566,9 @@ export async function shot(args) {
       region,
     });
     if (!r.ok) return { text: `截图失败：${r.hint}` };
+    /* 记下图片尺寸，供 input() 判断 x/y 是不是「图里的像素」 */
+    _lastShotImgW = Number(r.imageWidth) || 0;
+    _lastShotImgH = Number(r.imageHeight) || 0;
     const lines = [`虚拟屏截图：${r.path}（displayId=${r.displayId}，屏 ${r.width}x${r.height}）`];
     if (r.unchanged) lines.push('画面和上次完全一样，可以直接复用这张，不用再看一次。');
     else lines.push('用 read_image 打开它就能看到界面。');
@@ -4133,6 +4181,10 @@ const THEN_UNTIL = [
 let _lastAction = null;
 let _lastActionAt = 0;
 let _lastActionAtMs = 0;
+/* 上次截图的**图片**尺寸（不是屏幕尺寸）。
+ * 用来判断调用方给的 x/y 是不是从图上量的像素 —— 见 input() 里的提醒。 */
+let _lastShotImgW = 0;
+let _lastShotImgH = 0;
 
 
 /**
