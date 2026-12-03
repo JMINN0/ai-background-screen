@@ -211,9 +211,20 @@ async function _start(args) {
      *
      * 最多试 3 轮，避免无限循环。
      */
+    /* **刚恢复了 App 就别再自动投**（2026-12-04 修，实测踩到）。
+     *
+     * 现场：关屏重建后，计算器确实被 restoreApps 拉起来了（任务建了），
+     * 但紧接着 tools.start() 又自动投了「设置」，把计算器压到后面
+     * （Task visible=false），用户看到的是设置页，以为没恢复。
+     *
+     * 所以：vd.start() 如果已经恢复过 App，这里就不再自动挑一个投。
+     * 调用方显式传了 pkg 的仍然优先（那是明确的意图）。
+     */
+    const _restoredPkgs = Array.isArray(r.restoredApps?.restored) ? r.restoredApps.restored : [];
+    const _skipAutoCast = !args?.pkg && _restoredPkgs.length > 0;
     let castPkg = args?.pkg || null;
     const _tried = [];
-    if (!castPkg) {
+    if (!castPkg && !_skipAutoCast) {
       for (let round = 0; round < 3; round += 1) {
         const cand = await pickHomeLike({ exclude: _tried });
         if (!cand) break;

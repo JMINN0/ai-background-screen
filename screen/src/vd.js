@@ -276,6 +276,22 @@ async function sfIds() {
 const VD_STATE_FILE = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen', 'vdisplay.json');
 let _vdRestored = false;
 
+/* **上一块屏上有过哪些 App**（2026-12-04 加，实测发现恢复功能从来不生效）。
+ *
+ * 现场：建屏投计算器 → 输入 789 → vdisplay_stop → vdisplay_start →
+ * 新屏上出现的是「设置」，计算器没回来，789 也没了。
+ *
+ * 根因：`stop()` 结尾把 `state.launchedPkgs = []` 清掉了，
+ * 而 `start()` 里的自动恢复读的就是这个列表 —— 关了屏，恢复清单就没了，
+ * 于是「关屏→重建→拉回」在**同一个 daemon 进程里永远不可能生效**。
+ * 注释里写它只服务于「daemon 崩溃后重启」（那时从磁盘读得到），
+ * 但用户要的是主动关屏再重建也能回来。
+ *
+ * 修法：关屏时把清单挪到这个模块级变量，不清空；
+ * start() 恢复时优先用它。`launchedPkgs` 仍只表示「当前屏上有什么」。
+ */
+let _lastScreenPkgs = [];
+
 function loadPersistedState() {
   if (_vdRestored) return;
   _vdRestored = true;
@@ -562,7 +578,16 @@ export async function restoreApps(pkgs) {
       const pid = String(await shell(`pidof ${pkg} 2>/dev/null || true`)).trim();
       if (pid) kept.push(pkg);
 
-      const r = await launch({ pkg, mode: 'move' });
+      /* **必须是三个位置参数**（2026-12-04 修，实测抓到的真 bug）。
+       *
+       * `launch` 的签名是 `launch(pkg, activity, mode = 'move')`，
+       * 而这里原来传的是对象 `launch({ pkg, mode: 'move' })` ——
+       * 于是 pkg 变成了一个对象，拼进 `am start -n` 后是 `[object Object]`，
+       * 必然失败。表现：关屏重建后 restored 恒为空、failed 里只有包名没有原因。
+       *
+       * 这个 bug 让「重建后把 App 拉回来」从写下的那天起就从来没生效过。
+       */
+      const r = await launch(pkg, undefined, 'move');
       if (r && r.ok) {
         restored.push(pkg);
       } else {
@@ -1418,7 +1443,17 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
    * 另外要排除刚投上去的那个 App（调用方自己会投）。
    */
   let _restoredApps = null;
-  if (state.launchedPkgs && state.launchedPkgs.length) {
+  /* **恢复清单的两个来源**（2026-12-04 修）：
+   *   ① `_lastScreenPkgs` —— 这次进程里刚关掉的屏（主动 stop → start）
+   *   ② `state.launchedPkgs` —— 从磁盘读回来的（daemon 崩溃后重启）
+   * 取并集。原来只看 ②，而 stop() 会把 ② 清空，
+   * 所以「主动关屏再重建」永远恢复不出任何东西。
+   */
+  const _restoreCand = [...new Set([
+    ...(_lastScreenPkgs || []),
+    ...((state.launchedPkgs || [])),
+  ])].filter((x) => typeof x === 'string' && x);
+  if (_restoreCand.length) {
     /* **排除屏上已经有 Task 的 App**：调用方（tools.js）建完屏会自己投
      * castPkg，那一步可能已经把这几个拉起来了。重复拉起虽然幂等，
      * 但会多花时间、多一次 am start，没必要。
@@ -1431,11 +1466,12 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
         `dumpsys activity activities 2>/dev/null | sed -n '/Display #${state.displayId}/,/Display #/p'`,
       ));
     } catch { /* 查不到就不排除，全量恢复 */ }
-    const _prev = state.launchedPkgs.filter((x) => x && !_onScreen.includes(x));
+    const _prev = _restoreCand.filter((x) => !_onScreen.includes(x));
     if (_prev.length) {
       try {
         _restoredApps = await restoreApps(_prev);
         console.error('[vd] 自动恢复 App: ' + JSON.stringify(_restoredApps));
+        _lastScreenPkgs = [];   // 恢复过了就清，避免下次重复拉
       } catch (e) {
         console.error('[vd] 自动恢复失败: ' + (e?.message || e));
       }
@@ -1444,6 +1480,10 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
 
   return {
     ok: true,
+      /* **把恢复结果带出去**（2026-12-04 加）：tools.start() 要用它决定
+       * 要不要再自动投一个 App —— 已经恢复了就别再投，否则会把恢复的盖住。
+       */
+      restoredApps: _restoredApps,
     displayId: state.displayId,
     sfId: state.sfId,
     canHost,
@@ -1671,6 +1711,13 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
   state.child = null;
   state.displayId = null; state.sfId = null; state.scid = null; state.port = null;
   resetShotBasis();             // **8 个字段一次清全**（原来只清 3 个，region 会漏）
+  /* **不清空，挪到模块级变量里等重建时用**（2026-12-04 修）。
+   * 原来这里是 `state.launchedPkgs = []` —— 那等于关屏就把恢复清单删了。
+   */
+  if (state.launchedPkgs && state.launchedPkgs.length) {
+    _lastScreenPkgs = [...state.launchedPkgs];
+    console.error('[vd] 记住关屏前的 App: ' + JSON.stringify(_lastScreenPkgs));
+  }
   state.launchedPkgs = [];
   /* 屏都销毁了，下一块屏是全新的会话，L3 警告应该重新算。 */
   try { clearL3Warned(); } catch { /* 不影响销毁 */ }
