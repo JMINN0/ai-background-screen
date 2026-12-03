@@ -417,7 +417,18 @@ export function stats(st) {
      */
     /* total 在 H.265 路径下是估算的（裸流没有包数组），
      * 用它算 anchor 会错位 —— 所以 H.265 走时间戳换算，见下面 anchor 那段。 */
-    const total = isRawH265 ? Math.max(1, Math.round((fpsNow || 20) * ((o.srcMs || 4000) / 1000)))
+    /* **total 直接用实测帧数**（2026-12-03 修，实测掉格的最后一环）。
+     *
+     * 原来用 `fps × 秒数` 反推：真实 31 帧、fps=round(31/4)=8 → total=32，
+     * 而一旦真实帧数和 fps 的取整不一致，total 就会偏大，
+     * 于是最高几个采样点落到不存在的帧上 —— select 只匹配到一部分，
+     * 9 格里就少一格（实测稳定少最后 1-2 格）。
+     *
+     * 现在：探到多少帧就用多少帧，误差归零。
+     */
+    const total = isRawH265
+      ? (_realFrames > 0 ? _realFrames
+        : Math.max(1, Math.round((fpsNow || 20) * ((o.srcMs || 4000) / 1000))))
       : st.packets.length;
 
     /* ═══ 标注系统（2026-12-01 加）══════════════════════════
@@ -433,7 +444,7 @@ export function stats(st) {
      * 4. ffmpeg 没有 drawline，滑动轨迹用小方块连成虚线
      */
     const act = o.action || null;
-    const M = Number(o.atFrame) || 0;          // 点击时刻的帧号
+    let M = Number(o.atFrame) || 0;            // 点击时刻的帧号（下面会同步成 anchor）
     /* **anchor 优先用「距现在的毫秒数」换算**（2026-12-03 修）。
      *
      * 踩的坑：新架构下 `atFrame` 是 DisplayHost 编码器的全局帧计数
@@ -458,6 +469,17 @@ export function stats(st) {
     } else {
       anchor = Math.max(0, Math.min(total - 1, M || Math.round(total * 0.7)));
     }
+
+    /* **M 必须跟着 anchor 走**（2026-12-03 修，实测 9 格全标 AFTER）。
+     *
+     * 阶段标签（BEFORE/NOW/AFTER）和时间标签都用 M 算，
+     * 但取帧用的是 anchor。H.265 路径下 atFrame 是 DisplayHost 的
+     * 全局编码帧数（或 0），和这里的窗口帧号完全不是一个体系 ——
+     * 于是标签判断的「点击在哪一帧」是错的，9 格全落到 AFTER。
+     *
+     * 现在统一用 anchor：取帧位置和标签位置必须是同一个数。
+     */
+    M = anchor;
     const FONT = '/system/fonts/NotoSansCJK-Regular.ttc';
     /* **字号要够大**：138 宽的格子里，11px 太小吃力。
      * 实测 cellW/7 在 138 宽下是 20px，能看清。 */
@@ -709,17 +731,43 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
      * 越界自动夹紧到 [0, total-1]，不会出现黑格。
      * （子代理实测：索引越界会让后半截变纯黑，灰度均值 0。）
      */
-    const before = Math.max(1, Math.round(o.beforeFrames || Math.round(fpsNow * 0.5)));
-    const after = Math.max(1, Math.round(o.afterFrames || Math.round(fpsNow * 0.8)));
-    const picks = [];
-    for (let i = 0; i < n; i += 1) {
-      const t = n === 1 ? 0 : i / (n - 1);          // 0..1
-      const off = t <= 0.5
-        ? -Math.round(before * (1 - t * 2))          // 前半段：-before → 0
-        : Math.round(after * ((t - 0.5) * 2));       // 后半段：0 → +after
-      const idx = Math.max(0, Math.min(total - 1, anchor + off));
-      picks.push(idx);
+    let before = Math.max(1, Math.round(o.beforeFrames || Math.round(fpsNow * 0.5)));
+    let after = Math.max(1, Math.round(o.afterFrames || Math.round(fpsNow * 0.8)));
+
+    /* **窗口太窄会把格子吃掉**（2026-12-03 修，实测 9 格只出 6 格）。
+     *
+     * 原来 before/after 只按 fps 算。屏幕静止时编码器只有 4fps，
+     * 于是 before=2、after=3 —— 9 个采样点只能落在 -2..+3 这 6 个帧号上，
+     * `select=eq(n,9)+eq(n,9)+eq(n,10)...` 里重复的不会多出一帧，
+     * 最后只剩 6 格，剩下 3 格是黑的。
+     *
+     * 修法：**先保证窗口里至少有 n 个不同帧号**（9 格要跨 8 帧），
+     * 不够就向两侧扩；再用真实 total 夹紧，不越界。
+     */
+    const needSpan = Math.max(1, n - 1);
+    if (before + after < needSpan) {
+      const extra = needSpan - (before + after);
+      before += Math.ceil(extra / 2);
+      after += Math.floor(extra / 2);
     }
+    before = Math.min(before, Math.max(0, anchor));
+    after = Math.min(after, Math.max(0, total - 1 - anchor));
+
+    const picks = [];
+    {
+      const lo = anchor - before;
+      const hi = anchor + after;
+      const span = Math.max(0, hi - lo);
+      for (let i = 0; i < n; i += 1) {
+        /* 等距取点：span >= n-1 时步长 >= 1，取出来天然不重复 */
+        const idx = n === 1 ? anchor : Math.round(lo + (span * i) / (n - 1));
+        picks.push(Math.max(0, Math.min(total - 1, idx)));
+      }
+    }
+    /* 诊断：这三行能直接看出「为什么格子少了」是窗口问题还是越界问题 */
+    console.error('[burst-PICK] total=' + total + ' anchor=' + anchor
+      + ' before=' + before + ' after=' + after
+      + ' picks=' + picks.join(','));
     /* select 表达式：所有帧号都写进 eq()，命中就留 */
     const selExpr = picks.map((k) => `eq(n\\,${k})`).join('+');
 
