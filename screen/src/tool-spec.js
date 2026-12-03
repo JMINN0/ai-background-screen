@@ -209,7 +209,14 @@ export function inputSpec() {
       '- kind:"key"：发按键，如 KEYCODE_BACK / KEYCODE_ENTER。',
     ].join('\n'),
     parameters: {
-      kind: { type: 'string', required: true, description: 'tap | swipe | hold | text | key | paste。hold = 按住不动（游戏摇杆/长按/挖方块），60Hz 连续 MOVE，实测可用。multitouch = 双指（一根按住 + 另一根滑动），实测可用 —— 游戏边走路边转视角、双指缩放。参数用 p1/p2/p2To。' },
+      kind: { type: 'string', required: true, description:
+        'tap | swipe | hold | text | key | paste | pinch | multitouch。'
+        + '\n· hold = 按住不动（游戏摇杆/长按/挖方块），60Hz 连续 MOVE'
+        + '\n· **pinch = 双指缩放**。网页/图片/地图要放大缩小就用它，'
+        + '配 direction:"in"/"out" + scale + nx/ny（中心点）。'
+        + '比手工拼 p1/p2 可靠得多 —— 缩放要求两指**对称反向**移动，手算容易错。'
+        + '\n· multitouch = 通用双指（一根按住 + 另一根滑动），游戏边走边转视角用。参数 p1/p2/p2To。'
+      },
       /* **声明这次操作的意图，用来对照 App 的 forbid 列表。**
        *
        * 2026-11-28 对抗审查指出：按等级拦会拦错对象 ——
@@ -223,6 +230,8 @@ export function inputSpec() {
       p1: { type: 'object', additionalProperties: false, properties: { nx: { type: 'number', description: '第一指 x 0-1' }, ny: { type: 'number', description: '第一指 y 0-1' } }, description: 'multitouch：第一指位置（通常是摇杆，按住不动）' },
       p2: { type: 'object', additionalProperties: false, properties: { nx: { type: 'number' }, ny: { type: 'number' } }, description: 'multitouch：第二指起点（通常是视角滑动起点）' },
       p2To: { type: 'object', additionalProperties: false, properties: { nx: { type: 'number' }, ny: { type: 'number' } }, description: 'multitouch：第二指终点。省略则第二指不动' },
+      direction: { type: 'string', description: 'pinch 用："in"（两指靠拢=缩小，一屏看到更多内容，默认）或 "out"（分开=放大）。' },
+      scale: { type: 'number', description: 'pinch 用：缩放倍数，默认 1.6，范围 1.1-4。' },
       jitter: {
         type: ['integer', 'string'],
         description: '点击位置抖动幅度（防风控用）。tap/swipe 默认 "medium"（±3%），hold 默认 2 逻辑像素。'

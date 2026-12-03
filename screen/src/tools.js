@@ -1210,8 +1210,18 @@ export async function input(args) {
   // **multitouch 已通过实测**（2026-11-19 晚）。关键是「不要自己编码 index」——
   // 反编译 scrcpy 的 classes.dex 发现它自己算 index 并 OR 上 5/6，
   // 我们只要发基础 action(0/1/2)。修正后 Inconsistent=0、Dropping=0。
-  if (!['tap', 'swipe', 'hold', 'multitouch', 'text', 'key', 'paste'].includes(kind)) {
-    return { text: 'kind 只能是 tap / swipe / hold / multitouch / text / key / paste。hold 是按住不动（游戏摇杆/长按/挖方块）。' + _riskWarn };
+  /* **白名单必须和 vd.input 支持的分支一致**（2026-12-03 补 pinch）。
+   * 这里漏一个 kind 的后果是：模型传了也被拒，功能等于不存在 ——
+   * 比"没实现"更糟，因为文档里写着能用。
+   */
+  const KINDS = ['tap', 'swipe', 'hold', 'multitouch', 'pinch', 'text', 'key', 'paste'];
+  if (!KINDS.includes(kind)) {
+    return {
+      text: 'kind 只能是 ' + KINDS.join(' / ') + '。'
+        + 'hold 是按住不动（游戏摇杆/长按/挖方块）；'
+        + 'pinch 是双指缩放（direction:"in" 缩小 / "out" 放大 + scale）。'
+        + _riskWarn,
+    };
   }
   const r = await vd.input(kind, args || {});
 

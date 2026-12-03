@@ -4185,6 +4185,72 @@ export async function input(kind, a = {}) {
         } catch { /* ignore */ }
       }
     return withL3({ ok: sentH > 0, displayId: d, out: `hold ${sentH} 帧（${h.bufs.length - 2} 个 MOVE @60Hz, ${h.totalMs}ms）`, changed: null });
+  } else if (kind === 'pinch') {
+    /* ═══ 双指缩放（2026-12-03 加，用户要求）═══
+     *
+     * 用户原话：「你直接双指操作把浏览器缩小不就行了」
+     *
+     * 为什么单独做一个 kind：手工拼 p1/p2/p2To 要算四个坐标，
+     * 双指还必须**对称地反向移动**才有缩放效果 —— AI 很容易算错。
+     * 这里只收「方向 + 倍数 + 中心点」，内部算好两指的起止位置。
+     *
+     * 方向：
+     *   in  = 两指靠拢 = 缩小（网页/图片变小，一屏看到更多内容）
+     *   out = 两指分开 = 放大
+     *
+     * 与 multitouch 共用一个底层 builder：p1 用 driftX 平移，
+     * p2 用 p2To 平移到终点，两指同时 MOVE。
+     */
+    const ctl0 = sendControlRaw();
+    if (ctl0 === null) {
+      return withL3({
+        ok: false,
+        hint: 'pinch 需要 scrcpy 控制通道（adb input 不支持多点触控）。'
+          + '先 vdisplay_start 让编码器起来再试。',
+      });
+    }
+
+    const dir = String(a.direction || a.pinch || 'in').toLowerCase() === 'out' ? 'out' : 'in';
+    const scale = Math.max(1.1, Math.min(4, Number(a.scale) || 1.6));
+    const cx = (a.nx != null ? Number(a.nx) : 0.5) * (Number(state.width) || 720);
+    const cy = (a.ny != null ? Number(a.ny) : 0.5) * (Number(state.height) || 1592);
+    /* 起始半间距取短边的 18%：太小系统不认，太大会碰到屏边 */
+    const half0 = Math.min(Number(state.width) || 720, Number(state.height) || 1592) * 0.18;
+    const halfFar = half0 * scale;
+    /* in：从 halfFar 收到 half0；out：从 half0 撑到 halfFar */
+    const startHalf = dir === 'out' ? half0 : halfFar;
+    const endHalf = dir === 'out' ? halfFar : half0;
+
+    const p1Start = { x: cx - startHalf, y: cy };
+    const p1End = { x: cx - endHalf, y: cy };
+    const p2Start = { x: cx + startHalf, y: cy };
+    const p2End = { x: cx + endHalf, y: cy };
+
+    const injP = await import('./inject.js');
+    const mtP = injP.buildMultiTouch({
+      p1: p1Start,
+      p2: p2Start,
+      p2To: p2End,
+      /* p1 没有「终点」参数，用 drift 表达位移 */
+      p1DriftX: p1End.x - p1Start.x,
+      p1DriftY: p1End.y - p1Start.y,
+      screenW: Number(state.width) || 720,
+      screenH: Number(state.height) || 1592,
+      ms: Number(a.ms) || 420,
+      releaseP1: true,
+    });
+
+    let sentP = 0;
+    for (let k = 0; k < mtP.bufs.length; k += 1) {
+      if (!sendControl(mtP.bufs[k])) break;
+      sentP += 1;
+      if (k < mtP.delays.length) await sleep(mtP.delays[k]);
+    }
+    return withL3({
+      ok: sentP > 0,
+      displayId: d,
+      out: `pinch ${dir}（${scale}x）${sentP} 帧，中心 (${Math.round(cx)},${Math.round(cy)})`,
+    });
   } else if (kind === 'multitouch') {
     /*
      * 双指手势：一根手指按住不动（摇杆），另一根滑动（转视角）。
