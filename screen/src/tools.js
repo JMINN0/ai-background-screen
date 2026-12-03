@@ -1284,8 +1284,24 @@ export async function input(args) {
 
   const r = await vd.input(kind, args || {});
 
-  // shotAfter：动作后顺手截一张，省掉「再调一次 vdisplay_shot」的整轮模型往返。
-  // 实测一轮往返 6–9 秒，占"点一下看结果"总耗时的绝大部分。
+  /* **记下这次动作**（2026-12-01 加；2026-12-03 移到连拍之前）。
+   * vdisplay_burst / 自动连拍要用它画落点十字、写标签、定位「操作时刻」。
+   * 必须在这里记 —— 放到后面的话，连拍拿到的是上一次动作的位置和时间。
+   */
+  _lastAction = {
+    kind,
+    nx: args?.nx, ny: args?.ny,
+    nx1: args?.nx1, ny1: args?.ny1,
+    nx2: args?.nx2, ny2: args?.ny2,
+    label: kind === 'tap' ? '点击' : (kind === 'swipe' ? '滑动' : kind),
+  };
+  _lastActionAt = r.frameAt || 0;
+  /* **同时记下时间戳**（2026-12-03 加）。
+   * 新架构的 frameAt 是 DisplayHost 的全局帧计数，和 burst 窗口的帧号
+   * 不是一个体系 —— 必须用时间戳换算才准。
+   */
+  _lastActionAtMs = Date.now();
+
   let shotInfo = '';
     /* **默认就截图**（2026-12-01 改）：`changed` 只说明变了，
      * 说明不了「变对了还是点错了」—— 唯一能给判断依据的是画面本身。
@@ -1294,19 +1310,35 @@ export async function input(args) {
      */
     const _wantShot = args?.shotAfter !== false;   // 默认 true
     if (r.ok !== false && _wantShot) {
-    /* **418 是 token 甜点**（2026-12-01 实测）：
-     * 42px 网格下 418 宽 = 10x22 格 = 220 token；
-     * 540 宽 = 13x29 格 = 377 token（多 71%）。
-     * 实测 418 宽文字仍可读（设置页的「智能网络加速」能认出来），
-     * 再小到 100 宽就只认得标题了。
+    /* **改用 9 格连拍**（2026-12-03 改）。
+     *
+     * 单张截图只有「现在」，看不出「点之前 → 点之后」；burstCapture 一次给 3x3=9 格，
+     * 覆盖最近几秒，每格带相对操作时刻的毫秒数、阶段标签和落点十字 —— 判断点对没点对更直接。
+     *
+     * 代价：它内部先等 700ms 让点击后的帧进入缓冲，再解码 9 帧（约 350ms），比单张截图慢。
+     * 连拍失败（解码器起不来 / 没有视频流 / 抓帧失败）就退回单张截图 —— 这一步不能什么都不返回。
      */
-    const shot = await vd.shot('/tmp', { width: Number(args?.width) || 418 });
-    if (shot.ok) {
-      shotInfo = shot.unchanged
-        ? `\n画面：${shot.path}（和上次一样，可直接复用）`
-        : `\n画面：${shot.path}（${shot.width}x${shot.height}）`
-          + `\n  **这就是现在屏上的样子** —— 看一眼就知道点对没点对。`
-          + `\n  用 read_image 打开。点错了就换个坐标或换个目标重试。`
+    const burst = await burstCapture({});
+    if (burst.ok) {
+      shotInfo = `\n画面（9 格连拍）：${burst.path}`
+        + `\n  ${burst.cells} 格，画布 ${burst.canvasW}x${burst.canvasH}，`
+        + `覆盖最近约 ${(Number(burst.spanMs || 0) / 1000).toFixed(1)} 秒（${burst.fps} fps）`
+        + `\n  每格左上角 = 相对操作时刻的毫秒数（负数是操作前）；右上角 = 阶段；格边蓝=前 黄=中 绿=后。`
+        + `\n  **这就是现在屏上的样子** —— 看一眼就知道点对没点对。用 read_image 打开；点错了就换坐标或换目标重试。`;
+    } else {
+      /* **连拍不可用时必须退回单张**（2026-12-03）。
+       * 418 是 token 甜点：42px 网格下 418 宽 = 10x22 格 = 220 token；
+       * 540 宽 = 13x29 格 = 377 token（多 71%）。实测 418 宽文字仍可读。
+       */
+      const shot = await vd.shot('/tmp', { width: Number(args?.width) || 418 });
+      if (shot.ok) {
+        shotInfo = shot.unchanged
+          ? `\n画面：${shot.path}（和上次一样，可直接复用）`
+          : `\n画面：${shot.path}（${shot.width}x${shot.height}）`
+            + `\n  **这就是现在屏上的样子** —— 看一眼就知道点对没点对。`
+            + `\n  用 read_image 打开。点错了就换个坐标或换个目标重试。`;
+        shotInfo += `\n  （连拍不可用，已退回单张：${String(burst.hint || burst.text || '未知原因').split('\n')[0].slice(0, 80)}）`;
+      }
     }
   }
 
@@ -1454,23 +1486,6 @@ export async function input(args) {
       return "\n[" + parts.join(" · ") + "]";
     } catch { return ""; }
   })();
-  /* **记下这次动作**（2026-12-01 加）：
-   * vdisplay_burst 会用它画轨迹、写标签，AI 不用重复传参。
-   */
-  _lastAction = {
-    kind,
-    nx: args?.nx, ny: args?.ny,
-    nx1: args?.nx1, ny1: args?.ny1,
-    nx2: args?.nx2, ny2: args?.ny2,
-    label: kind === 'tap' ? '点击' : (kind === 'swipe' ? '滑动' : kind),
-  };
-  _lastActionAt = r.frameAt || 0;
-  /* **同时记下时间戳**（2026-12-03 加）。
-   * 新架构的 frameAt 是 DisplayHost 的全局帧计数，和 burst 窗口的帧号
-   * 不是一个体系 —— 必须用时间戳换算才准。
-   */
-  _lastActionAtMs = Date.now();
-
   /* **`then`：点完直接等结果，省掉一轮模型往返**（2026-12-01 加）。
    *
    * 用户和子代理都指出：点一下 → 等 AI 想 → 再调 wait_for，
