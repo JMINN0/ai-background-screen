@@ -316,6 +316,20 @@ async function _start(args) {
       }
         parts.push(unm ? ('创建完成并自检通过 ✅（但有 ' + unm + ' 项没量到，见 ⚠️）')
                        : '创建完成并自检通过 ✅');
+        /* **明令禁止绕开工具自己敲 adb**（2026-12-03 加，子代理实测踩到）。
+         *
+         * 现场：子代理建屏成功后，用 `adb shell input -d <id> tap x y` 按键，
+         * 把截图里的像素坐标（图 418 宽）当成设备坐标（屏 720 宽）——
+         * 差 1.72 倍，于是「点 8 出来 7」「点 0 出来 00」，
+         * 它花了十几分钟排查，最后判定"工具坏了"，任务失败。
+         *
+         * 工具本身没问题：vdisplay_input 会自己按上次截图的宽度换算。
+         * 只要它用工具，就不会错。所以这句必须出现在建屏成功的输出里，
+         * 因为这是每个 agent 都会读到的第一段话。
+         */
+        parts.push('操作这块屏请用 vdisplay_input / vdisplay_shot / vdisplay_text；'
+          + '**不要用 `adb shell input -d` 自己敲** —— 它按设备像素，'
+          + '和截图宽度不是一个体系，坐标会偏（猜错倍率就整块点歪）。');
       } else {
         parts.push('⚠️ 自检没全过（已自动修复一次仍未通过，标 ❌ 的项需要人工看）');
       }
@@ -1510,7 +1524,23 @@ export async function shot(args) {
     const lines = [`虚拟屏截图：${r.path}（displayId=${r.displayId}，屏 ${r.width}x${r.height}）`];
     if (r.unchanged) lines.push('画面和上次完全一样，可以直接复用这张，不用再看一次。');
     else lines.push('用 read_image 打开它就能看到界面。');
-    lines.push('点坐标时可以用 nx/ny（0..1 归一化）代替 x/y，不用自己算像素。');
+    /* **必须说清「图被缩放过」**（2026-12-03 加，实测踩到）。
+     *
+     * 现场：子代理用 adb shell input -d 直接注入，把这张图里的像素坐标
+     * 当成了设备坐标 —— 图 418 宽、设备 720 宽，差 1.72 倍，
+     * 于是「点 8 出来 7」「点 0 出来 00」，它一直以为是工具坏了。
+     *
+     * 一句话就能防住：图宽和设备宽不一样，x/y 用设备像素。
+     */
+    const _shotW = Number(r.imageWidth) || 0;
+    if (_shotW && Number(r.width) && _shotW !== Number(r.width)) {
+      const _ratio = (Number(r.width) / _shotW).toFixed(2);
+      lines.push(`⚠️ **这张图 ${_shotW}px 宽，设备是 ${r.width}px 宽（差 ${_ratio} 倍）。**`
+        + `x/y 一律按**设备像素**给，把图里的像素直接当 x/y 会偏 ${_ratio} 倍。`
+        + '最稳的写法是用 nx/ny（0..1），不用自己算像素。');
+    } else {
+      lines.push('点坐标时可以用 nx/ny（0..1 归一化）代替 x/y，不用自己算像素。');
+    }
     // **裁剪后 nx/ny 的基准变了**：ny 按整屏算会落到壳里，偏一个裁剪量。
     // 对抗审查指出的第 4 条 —— 这里必须说清楚，否则模型照着推荐用 nx/ny 就会点歪。
     if (cropPx > 0) {
