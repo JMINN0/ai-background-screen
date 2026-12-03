@@ -1,0 +1,173 @@
+# 交接文件
+
+> 写给下一个接手的 AI（或者未来的我）。会话历史不可靠，这份文件和 git 才算数。
+> 最后更新：2026-12-04 02:00（+08:00）
+
+---
+
+## 一句话状态
+
+虚拟屏主链路全部跑通并实测过；**「关屏 → 重建 → App 拉回」这条还没端到端验证过**，是当前最需要测的。
+
+```
+git   c69ca73（已推送 origin/main）
+npm   ai-background-screen@0.7.0（已发布）
+设备  干净：0 虚拟屏 / 0 残留进程 / 0 daemon
+```
+
+---
+
+## 五分钟上手
+
+```bash
+cd /root/workspace/offscreen-android/screen
+
+# 1. 起 daemon
+nohup node bin/vdisplayd.mjs > /tmp/vd.log 2>&1 &
+sleep 12
+P=$(python3 -c "import json;print(json.load(open('/root/.dsh/plugin-screen/cli-daemon.json'))['port'])")
+
+# 2. 建屏 + 投 App
+curl -s --noproxy '*' -m 240 -X POST "http://127.0.0.1:$P/cmd" \
+  -H 'content-type: application/json' -H 'x-client-id: me' \
+  -d '{"action":"start","args":{"pkg":"com.android.calculator2"}}'
+
+# 3. 点一下（会自动返回 9 格连拍）
+curl -s --noproxy '*' -m 85 -X POST "http://127.0.0.1:$P/cmd" \
+  -H 'content-type: application/json' -H 'x-client-id: me' \
+  -d '{"action":"runTool","args":{"tool":"vdisplay_input","args":{"kind":"tap","nx":0.385,"ny":0.556,"intent":"read"}}}'
+```
+
+**MCP 工具名**：`vdisplay_start` / `vdisplay_input` / `vdisplay_shot` / `vdisplay_text` /
+`vdisplay_burst` / `vdisplay_launch` / `vdisplay_stop` / `vdisplay_status`
+
+---
+
+## 绝对不许做的事
+
+```
+❌ am start 不带 --display          → 开到用户主屏上
+❌ input 不带 -d                    → 打到用户主屏上
+❌ adb shell input -d 手动敲坐标      → 坐标系不同，必偏（两次踩到，见下面「坑」）
+❌ 改任何系统设置（亮度/音量/熄屏/WiFi）→ 子代理改过，用户很生气
+❌ vd.destroy_content=false         → 会把 App 搬到用户主屏
+```
+
+---
+
+## 已完成 + 怎么验证
+
+| 功能 | 状态 | 验证方式 |
+|---|---|---|
+| 建屏（DisplayHost 自建，不依赖 scrcpy） | ✅ 实测 | `vdisplay_start` 输出「虚拟屏存在 state=ON」 |
+| 六项自检 | ✅ 实测 | 建屏输出末尾「创建完成并自检通过」 |
+| 悬浮窗浮起 | ✅ 实测 | 自检里「悬浮窗可见」+ 用户屏幕上能看到小窗 |
+| 截图 / OCR | ✅ 实测 | `vdisplay_shot` / `vdisplay_text` |
+| 点击 / 滑动 / 双指缩放 | ✅ 实测 | `vdisplay_input` kind=tap/swipe/pinch |
+| **每次操作自动返回 9 格连拍** | ✅ 实测 | tap 后输出「画面（9 格连拍）：/tmp/vd-burst-*.jpg」 |
+| 水滴圆环点击标记 | ✅ 实测 | 拼图里每格落点有青色三层圆环 |
+| 滑动轨迹标注 | ✅ 实测 | 起点青环 → 点阵虚线 → 终点红箭头 |
+| 并发锁（两会话抢同一块屏） | ✅ 实测 | 第二个会话写操作返回 409 `E_SCREEN_BUSY` |
+| 坐标抖动防风控 | ✅ 实测 | 同坐标连点 5 次全中，每次有偏移 |
+| 跨会话接屏 | ✅ 实测过 | 新 daemon 能接管旧屏，不重建 |
+| 屏 state OFF 自动重试 | ⚠️ 代码在 | 逻辑已加，只测到部分分支 |
+
+---
+
+## 未完成 / 需要验证
+
+### ① 「关屏 → 重建 → App 拉回」端到端没测过 ← 优先
+
+代码在（`vd.js:1437` 建屏时自动调 `restoreApps`，`launchedPkgs` 有落盘 294/336 行），
+但**没跑过完整一轮**。要验证的是：
+
+```
+建屏投 App → 把 App 移到后台 → vdisplay_stop 关屏
+→ vdisplay_start 重建 → App 是否自动回到新屏上、进程是否还是同一个 PID
+```
+
+### ② 悬浮窗在重建屏之后会不会自己回来
+没测。可能需要在建屏后重新调 streamStart。
+
+### ③ DisplayHost 没有看门狗
+daemon 有 watchdog（`bin/watchdog.mjs`），但**DisplayHost 进程死了没人管**。
+它是屏的持有者，死了屏就没了（实测过：kill DisplayHost → 屏消失）。
+
+### ④ framesrv 还在用 ImageReader 镜像
+能工作，但是双份开销（DisplayHost 编码一次 + framesrv 再镜像一次）。
+理想是 framesrv 直接吃 `/stream.h265` 解码。
+
+---
+
+## 已知做不到（不是 bug，是限制）
+
+| 限制 | 原因 |
+|---|---|
+| 3D 游戏在虚拟屏全黑 | 虚拟屏无硬件合成层，UE4/Unity 起不来（历史实测） |
+| FLAG_SECURE 的 App 截不到 | 系统保护，无 root 绕不过 |
+| OCR 认不出 ÷ × − . = | 实测 20 个键只认出 15 个，**所以已改为视觉优先**，别再用 OCR 找按钮 |
+| 输入法不能在虚拟屏上用 | 会抢用户键盘，用户明确禁止。中文走剪贴板 + KEYCODE_PASTE |
+| 多指手势的压力/MOVE 事件 | `adb input` 造不出来，只有 scrcpy 控制通道能做 |
+
+---
+
+## 踩过的坑（会重演的，别重复踩）
+
+### 坑 1：坐标体系（踩了两次，两个子代理都栽在这）
+
+```
+截图 418 宽，设备 720 宽，差 1.72 倍
+把图里的像素当 x/y 传 → 点 8 出 7、点 1 出 4
+```
+**正确做法**：用 `nx/ny`（0..1 归一化），或者 x/y 按**设备像素**给。
+`vdisplay_start` 输出第一行和截图输出里都有这句提醒。
+
+### 坑 2：`catch {}` 吞掉 ReferenceError
+
+改代码时变量作用域写错（TDZ），错误被 catch 静默吞掉，
+表现是「代码看着对但从来没执行」。这个项目因为这类问题踩过 4 次。
+
+### 坑 3：变量必须在模块作用域
+
+跨调用要保持的状态（`_lastAction`、`opHolder`、`mutexTail`）放函数里就没用了。
+
+### 坑 4：杀死 DisplayHost = 屏消失
+
+屏是 DisplayHost 进程持有的（VirtualDisplayAdapter 有 linkToDeath）。
+杀它屏就没了，App 进程还在但没屏了。
+
+### 坑 5：`pkill -f 'vdisplayd'` 会杀掉自己的 shell
+
+用 `ps -eo pid,args | awk '$2 ~ /node$/ && /bin\/vdisplayd/'`。
+
+---
+
+## 收尾清单（每次测试完必做）
+
+```bash
+T=127.0.0.1:5555
+# 杀 daemon
+ps -eo pid,args --no-headers | awk '$2 ~ /node$/ && /bin\/vdisplayd\.mjs/' | awk '{print $1}' | xargs -r kill -9
+# 杀设备进程
+for p in $(adb -s $T shell "ps -A -o PID,ARGS 2>/dev/null | grep -E 'displayhost|framesrv|scrcpy' | grep -v grep | awk '{print \$1}'" | tr -d '\r'); do
+  adb -s $T shell "kill -9 $p"
+done
+# 停悬浮窗
+adb -s $T shell "am force-stop com.dsh.overlay"
+# 清 forward 和状态文件
+adb -s $T forward --list | grep scrcpy | awk '{print $2}' | xargs -r -n1 adb -s $T forward --remove
+rm -f ~/.dsh/plugin-screen/*.json ~/.dsh/plugin-screen/*.lock
+```
+
+**然后核对用户设置没被改**：
+```bash
+adb -s $T shell "settings get system screen_brightness"      # 用户的是自动
+adb -s $T shell "settings get system screen_brightness_mode" # 应该是 1
+adb -s $T shell "settings get system screen_off_timeout"     # 600000 = 10 分钟
+```
+
+---
+
+## 下一个会话第一件事
+
+跑一遍「关屏 → 重建 → App 拉回」，把结果补进上面「未完成」那一节。
