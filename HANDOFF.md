@@ -7,7 +7,7 @@
 
 ## 一句话状态
 
-虚拟屏主链路全部跑通并实测过；**「关屏 → 重建 → App 拉回」这条还没端到端验证过**，是当前最需要测的。
+虚拟屏主链路全部跑通并实测过。**「关屏 → 重建 → App 拉回」2026-12-04 修好了并实测通过**（App 能回到前台，界面状态保不住 —— 平台限制）。
 
 ```
 git   c69ca73（已推送 origin/main）
@@ -76,14 +76,28 @@ curl -s --noproxy '*' -m 85 -X POST "http://127.0.0.1:$P/cmd" \
 
 ## 未完成 / 需要验证
 
-### ① 「关屏 → 重建 → App 拉回」端到端没测过 ← 优先
+### ① 「关屏 → 重建 → App 拉回」✅ 2026-12-04 修好并实测
 
-代码在（`vd.js:1437` 建屏时自动调 `restoreApps`，`launchedPkgs` 有落盘 294/336 行），
-但**没跑过完整一轮**。要验证的是：
+**修之前从来没生效过**，三个独立 bug 叠在一起：
+
+| bug | 位置 | 现象 |
+|---|---|---|
+| 关屏把恢复清单清空了 | `stop()` 里 `launchedPkgs = []` | 主动 stop→start 永远恢复不出东西 |
+| 调 launch 传了对象不是包名 | `restoreApps` 里 `launch({pkg,mode})` | `am start` 收到 `[object Object]`，静默失败 |
+| 恢复的 App 被自动投的占位 App 盖住 | `tools.start()` 自动挑一个 App 投 | 恢复了但在后面一层，看着像没恢复 |
+
+**实测结论**：`restored: ["com.android.calculator2"]`，新屏前台就是计算器，
+进程是同一个（pid 复用），但**界面状态（输入的数字）丢了**。
+
+**这是平台限制，不是 bug**：销毁 VirtualDisplay 会销毁它上面的 Task，
+Activity 被重建。App 自己要实现 `onSaveInstanceState` 才能带回状态，计算器没有。
+
+### ①-b 所以「数据不丢」到什么程度
 
 ```
-建屏投 App → 把 App 移到后台 → vdisplay_stop 关屏
-→ vdisplay_start 重建 → App 是否自动回到新屏上、进程是否还是同一个 PID
+✅ 不丢    ：只要不调 vdisplay_stop、DisplayHost 不死 —— 屏和界面一直都在
+             （架构已经保证：屏归 DisplayHost，杀 scrcpy 不影响）
+❌ 会丢    ：主动 stop 再 start，或 DisplayHost 进程死掉 → 界面状态丢，App 能拉回
 ```
 
 ### ② 悬浮窗在重建屏之后会不会自己回来
@@ -136,6 +150,17 @@ daemon 有 watchdog（`bin/watchdog.mjs`），但**DisplayHost 进程死了没�
 屏是 DisplayHost 进程持有的（VirtualDisplayAdapter 有 linkToDeath）。
 杀它屏就没了，App 进程还在但没屏了。
 
+### 坑 6：虚拟屏上按 HOME 键不管用
+
+实测（子代理 2026-12-04）：`input -d <id> keyevent KEYCODE_HOME` 不会把
+虚拟屏上的 App 切到后台 —— HOME 是系统级的，会打到主屏。
+要把虚拟屏上的 App 移后台，得往那块屏投一个桌面（launcher）或者投另一个 App。
+
+### 坑 7：`changed=false` 会误报
+
+刚投上去的 App「从空到有字」这种变化，dHash 抓不到 → 工具说「没测到画面变化」，
+但实际生效了。**不要因为这条提示重复点**，截图确认。
+
 ### 坑 5：`pkill -f 'vdisplayd'` 会杀掉自己的 shell
 
 用 `ps -eo pid,args | awk '$2 ~ /node$/ && /bin\/vdisplayd/'`。
@@ -170,4 +195,6 @@ adb -s $T shell "settings get system screen_off_timeout"     # 600000 = 10 分�
 
 ## 下一个会话第一件事
 
-跑一遍「关屏 → 重建 → App 拉回」，把结果补进上面「未完成」那一节。
+1. 跑一遍全流程回归（建屏 → 投 App → 点击 → 关屏 → 重建），确认没退化
+2. 考虑给 DisplayHost 加看门狗（它死了屏就没了，现在没人管）
+3. framesrv 还是 ImageReader 镜像，有双份开销，可以改成吃 `/stream.h265`
