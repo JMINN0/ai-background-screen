@@ -105,6 +105,7 @@ function loadPool() {
           ctx.sfId = r.sfId || null;
           ctx.dpi = r.dpi || 320;
         }
+        if (ctx) ctx.screenId = r.screenId;   // 从盘恢复的屏也要有自己的槽位
         screens.set(r.screenId, {
           screenId: r.screenId,
           displayId: r.displayId || null,
@@ -228,7 +229,14 @@ globalThis.__vdOnOp = ({ displayId } = {}) => {
  */
 export async function create(o = {}) {
   // 切换到一个全新的空上下文来建屏，建完再把它存进池
+  /* **身份要先定，再 setActive**（2026-12-04）：setActive 会按 ctx 的 key 从状态文件
+   * 读回状态；先切过去、后设 screenId 的话，新屏会误读 'default' 槽位
+   *（那是独立屏的 displayId），直接继承别人的屏。 */
+  const screenId = `sd-${nextId}`;
+  nextId += 1;
+  nextDpiOffset += 1;
   const ctx = vd.newContext();
+  ctx.screenId = screenId;
   vd.setActive(ctx);
 
   const dpi = BASE_DPI + nextDpiOffset;
@@ -246,9 +254,6 @@ export async function create(o = {}) {
   }
 
   // 建屏过程中 dpi 可能被系统重算，以实际生效的为准
-  const screenId = `sd-${nextId}`;
-  nextId += 1;
-  nextDpiOffset += 1;
 
   screens.set(screenId, {
     screenId,

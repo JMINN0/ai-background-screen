@@ -278,7 +278,7 @@ const VD_STATE_FILE = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plu
 /* **墓碑单独一个文件**（2026-12-04 复核）：它原来放在 vdisplay.json 里，
  * 任何进程的一次普通落盘都会把它写成 0 抹掉，正好破坏它要防的那个场景。 */
 const VD_STOPPING_FILE = join(dirname(VD_STATE_FILE), 'stopping.json');
-let _vdRestored = false;
+/* 每块屏各自记录「我从盘上读过没有」（原来是全局一个，多屏时互相挡）。 */
 
 /* **上一块屏上有过哪些 App**（2026-12-04 加，实测发现恢复功能从来不生效）。
  *
@@ -298,11 +298,29 @@ let _vdRestored = false;
  * 池里 A 屏关掉后的清单会被 B 屏拿去恢复）。字段定义在 makeState 里。 */
 let _baseNeedsRecovery = null;   // needsRecovery 的加载基线（单个字段，跟活动上下文走）
 
-function loadPersistedState() {
-  if (_vdRestored) return;
-  _vdRestored = true;
+/**
+ * 读状态文档，统一成 `{ version: 2, screens: { [key]: snapshot } }`。
+ *
+ * 旧格式是平铺的一份快照，读到时迁成 `screens.default`，不丢数据。
+ * 所有读写都经过这里，格式只有一个出口。
+ */
+function readStateDoc() {
   try {
     const j = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
+    if (j && j.screens && typeof j.screens === 'object') return { version: 2, screens: j.screens };
+    if (j && typeof j === 'object') return { version: 2, screens: { default: j } };  // 旧格式迁移
+  } catch { /* 没有或读坏了 */ }
+  return { version: 2, screens: {} };
+}
+
+/** 这块屏在状态文件里的键。 */
+function screenKey() { return state.screenId || 'default'; }
+
+function loadPersistedState() {
+  if (state._stateLoaded) return;
+  state._stateLoaded = true;
+  try {
+    const j = readStateDoc().screens[screenKey()];
     /* **恢复相关的字段要在 displayId 判断之外读**（2026-12-04）：
      * 屏意外丢失时文件里 displayId 是空的，但恢复清单和 needsRecovery 正是
      * 这时候才最需要。放在 if (j.displayId) 里面等于永远读不到。 */
@@ -313,7 +331,7 @@ function loadPersistedState() {
       }
       state.needsRecovery = Boolean(j.needsRecovery);
       state.needsRecoveryAt = j.needsRecoveryAt || 0;
-      _baseNeedsRecovery = state.needsRecovery;
+      state.needsRecoveryBase = state.needsRecovery;
       state.lastScreenPkgsBase = JSON.stringify(state.lastScreenPkgs);
     }
     if (j && j.displayId) {
@@ -396,38 +414,33 @@ function savePersistedState() {
 function savePersistedStateUnlocked() {
   try {
     mkdirSync(dirname(VD_STATE_FILE), { recursive: true });
-    /* **先跟盘上合并，再写**（2026-12-04 P0）。
-     * 没有锁，所以用「每字段时间戳」做 last-write-wins：
-     * 我这个进程内存旧，就不会盖掉别人刚写的值。 */
-    try {
-      const disk = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
-      if (disk) {
-        const _diskNAt = disk.needsRecoveryAt || 0;
-        if (_baseNeedsRecovery !== null && state.needsRecovery === _baseNeedsRecovery) {
-          /* 本进程没改过 → 盘上的说了算 */
-          state.needsRecovery = Boolean(disk.needsRecovery);
-          state.needsRecoveryAt = _diskNAt;
-        } else {
-          /* 本进程改过 → 写自己的值，时间戳至少比盘上新 1（时钟回拨也单调） */
-          state.needsRecoveryAt = Math.max(Date.now(), _diskNAt + 1, state.needsRecoveryAt || 0);
-        }
-        _baseNeedsRecovery = state.needsRecovery;
-
-        const _diskPAt = disk.lastScreenPkgsAt || 0;
-        const _diskPkgs = Array.isArray(disk.lastScreenPkgs) ? disk.lastScreenPkgs : [];
-        if (state.lastScreenPkgsBase !== null && JSON.stringify(state.lastScreenPkgs) === state.lastScreenPkgsBase) {
-          state.lastScreenPkgs = _diskPkgs;
-          state.lastScreenPkgsAt = _diskPAt;
-        } else {
-          state.lastScreenPkgsAt = Math.max(Date.now(), _diskPAt + 1, state.lastScreenPkgsAt || 0);
-        }
-        state.lastScreenPkgsBase = JSON.stringify(state.lastScreenPkgs);
+    /* 读整份文档，只改自己这块屏的槽位（2026-12-04 状态模型改造）。
+     * 合并逻辑仍然按字段比较，但作用范围从「整个文件」缩到「这一个 key」。 */
+    const doc = readStateDoc();
+    const key = screenKey();
+    const disk = doc.screens[key] || null;
+    if (disk) {
+      if (state.needsRecoveryBase !== null && state.needsRecovery === state.needsRecoveryBase) {
+        /* 本进程没改过 → 盘上的说了算 */
+        state.needsRecovery = Boolean(disk.needsRecovery);
+        state.needsRecoveryAt = Number(disk.needsRecoveryAt) || 0;
+      } else {
+        /* 本进程改过 → 用自己的值，时间戳至少比盘上新 1（时钟回拨也单调） */
+        state.needsRecoveryAt = Math.max(Date.now(), (Number(disk.needsRecoveryAt) || 0) + 1, state.needsRecoveryAt || 0);
       }
-    } catch { /* 没有旧文件或读坏了，正常写 */ }
-    /* **原子写。** 别的进程（浮窗、另一个 Node 进程）会读这个文件判断屏在不在。
-     * 直接 writeFileSync 覆盖有个瞬间文件是空的或半截的，读到就解析失败 ——
-     * 那个瞬间恰好被读到，就会误判「屏没了」。 */
-    const data = JSON.stringify({
+      state.needsRecoveryBase = state.needsRecovery;
+
+      const _diskPAt = Number(disk.lastScreenPkgsAt) || 0;
+      if (state.lastScreenPkgsBase !== null && JSON.stringify(state.lastScreenPkgs) === state.lastScreenPkgsBase) {
+        state.lastScreenPkgs = Array.isArray(disk.lastScreenPkgs) ? disk.lastScreenPkgs : [];
+        state.lastScreenPkgsAt = _diskPAt;
+      } else {
+        state.lastScreenPkgsAt = Math.max(Date.now(), _diskPAt + 1, state.lastScreenPkgsAt || 0);
+      }
+      state.lastScreenPkgsBase = JSON.stringify(state.lastScreenPkgs);
+    }
+    doc.screens[key] = {
+
       displayId: state.displayId, sfId: state.sfId, scid: state.scid,
       /* **port 必须持久化**（2026-12-01 修）。
        *
@@ -470,12 +483,13 @@ function savePersistedStateUnlocked() {
       needsRecoveryAt: state.needsRecoveryAt || 0,
       width: state.width, height: state.height, startedAt: state.startedAt,
       at: Date.now(),
-    });
+
+    };
+    const data = JSON.stringify(doc);
     try {
       const tmp = VD_STATE_FILE + '.tmp-' + process.pid;
       /* **fsync 再 rename**（2026-12-04 复核）：只 rename 不 fsync 时，
        * 掉电/重启可能得到 0 字节或旧内容。 */
-      /* 用 writeFileSync 写（它内部处理部分写），再单独 fsync 已写好的文件 */
       writeFileSync(tmp, data);
       try {
         const fd = openSync(tmp, 'r');
@@ -491,7 +505,19 @@ function savePersistedStateUnlocked() {
 }
 
 function clearPersistedState() {
-  try { rmSync(VD_STATE_FILE, { force: true }); } catch { /* ignore */ }
+  /* **只删自己那块屏的槽位**（2026-12-04）：整份删掉会把别的屏的
+   * displayId 和恢复信息一起丢掉。空了才删文件。 */
+  try {
+    const doc = readStateDoc();
+    delete doc.screens[screenKey()];
+    if (Object.keys(doc.screens).length === 0) {
+      rmSync(VD_STATE_FILE, { force: true });
+    } else {
+      const tmp = VD_STATE_FILE + '.tmp-' + process.pid;
+      writeFileSync(tmp, JSON.stringify(doc));
+      renameSync(tmp, VD_STATE_FILE);
+    }
+  } catch { /* ignore */ }
 }
 
 /**
@@ -618,6 +644,11 @@ function makeState() {
   lastScreenPkgs: [],
   lastScreenPkgsAt: 0,
   lastScreenPkgsBase: null,
+  /* 这块屏在状态文件里的键。pool 建屏时设成 sd-N，独立屏是 'default'。
+   * 没有它，多块屏只能共用同一个槽位、互相覆盖。 */
+  screenId: null,
+  _stateLoaded: false,        // 本上下文是否已经从盘上读过
+  needsRecoveryBase: null,    // needsRecovery 的加载基线
   // HWC 虚拟屏：部分 Qualcomm 设备的 HWC 支持合成虚拟屏，能让 3D 游戏不再黑屏。
   // hwcPrev 记的是开启前的原值，hwcChanged 表示这次是不是我们改的——只恢复自己改过的。
   hwcPrev: null,
@@ -638,6 +669,8 @@ export function getActive() { return state; }
  */
 export function setActive(ctx) {
   state = ctx || makeState();
+  /* 每块屏第一次变成活动上下文时，从它自己的槽位读回状态。 */
+  try { loadPersistedState(); } catch { /* 读不到就用空状态 */ }
 }
 
 /** 新造一个空上下文（pool 建新屏时用） */

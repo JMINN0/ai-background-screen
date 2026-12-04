@@ -90,6 +90,24 @@ function readJson(p) {
   } catch { return null; }
 }
 
+/**
+ * 把状态文件里的所有屏聚合成一个整体视图（2026-12-04 状态文件改成按屏分条）。
+ * 兼容旧的平铺格式。
+ * @returns {{needsRecovery:boolean, displayId:number|null}|null} null = 读不到
+ */
+function screenSummary() {
+  const j = readJson(VD_STATE);
+  if (!j) return null;
+  const screens = (j.screens && typeof j.screens === 'object') ? j.screens : { default: j };
+  const list = Object.values(screens).filter(Boolean);
+  return {
+    needsRecovery: list.some((e) => e.needsRecovery),
+    /* 任何一块屏还活着就值得盯 DisplayHost */
+    displayId: list.map((e) => Number(e.displayId)).find((x) => x > 0) || null,
+    count: list.length,
+  };
+}
+
 /** 读 daemon 端口。 */
 function daemonPort() {
   return Number(readJson(STATE_FILE)?.port) || 0;
@@ -272,7 +290,7 @@ async function tick() {
         /* **读不到状态文件 ≠ 没有屏**（2026-12-04 复核 W1）：
          * 文件可能被清理或损坏，而屏还在。只有明确读到「没有屏、也没有待恢复」
          * 才放行空闲退出；读不到时保守地继续拉起 daemon。 */
-        const st = readJson(VD_STATE);
+        const st = screenSummary();
         if (st && !st.displayId && !st.needsRecovery) {
           log('没有屏需要守护，尊重 daemon 的空闲退出');
           failStreak = 0;
@@ -284,7 +302,7 @@ async function tick() {
     }
 
     /* ---- 第二条命：DisplayHost ---- */
-    const st = readJson(VD_STATE) || {};
+    const st = screenSummary() || {};
 
     /* ① 意外丢屏：daemon 已经在状态文件里打了 needsRecovery 标记。
      *    这时不用探 DisplayHost —— 宿主可能还活着但没有屏，探活会误判成正常。 */
