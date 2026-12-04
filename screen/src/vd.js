@@ -5067,7 +5067,7 @@ export async function shot(dir = '/tmp', { width = 540, format = 'jpeg', cropPx 
     hash,   // 必须返回：vdisplay_text 拿它做 OCR 缓存键，不然缓存永远不命中，每次白等 1.6 秒
     // **一定要带尺寸**：之前完全不返回，调用方只能猜坐标系。
     // 注意分清两个尺寸：imageWidth/imageHeight 是**你正在看的这张图**的像素，
-    // width/height 是显示的逻辑像素。点 x/y 时按图片像素给就行（插件会自动换算）。
+    // width/height 是显示的逻辑像素。x/y 是设备像素，不做换算；从图上量的话先换成 nx/ny。
     width: state.width, height: state.height,
     imageWidth: state.lastShotImgWidth || state.width,
     // imageHeight 必须按**实际出图**算：裁剪和 region 都改变了内容区域，

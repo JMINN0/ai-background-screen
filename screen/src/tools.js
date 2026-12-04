@@ -135,7 +135,7 @@ async function _start(args) {
    *
    * 对照组证明两条链路都正常：同样的坐标用 vdisplay_input 点，
    * 或者 adb 用**正确**的设备像素点，都能一次点中。
-   * 所以问题只在「坐标体系」这一件事上，而 vdisplay_input 会自动换算。
+   * 所以问题只在「坐标体系」这一件事上：x/y 是设备像素，不会被换算。
    *
    * 放在第一行是因为：这是 agent 建完屏读到的第一句话，
    * 后面那段自检明细很长，容易只扫一眼结论。
@@ -1620,7 +1620,12 @@ export async function shot(args) {
           ? `缩放比例 x/y 都是 ×${_rx}。`
           : `逐轴比例：x×${_rx}、y×${_ry}（两轴不同，不能混用）。`)
         + 'x/y 一律按**设备像素**给。'
-        + '最稳的写法是用 nx/ny（0..1）：nx = 图内 x / 图宽，ny = 图内 y / 图高。');
+        /* **region 图的换算不一样**（2026-12-04 复核 R1）：这张图只是屏的一块，
+         * 直接除图宽得到的是「区域内的比例」，而 input 按整屏解释。 */
+        + (region
+          ? `要换成整屏 nx/ny：nx = (${region.x || 0} + 图内 x × ${region.w} / 图宽) / ${r.width}，`
+            + `ny = (${region.y || 0} + 图内 y × ${region.h} / 图高) / ${r.height}。`
+          : '最稳的写法是用 nx/ny（0..1）：nx = 图内 x / 图宽，ny = 图内 y / 图高。'));
     } else {
       lines.push('点坐标时可以用 nx/ny（0..1 归一化）代替 x/y，不用自己算像素。');
     }
@@ -4333,10 +4338,11 @@ export async function burstCapture(args) {
       atMs: o.atMs !== undefined ? Number(o.atMs) : (_lastActionAtMs || 0),
       capturedAtMs: _capturedAtMs,
       /* H.265 裸流没有尺寸元数据，要显式告诉它 */
-      /* **用当前屏尺寸，不要写死 720x1592**（2026-12-04 审查）：
-       * 横屏或改了分辨率之后，写死的尺寸会把拼图解错。 */
-      width: _srcKind === 'h265' ? Number(st.width) || 720 : undefined,
-      height: _srcKind === 'h265' ? Number(st.height) || 1592 : undefined,
+      /* **用当前屏尺寸，不要写死 720x1592**（2026-12-04 审查）。
+       * 注意 `st` 在 H.265 分支里是 Buffer，没有 width/height 属性，
+       * 必须从活动上下文拿真实尺寸（上一版写成 st.width，等于没改）。 */
+      width: _srcKind === 'h265' ? (Number(vd.getActive()?.width) || 720) : undefined,
+      height: _srcKind === 'h265' ? (Number(vd.getActive()?.height) || 1592) : undefined,
     });
     if (!r.ok) {
       return {
