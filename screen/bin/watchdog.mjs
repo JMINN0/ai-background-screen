@@ -38,7 +38,7 @@
  */
 
 import { spawn, execFile } from 'node:child_process';
-import { readFileSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
+import { readFileSync, existsSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
@@ -48,7 +48,9 @@ const exec = promisify(execFile);
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DAEMON = join(HERE, 'vdisplayd.mjs');
-const DIR = join(homedir(), '.dsh', 'plugin-screen');
+/* 跟 vd.js / vdisplayd.mjs 用同一套路径解析：只认 homedir 在 DSH_HOME 不同步时会
+ * 读写另一个目录，看门狗静默失效（对抗审查 M8）。 */
+const DIR = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen');
 const STATE_FILE = join(DIR, 'cli-daemon.json');   // daemon 的 pid/port
 const VD_STATE = join(DIR, 'vdisplay.json');       // 虚拟屏状态（displayId 等）
 const LOCK_FILE = join(DIR, 'watchdog.lock');      // 单例锁
@@ -68,6 +70,7 @@ let hostFailStreak = 0;
 let lastRestartAt = 0;
 let lastHostRepairAt = 0;
 let lastRepairOk = true;   // 上一次重建成功还是失败，决定冷却多久
+let repairFailCount = 0;   // 连续失败次数，用来退避和放弃
 let busy = false;          // 一轮没跑完不开下一轮（建屏可能要好几分钟）
 let adbTargetCache = null;
 let adbTargetAt = 0;
@@ -184,7 +187,9 @@ async function repairHost() {
       headers: { 'content-type': 'application/json', 'x-client-id': 'watchdog' },
       body: JSON.stringify({ action: 'start', args: {} }),
       /* 建屏 + 自检 + 恢复 App，给足时间 */
-      signal: AbortSignal.timeout(300000),
+      /* 120 秒：建屏正常 60-120 秒。原来给 300 秒，而 busy 标志会把 daemon 探活
+       * 一起挡住，等于 daemon 死了 5 分钟都没人发现（对抗审查 M5）。 */
+      signal: AbortSignal.timeout(120000),
     });
     const j = await r.json().catch(() => null);
     log(`重建结果: ok=${Boolean(j?.ok)} ${j?.ok ? '' : String(j?.error || '').slice(0, 120)}`);
@@ -221,11 +226,20 @@ async function tick() {
     if (st.needsRecovery) {
       log('检测到 needsRecovery：屏意外丢失，准备重建');
       if (!daemonAlive) { log('daemon 不在，等 daemon 起来再说'); return; }
-      const _cool = lastRepairOk ? HOST_REPAIR_COOLDOWN_MS : HOST_REPAIR_RETRY_MS;
+      /* **失败要退避，也要有上限**（对抗审查 M2）：
+       * 原来每次失败固定 60 秒重试，状态一直修不好时会无休止地跑完整的
+       * start（adb + 悬浮窗 + 自检），耗电且没有任何放弃日志。 */
+      if (repairFailCount >= 8) {
+        log('连续 8 次重建失败，停止重试（等状态变化或人工处理）');
+        return;
+      }
+      const _backoff = Math.min(HOST_REPAIR_RETRY_MS * 2 ** repairFailCount, 10 * 60 * 1000);
+      const _cool = lastRepairOk ? HOST_REPAIR_COOLDOWN_MS : _backoff;
       if (Date.now() - lastHostRepairAt < _cool) { log('刚修过，等冷却'); return; }
       lastHostRepairAt = Date.now();
       lastRepairOk = await repairHost();
-      if (lastRepairOk) { hostFailStreak = 0; log('重建完成'); }
+      if (lastRepairOk) { hostFailStreak = 0; repairFailCount = 0; log('重建完成'); }
+      else repairFailCount += 1;
       return;
     }
 
@@ -263,12 +277,29 @@ function claimSingleton() {
     if (pid > 0 && pid !== process.pid) {
       try {
         process.kill(pid, 0);
-        console.log(`watchdog 已在运行（pid ${pid}），本实例退出`);
-        return false;
+        /* **pid 会被复用**（对抗审查 H2）：只验「pid 活着」会让看门狗永久静默，
+         * 所以再核对一次那个进程的命令行确实是看门狗。 */
+        const cmd = readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+        if (cmd.includes('watchdog.mjs')) {
+          console.log(`watchdog 已在运行（pid ${pid}），本实例退出`);
+          return false;
+        }
       } catch { /* 旧的锁，进程已死 */ }
     }
   } catch { /* ignore */ }
-  try { writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, at: Date.now() })); } catch { /* ignore */ }
+  try {
+    mkdirSync(DIR, { recursive: true });
+    /* `wx` = 只在文件不存在时创建，两个看门狗同时启动只有一个能拿到锁
+     *（对抗审查 M6：原来用覆盖写，非原子）。 */
+    writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' });
+  } catch {
+    /* 拿不到锁有两种可能：别人刚建好（正常）或目录不可写（异常）。
+     * 复查一次：锁里是别的活进程就退出，否则继续跑（宁可多一个也别没有）。 */
+    const pid = Number(readJson(LOCK_FILE)?.pid) || 0;
+    if (pid > 0 && pid !== process.pid) {
+      try { process.kill(pid, 0); return false; } catch { /* 陈旧锁 */ }
+    }
+  }
   return true;
 }
 

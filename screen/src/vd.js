@@ -360,6 +360,8 @@ function savePersistedState() {
        * 只能让调用方重新 vdisplay_launch。
        */
       launchedPkgs: [...(state.launchedPkgs || [])],
+      /* 「正在主动关屏」的墓碑（2026-12-04 对抗审查 H3）：别的进程据此跳过 markLost */
+      stoppingAt: state.stoppingAt || 0,
       /* **关屏后的恢复清单也要落盘**（2026-12-04）。
        *
        * 原来 `_lastScreenPkgs` 只活在模块变量里：进程一旦死掉
@@ -899,6 +901,11 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
       if (state.hwc !== hwc && hwc !== 'auto') {
         diff.push(`请求 hwc=${hwc}，实际 ${state.hwc}`);
       }
+      /* **复用成功就说明屏是好的，意外丢屏的标记该清了**（2026-12-04 对抗审查 H1）。
+       * 不清的话：重建过程中进程死掉 → 重启后同时读到 displayId 和 needsRecovery
+       * → 看门狗请求 start → 走复用分支 → 又原样写回 true → 每 5 分钟循环一次，
+       * 每次还会重新自检并可能换掉屏上的前台 App。 */
+      state.needsRecovery = false;
       savePersistedState();   // 复用也刷新一下，保证文件里的值是最新的
       /* **复用路径必须补连控制通道。**
        * 新进程（引擎重启/插件热重载）第一次调工具会走到这里，
@@ -1452,6 +1459,10 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
   }
 
   // **建屏成功就落盘**：之后任何进程都能复用这块屏，不会重复建。
+  /* 屏已经回来了，needsRecovery 的使命结束（2026-12-04 对抗审查 H1）：
+   * 留着它在「恢复 App 的过程中进程被杀」时会变成永久重建循环。
+   * 恢复清单 lastScreenPkgs 不动，所以恢复本身还能继续。 */
+  state.needsRecovery = false;
   savePersistedState();
 
   /* **建屏成功后，把上次屏上的 App 拉回来**（2026-12-02 加）。
@@ -1494,8 +1505,14 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
       try {
         _restoredApps = await restoreApps(_prev);
         console.error('[vd] 自动恢复 App: ' + JSON.stringify(_restoredApps));
-        _lastScreenPkgs = [];   // 恢复过了就清，避免下次重复拉
-        state.needsRecovery = false;  // 已经恢复，标记失效
+        /* **有失败的就不能当成功**（2026-12-04 独立复核）：
+         * 原来无条件清清单和标记，失败的 App 从此彻底消失，也不会再重试。 */
+        if ((_restoredApps?.failed || []).length) {
+          console.error('[vd] 有 App 恢复失败，保留清单等下次: ' + JSON.stringify(_restoredApps.failed));
+        } else {
+          _lastScreenPkgs = [];   // 全恢复了才清
+          state.needsRecovery = false;
+        }
       } catch (e) {
         console.error('[vd] 自动恢复失败: ' + (e?.message || e));
       }
@@ -1563,6 +1580,12 @@ export function restoreHwcSync() {
 export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) {
   const pkgList = [...(state.launchedPkgs || [])];
   const killed = [];
+  /* **先立墓碑，再拆屏**（2026-12-04 对抗审查 H3）。
+   * daemon 在另一个进程里持有一份旧内存，它可能在屏销毁之后、本次落盘之前
+   * 抢先把屏判成「意外丢失」并打上 needsRecovery —— 看门狗就会把用户刚关掉的
+   * 屏重建回来。墓碑带时间戳，只在一段时间内有效，进程崩了也不会永久挡住恢复。 */
+  state.stoppingAt = Date.now();
+  savePersistedState();
   // 默认**不杀**投过的 App：里面有可能是 DSH、Shizuku、微信这类不能随便杀的。
   // 需要清后台时调用方显式传 forceStopApps:true，并且自己判断这个包该不该杀。
   if (forceStopApps) {
@@ -1759,6 +1782,7 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
    * 不写盘会有两个后果：看门狗误判「屏还应该在」并自动重建；
    * 进程重启后读到过期状态。 */
   state.needsRecovery = false;   // 用户主动关屏：看门狗不该再重建
+  state.stoppingAt = 0;          // 关屏结束，墓碑撤掉
   savePersistedState();
   /* 屏都销毁了，下一块屏是全新的会话，L3 警告应该重新算。 */
   try { clearL3Warned(); } catch { /* 不影响销毁 */ }
@@ -2159,6 +2183,16 @@ export async function displayHasContent(displayId) {
  */
 export async function markLost() {
   const lost = state.displayId;
+  /* 别的进程正在主动关屏 → 这不是意外丢失（2026-12-04 对抗审查 H3）。
+   * 墓碑 5 分钟内有效：进程中途崩掉也不会永久挡住真正的恢复。 */
+  try {
+    const j = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
+    if (j?.stoppingAt && Date.now() - j.stoppingAt < 5 * 60 * 1000) {
+      console.error('[vd] 另一个进程正在主动关屏，不标记为意外丢失');
+      state.stoppingAt = 0;
+      return { ok: true, lost, skipped: 'stopping' };
+    }
+  } catch { /* 没有状态文件就按正常流程走 */ }
   state.displayId = null;
   state.sfId = null;
   state.scid = null;
