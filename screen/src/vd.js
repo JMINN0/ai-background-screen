@@ -299,6 +299,11 @@ let _lastScreenPkgs = [];
  * 多个进程各持一份旧内存，落盘时按字段比较时间戳、取较新的一份，
  * 避免陈旧进程把别人刚写的恢复信息覆盖掉。 */
 let _lastScreenPkgsAt = 0;
+/* 加载时的基线（2026-12-04 复核 #0）：只有本进程**改过**字段，落盘时才用自己的值；
+ * 没改过就完全采纳盘上的。原来用「时间戳 bump」防时钟回拨，结果 bump 之后
+ * 采纳条件永远不成立，等于把合并彻底关掉了。 */
+let _baseNeedsRecovery = null;
+let _baseLastScreenPkgs = null;
 
 function loadPersistedState() {
   if (_vdRestored) return;
@@ -315,6 +320,8 @@ function loadPersistedState() {
       }
       state.needsRecovery = Boolean(j.needsRecovery);
       state.needsRecoveryAt = j.needsRecoveryAt || 0;
+      _baseNeedsRecovery = state.needsRecovery;
+      _baseLastScreenPkgs = JSON.stringify(_lastScreenPkgs);
     }
     if (j && j.displayId) {
       state.displayId = j.displayId;
@@ -358,17 +365,30 @@ function withStateLock(fn) {
   for (let i = 0; i < 40; i += 1) {
     try {
       const fd = openSync(lockPath, 'wx');
-      try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
-      try { return fn(); } finally { try { unlinkSync(lockPath); } catch { /* ignore */ } }
+      /* **锁带所有权 token**（2026-12-04 复核 #3）：只按路径解锁的话，
+       * 一旦锁被判定陈旧、被别人重建，持有者收尾时会把别人的锁删掉，
+       * 于是第三个进程也能进来。 */
+      const token = `${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      try { writeSync(fd, JSON.stringify({ pid: process.pid, token })); } finally { closeSync(fd); }
+      try { return fn(); } finally {
+        try {
+          const cur = JSON.parse(readFileSync(lockPath, 'utf8'));
+          if (cur?.token === token) unlinkSync(lockPath);
+        } catch { /* 锁已经不在或不是自己的，不动 */ }
+      }
     } catch (e) {
       if (e?.code !== 'EEXIST') return fn();   // 锁不可用（只读目录等）：照常写
       /* 陈旧锁：持有者已死，或超过 5 秒（正常临界区只有几毫秒） */
       try {
-        const pid = Number(readFileSync(lockPath, 'utf8').trim()) || 0;
+        let pid = 0;
+        try { pid = Number(JSON.parse(readFileSync(lockPath, 'utf8'))?.pid) || 0; }
+        catch { pid = Number(readFileSync(lockPath, 'utf8').trim()) || 0; }   // 兼容旧格式
         let alive = false;
         if (pid > 0) { try { process.kill(pid, 0); alive = true; } catch { alive = false; } }
         const age = Date.now() - statSync(lockPath).mtimeMs;
-        if (!alive || age > 5000) { try { unlinkSync(lockPath); } catch { /* ignore */ } continue; }
+        /* 只在持有者确实死了、或锁老得离谱（60 秒）时才接管：
+         * 5 秒在慢设备上可能短于一次 fsync+rename（复核 #3）。 */
+        if (!alive || age > 60000) { try { unlinkSync(lockPath); } catch { /* ignore */ } continue; }
       } catch { /* 锁文件刚被删，下一轮重试 */ }
       syncSleep(15);
     }
@@ -389,22 +409,26 @@ function savePersistedStateUnlocked() {
     try {
       const disk = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
       if (disk) {
-        /* 先把要写的时刻抬到「至少比盘上新 1」，时钟回拨也不会让旧值永远赢
-         *（2026-12-04 复核 M2）。 */
-        if ((disk.needsRecoveryAt || 0) >= (state.needsRecoveryAt || 0) && state.needsRecoveryAt > 0) {
-          state.needsRecoveryAt = disk.needsRecoveryAt + 1;
-        }
-        if ((disk.lastScreenPkgsAt || 0) >= _lastScreenPkgsAt && _lastScreenPkgsAt > 0) {
-          _lastScreenPkgsAt = disk.lastScreenPkgsAt + 1;
-        }
-        if ((disk.needsRecoveryAt || 0) > (state.needsRecoveryAt || 0)) {
+        const _diskNAt = disk.needsRecoveryAt || 0;
+        if (_baseNeedsRecovery !== null && state.needsRecovery === _baseNeedsRecovery) {
+          /* 本进程没改过 → 盘上的说了算 */
           state.needsRecovery = Boolean(disk.needsRecovery);
-          state.needsRecoveryAt = disk.needsRecoveryAt;
+          state.needsRecoveryAt = _diskNAt;
+        } else {
+          /* 本进程改过 → 写自己的值，时间戳至少比盘上新 1（时钟回拨也单调） */
+          state.needsRecoveryAt = Math.max(Date.now(), _diskNAt + 1, state.needsRecoveryAt || 0);
         }
-        if ((disk.lastScreenPkgsAt || 0) > _lastScreenPkgsAt) {
-          _lastScreenPkgs = Array.isArray(disk.lastScreenPkgs) ? disk.lastScreenPkgs : [];
-          _lastScreenPkgsAt = disk.lastScreenPkgsAt;
+        _baseNeedsRecovery = state.needsRecovery;
+
+        const _diskPAt = disk.lastScreenPkgsAt || 0;
+        const _diskPkgs = Array.isArray(disk.lastScreenPkgs) ? disk.lastScreenPkgs : [];
+        if (_baseLastScreenPkgs !== null && JSON.stringify(_lastScreenPkgs) === _baseLastScreenPkgs) {
+          _lastScreenPkgs = _diskPkgs;
+          _lastScreenPkgsAt = _diskPAt;
+        } else {
+          _lastScreenPkgsAt = Math.max(Date.now(), _diskPAt + 1, _lastScreenPkgsAt || 0);
         }
+        _baseLastScreenPkgs = JSON.stringify(_lastScreenPkgs);
       }
     } catch { /* 没有旧文件或读坏了，正常写 */ }
     /* **原子写。** 别的进程（浮窗、另一个 Node 进程）会读这个文件判断屏在不在。
@@ -1674,7 +1698,7 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
    * 屏重建回来。墓碑带时间戳，只在一段时间内有效，进程崩了也不会永久挡住恢复。 */
   try {
     const _ts = VD_STOPPING_FILE + '.tmp-' + process.pid;
-    writeFileSync(_ts, JSON.stringify({ pid: process.pid, at: Date.now() }));
+    writeFileSync(_ts, JSON.stringify({ pid: process.pid, at: Date.now(), displayId: state.displayId }));
     renameSync(_ts, VD_STOPPING_FILE);   // 原子写：读者不会读到半截 JSON
   } catch { /* ignore */ }
   // 默认**不杀**投过的 App：里面有可能是 DSH、Shizuku、微信这类不能随便杀的。
@@ -1875,12 +1899,18 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
   state.needsRecovery = false; state.needsRecoveryAt = Date.now();   // 用户主动关屏：看门狗不该再重建
   state.stoppingAt = 0;
   savePersistedState();
-  /* 墓碑最后删（2026-12-04 复核 T1）：先删的话，两步之间的 markLost 读不到墓碑，
-   * 仍会给用户刚关的屏打上 needsRecovery。
-   * **只删自己写的那个**：并发 stop 时无条件删会把别人的墓碑抹掉（复核 A4）。 */
+  /* **不删墓碑，改成留一条「已关闭」记录**（2026-12-04 复核 #6）。
+   * 删掉的话，另一个进程的 markLost 之后读不到任何证据，
+   * 只看「自己内存里还有 App」就会把用户刚关的屏判成丢屏并重建。
+   * 记录带 displayId，markLost 只在 id 对得上时跳过；5 分钟后按时间自然过期。
+   * 只改自己写的那个：并发 stop 时不能抹掉别人的墓碑（复核 A4）。 */
   try {
     const _t = JSON.parse(readFileSync(VD_STOPPING_FILE, 'utf8'));
-    if (Number(_t?.pid) === process.pid) rmSync(VD_STOPPING_FILE, { force: true });
+    if (Number(_t?.pid) === process.pid) {
+      const _ts2 = VD_STOPPING_FILE + '.tmp-' + process.pid;
+      writeFileSync(_ts2, JSON.stringify({ pid: 0, at: Date.now(), displayId: _t.displayId ?? null, closed: true }));
+      renameSync(_ts2, VD_STOPPING_FILE);
+    }
   } catch { /* 没有墓碑或已坏，没关系 */ }
   /* 屏都销毁了，下一块屏是全新的会话，L3 警告应该重新算。 */
   try { clearL3Warned(); } catch { /* 不影响销毁 */ }
@@ -2300,8 +2330,15 @@ export async function markLost() {
         } catch { /* 保守：保持 true */ }
       } catch { ownerAlive = false; }
     }
-    /* 墓碑的主人还活着才算「正在关屏」：进程被杀留下的墓碑不会挡 5 分钟。 */
-    if (ownerAlive && j?.at && Date.now() - j.at < 5 * 60 * 1000) {
+    const _age = Date.now() - Number(j?.at || 0);
+    /* **同一个 displayId 被主动关掉过**：这是最精确的证据，不看主人死活
+     *（2026-12-04 复核 #6）。displayId 递增分配、不会很快复用，所以不会误挡别的屏。 */
+    if (_age < 5 * 60 * 1000 && j?.displayId != null && Number(j.displayId) === Number(lost)) {
+      console.error('[vd] 这块屏是主动关掉的（墓碑 displayId 匹配），不标记为意外丢失');
+      return { ok: true, lost, skipped: 'stopping' };
+    }
+    /* 正在关屏中（还没记下 displayId）时才看主人是否活着。 */
+    if (ownerAlive && !j?.displayId && _age < 5 * 60 * 1000) {
       console.error('[vd] 另一个进程正在主动关屏，不标记为意外丢失');
       return { ok: true, lost, skipped: 'stopping' };
     }

@@ -297,8 +297,12 @@ async function tick() {
        * 原来每次失败固定 60 秒重试，状态一直修不好时会无休止地跑完整的
        * start（adb + 悬浮窗 + 自检），耗电且没有任何放弃日志。 */
       if (repairFailCount >= 8) {
-        log('连续 8 次重建失败，停止重试（等状态变化或人工处理）');
-        return;
+        /* **熔断之后还要慢重试**（2026-12-04 复核 #5）：
+         * 完全放弃的话，阻塞条件消失（adb 恢复、设备唤醒）也不会再试，
+         * 而看门狗是长驻进程、日志又被丢弃，用户永远看不到它已经放弃。 */
+        if (Date.now() - lastHostRepairAt < 30 * 60 * 1000) { log('已熔断，等慢重试'); return; }
+        log('熔断期满，慢重试一次');
+        repairFailCount = 0;
       }
       const _backoff = Math.min(HOST_REPAIR_RETRY_MS * 2 ** repairFailCount, 10 * 60 * 1000);
       const _cool = lastRepairOk ? HOST_REPAIR_COOLDOWN_MS : _backoff;
