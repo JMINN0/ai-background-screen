@@ -180,6 +180,10 @@ function operatorCheck(action, args) {
   }
   /* 同一个 clientId 继续用 → 只刷 lastAt，不改 since；
    * 换了人或强制接管 → since 重置成现在 */
+  /* **看门狗只「借过」，不「接管」**（2026-12-04 对抗审查 F3）：
+   * 它做的是恢复，不该在修完之后把屏锁在自己名下 90 秒，
+   * 让真正在干活的会话收到 409。 */
+  if (cid === 'watchdog') return { ok: true };
   opHolder = {
     clientId: cid,
     since: opHolder.clientId === cid ? opHolder.since : now,
@@ -1400,6 +1404,12 @@ async function main() {
     if (old?.pid && old.pid !== process.pid) {
       try {
         process.kill(old.pid, 0);
+        /* **同一个 pid 复用洞**（2026-12-04 对抗审查）：只验 pid 活着的话，
+         * 锁刚修好，这里又会把新 daemon 挡在门外。 */
+        try {
+          const cmd = readFileSync('/proc/' + old.pid + '/cmdline', 'utf8').replace(/\0/g, ' ');
+          if (!cmd.includes('vdisplayd.mjs')) throw new Error('不是 daemon');
+        } catch { throw new Error('pid 已被复用'); }
         console.error(`[vdisplayd] 已经有守护进程在跑（pid ${old.pid}, port ${old.port}），不重复启动。`);
         process.exit(0);
       } catch { /* 旧进程已经死了，继续 */ }

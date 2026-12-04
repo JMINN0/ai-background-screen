@@ -177,7 +177,7 @@ function startDaemon() {
 }
 
 /** 请求 daemon 重建屏（DisplayHost 已死 → 屏一定已经没了）。 */
-async function repairHost() {
+async function repairHost({ force = false } = {}) {
   const port = daemonPort();
   if (!port) { log('没有 daemon 端口，无法修屏'); return false; }
   log('判定 DisplayHost 已死，请求 daemon 重建屏（会尽量把 App 拉回来）');
@@ -186,10 +186,10 @@ async function repairHost() {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-client-id': 'watchdog' },
       /* **必须带 force**（2026-12-04 实测）：屏是刚被别的会话创建的，操作锁
-       * 还挂在它名下（61 秒无操作才释放），不带 force 的重建会被 409 挡住，
+       * 还挂在它名下（OP_HOLD_MS=90 秒无操作才释放），不带 force 的重建会被 409 挡住，
        * 退避重试也只是白等。屏已经没了，强制接手是安全的。
-       * 代价：修复成功后锁归看门狗，之后 61 秒内别的会话写操作会被挡（已知取舍）。 */
-      body: JSON.stringify({ action: 'start', args: { force: true } }),
+       * 代价：修复成功后锁归看门狗，之后最多 90 秒内别的会话写操作会被挡（已知取舍）。 */
+      body: JSON.stringify({ action: 'start', args: force ? { force: true } : {} }),
       /* 建屏 + 自检 + 恢复 App，给足时间 */
       /* 120 秒：建屏正常 60-120 秒。原来给 300 秒，而 busy 标志会把 daemon 探活
        * 一起挡住，等于 daemon 死了 5 分钟都没人发现（对抗审查 M5）。 */
@@ -241,7 +241,7 @@ async function tick() {
       const _cool = lastRepairOk ? HOST_REPAIR_COOLDOWN_MS : _backoff;
       if (Date.now() - lastHostRepairAt < _cool) { log('刚修过，等冷却'); return; }
       lastHostRepairAt = Date.now();
-      lastRepairOk = await repairHost();
+      lastRepairOk = await repairHost({ force: true });
       if (lastRepairOk) { hostFailStreak = 0; repairFailCount = 0; log('重建完成'); }
       else repairFailCount += 1;
       return;
@@ -268,7 +268,9 @@ async function tick() {
     if (!daemonAlive) { log('daemon 也不在，先等 daemon 起来'); return; }
     if (Date.now() - lastHostRepairAt < HOST_REPAIR_COOLDOWN_MS) { log('刚修过，等冷却'); return; }
     lastHostRepairAt = Date.now();
-    if (await repairHost()) hostFailStreak = 0;
+    /* 分支③ 只是「探不到宿主」，没有 needsRecovery 那种「daemon 判定屏已丢」的证据，
+     * 所以不抢租约（对抗审查 F1）：探活可能是 adb 堵塞造成的假阴性。 */
+    if (await repairHost({ force: false })) hostFailStreak = 0;
   } finally {
     busy = false;
   }
@@ -289,6 +291,22 @@ function claimSingleton() {
           return false;
         }
       } catch { /* 旧的锁，进程已死 */ }
+    }
+  } catch { /* ignore */ }
+  /* 陈旧锁必须先删掉再抢（对抗审查 L3-5）：只判断「pid 死了」却不删，
+   * 新看门狗会「不拥有锁但继续跑」，多个看门狗并存。 */
+  try {
+    const oldPid = Number(readJson(LOCK_FILE)?.pid) || 0;
+    if (oldPid > 0 && oldPid !== process.pid) {
+      let alive = false;
+      try { process.kill(oldPid, 0); alive = true; } catch { alive = false; }
+      if (alive) {
+        try {
+          const cmd = readFileSync(`/proc/${oldPid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+          if (!cmd.includes('watchdog.mjs')) alive = false;
+        } catch { /* 读不到就保守 */ }
+      }
+      if (!alive) unlinkSync(LOCK_FILE);
     }
   } catch { /* ignore */ }
   try {
