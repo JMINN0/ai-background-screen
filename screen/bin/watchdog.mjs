@@ -72,6 +72,7 @@ let lastHostRepairAt = 0;
 let lastRepairOk = true;   // 上一次重建成功还是失败，决定冷却多久
 let repairFailCount = 0;   // 连续失败次数，用来退避和放弃
 let prevNeedsRecovery = false;  // 上一轮的状态，用来判断「新的一轮丢屏」
+let hungStreak = 0;             // daemon 活着但不响应的连续次数
 let busy = false;          // 一轮没跑完不开下一轮（建屏可能要好几分钟）
 let adbTargetCache = null;
 let adbTargetAt = 0;
@@ -148,12 +149,14 @@ async function pingHost() {
  */
 async function displayExists(displayId) {
   const target = await adbTarget();
-  if (!target || !displayId) return false;
+  if (!target || !displayId) return null;
   try {
+    /* **必须精确匹配**（2026-12-04 复核 D1）：`grep -c "mDisplayId=278"`
+     * 会把 mDisplayId=2780 也算进去，于是丢了的屏被判定成还在、永不修复。 */
     const { stdout } = await exec('adb', ['-s', target, 'shell',
-      `dumpsys display 2>/dev/null | grep -c "mDisplayId=${displayId}"`], { timeout: 20000 });
+      `dumpsys display 2>/dev/null | grep -cE "mDisplayId=${displayId}([^0-9]|$)"`], { timeout: 20000 });
     return Number(String(stdout).trim()) > 0;
-  } catch { return false; }
+  } catch { return null; }   // 查不到 = 不知道，不能当成「屏不存在」（D2）
 }
 
 /** 拉起 daemon（detached，不阻塞看门狗）。 */
@@ -176,11 +179,34 @@ function startDaemon() {
       try { process.kill(oldPid, 0); oldAlive = true; } catch { oldAlive = false; }
     }
     if (oldAlive) {
-      log('原 daemon 进程还活着（只是没响应 /health），不重启，避免双实例');
+      /* **hang 住的 daemon 也要能重启**（2026-12-04 复核）：
+       * 只判「pid 活着」的话，它死锁了就永远不会被换掉。连续 3 次无响应
+       * 就发 SIGTERM，下一轮 pid 没了自然会被重新拉起。 */
+      hungStreak += 1;
+      if (hungStreak >= 3) {
+        /* **发信号前必须核对命令行**（2026-12-04 复核 S1）：
+         * 状态文件里可能是陈旧 pid，被同 uid 的别的 node 进程复用，
+         * SIGTERM 打过去会直接杀掉引擎或 MCP server。读不到 /proc 就不发。 */
+        let isOurs = false;
+        try {
+          const cmd = readFileSync(`/proc/${oldPid}/cmdline`, 'utf8').replace(/\0/g, ' ');
+          isOurs = cmd.includes('vdisplayd.mjs');
+        } catch { isOurs = false; }
+        if (isOurs) {
+          log(`daemon pid ${oldPid} 连续 ${hungStreak} 次无响应，发 SIGTERM 强制重启`);
+          try { process.kill(oldPid, 'SIGTERM'); } catch { /* ignore */ }
+        } else {
+          log(`pid ${oldPid} 不是 daemon（pid 被复用），不发信号`);
+        }
+        hungStreak = 0;
+      } else {
+        log('原 daemon 进程还活着（只是没响应 /health），不重启，避免双实例');
+      }
       lastRestartAt = Date.now();
       return false;
     }
     try { unlinkSync(STATE_FILE); } catch { /* 文件不存在，正常 */ }
+    hungStreak = 0;
     const child = spawn(process.execPath, [DAEMON], { detached: true, stdio: 'ignore' });
     child.unref();
     log(`已拉起 daemon（pid ${child.pid}）`);
@@ -229,6 +255,7 @@ async function tick() {
     if (daemonAlive) {
       if (failStreak > 0) log('daemon 重新响应了');
       failStreak = 0;
+      hungStreak = 0;   // 恢复就清零，否则累积到 3 会误杀健康的 daemon（复核 S2）
     } else {
       failStreak += 1;
       log(`daemon 无响应（连续 ${failStreak}/${FAIL_THRESHOLD} 次）`);
@@ -286,7 +313,9 @@ async function tick() {
     if (!daemonAlive) { log('daemon 也不在，先等 daemon 起来'); return; }
     if (Date.now() - lastHostRepairAt < HOST_REPAIR_COOLDOWN_MS) { log('刚修过，等冷却'); return; }
     /* 先确认屏真的不在了：探不到宿主可能只是 adb 抖动。 */
-    if (await displayExists(st.displayId)) {
+    const _exists = await displayExists(st.displayId);
+    if (_exists === null) { log('查不到屏是否存在（adb 不通），本轮不修'); return; }
+    if (_exists) {
       log(`屏 ${st.displayId} 还在系统里，只是探不到 DisplayHost，不重建`);
       hostFailStreak = 0;
       return;

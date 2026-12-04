@@ -849,7 +849,10 @@ async function handle(req, res) {
     return send(res, 409, {
       ok: false,
       code: _opr.code,
-      error: `这块屏正被另一个 AI 会话操作（${_opr.remainSec} 秒无操作后自动释放）。`
+      /* 持有者可能是看门狗（恢复中），说成「另一个 AI 会话」会误导（2026-12-04 复核） */
+      error: (_opr.holder === 'watchdog'
+        ? `看门狗正在恢复这块屏（${_opr.remainSec} 秒无操作后自动释放）。`
+        : `这块屏正被另一个 AI 会话操作（${_opr.remainSec} 秒无操作后自动释放）。`)
         + '两个会话同时点同一块屏，两边看到的画面都不是自己造成的，谁的操作都会乱。'
         + '做法：① 等一会儿重试（最省事）；② 确认要立刻接手就传 force:true。',
       remainSec: _opr.remainSec,

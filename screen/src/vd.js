@@ -40,7 +40,8 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import net from 'node:net';
 import { mkdir, readFile, writeFile, access } from 'node:fs/promises';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  openSync, writeSync, closeSync, fsyncSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -380,8 +381,16 @@ function savePersistedState() {
     });
     try {
       const tmp = VD_STATE_FILE + '.tmp-' + process.pid;
+      /* **fsync 再 rename**（2026-12-04 复核）：只 rename 不 fsync 时，
+       * 掉电/重启可能得到 0 字节或旧内容。 */
+      /* 用 writeFileSync 写（它内部处理部分写），再单独 fsync 已写好的文件 */
       writeFileSync(tmp, data);
+      try {
+        const fd = openSync(tmp, 'r');
+        try { fsyncSync(fd); } finally { closeSync(fd); }
+      } catch { /* fsync 失败不丢原子性：内容已完整，照常 rename */ }
       renameSync(tmp, VD_STATE_FILE);
+      try { const dfd = openSync(dirname(VD_STATE_FILE), 'r'); try { fsyncSync(dfd); } finally { closeSync(dfd); } } catch { /* 目录 fsync 尽力而为 */ }
     } catch (e) {
       // 原子写失败退回直接写 —— 宁可有一个极小概率的窗口，也不能完全不落盘
       writeFileSync(VD_STATE_FILE, data);
@@ -1587,7 +1596,11 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
    * daemon 在另一个进程里持有一份旧内存，它可能在屏销毁之后、本次落盘之前
    * 抢先把屏判成「意外丢失」并打上 needsRecovery —— 看门狗就会把用户刚关掉的
    * 屏重建回来。墓碑带时间戳，只在一段时间内有效，进程崩了也不会永久挡住恢复。 */
-  try { writeFileSync(VD_STOPPING_FILE, JSON.stringify({ pid: process.pid, at: Date.now() })); } catch { /* ignore */ }
+  try {
+    const _ts = VD_STOPPING_FILE + '.tmp-' + process.pid;
+    writeFileSync(_ts, JSON.stringify({ pid: process.pid, at: Date.now() }));
+    renameSync(_ts, VD_STOPPING_FILE);   // 原子写：读者不会读到半截 JSON
+  } catch { /* ignore */ }
   // 默认**不杀**投过的 App：里面有可能是 DSH、Shizuku、微信这类不能随便杀的。
   // 需要清后台时调用方显式传 forceStopApps:true，并且自己判断这个包该不该杀。
   if (forceStopApps) {
@@ -1785,8 +1798,10 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
    * 进程重启后读到过期状态。 */
   state.needsRecovery = false;   // 用户主动关屏：看门狗不该再重建
   state.stoppingAt = 0;
-  try { rmSync(VD_STOPPING_FILE, { force: true }); } catch { /* ignore */ }   // 关屏结束，墓碑撤掉
   savePersistedState();
+  /* 墓碑最后删（2026-12-04 复核 T1）：先删的话，两步之间的 markLost 读不到墓碑，
+   * 仍会给用户刚关的屏打上 needsRecovery。 */
+  try { rmSync(VD_STOPPING_FILE, { force: true }); } catch { /* ignore */ }
   /* 屏都销毁了，下一块屏是全新的会话，L3 警告应该重新算。 */
   try { clearL3Warned(); } catch { /* 不影响销毁 */ }
   return {
@@ -2191,7 +2206,11 @@ export async function markLost() {
   try {
     const j = JSON.parse(readFileSync(VD_STOPPING_FILE, 'utf8'));
     let ownerAlive = false;
-    try { process.kill(Number(j?.pid) || 0, 0); ownerAlive = true; } catch { ownerAlive = false; }
+    const _ownerPid = Number(j?.pid);
+    /* pid 0 是「当前进程组」，kill(0,0) 永远成功 → 缺 pid 的畸形墓碑会被误判成活着 */
+    if (_ownerPid > 0) {
+      try { process.kill(_ownerPid, 0); ownerAlive = true; } catch { ownerAlive = false; }
+    }
     /* 墓碑的主人还活着才算「正在关屏」：进程被杀留下的墓碑不会挡 5 分钟。 */
     if (ownerAlive && j?.at && Date.now() - j.at < 5 * 60 * 1000) {
       console.error('[vd] 另一个进程正在主动关屏，不标记为意外丢失');
