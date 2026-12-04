@@ -76,6 +76,15 @@ function acquireLock() {
       let holderAlive = false;
       if (holderPid > 0) {
         try { process.kill(holderPid, 0); holderAlive = true; } catch { holderAlive = false; }
+        /* **pid 会被复用**（2026-12-04 实测踩到：锁里是旧 pid，被别的进程复用，
+         * 新 daemon 直接拒绝启动）。所以再核对那个进程的命令行确实是 daemon。
+         * 读不到 /proc 时保守认为它活着（宁可不起，也不起两个）。 */
+        if (holderAlive) {
+          try {
+            const cmd = readFileSync('/proc/' + holderPid + '/cmdline', 'utf8').replace(/\0/g, ' ');
+            if (!cmd.includes('vdisplayd.mjs')) holderAlive = false;
+          } catch { /* 读不到就保守处理 */ }
+        }
       }
       if (holderAlive) {
         return { ok: false, why: '已有 daemon 持锁（pid ' + holderPid + '）' };

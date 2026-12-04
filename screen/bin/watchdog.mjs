@@ -185,7 +185,11 @@ async function repairHost() {
     const r = await fetch(`http://127.0.0.1:${port}/cmd`, {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'x-client-id': 'watchdog' },
-      body: JSON.stringify({ action: 'start', args: {} }),
+      /* **必须带 force**（2026-12-04 实测）：屏是刚被别的会话创建的，操作锁
+       * 还挂在它名下（61 秒无操作才释放），不带 force 的重建会被 409 挡住，
+       * 退避重试也只是白等。屏已经没了，强制接手是安全的。
+       * 代价：修复成功后锁归看门狗，之后 61 秒内别的会话写操作会被挡（已知取舍）。 */
+      body: JSON.stringify({ action: 'start', args: { force: true } }),
       /* 建屏 + 自检 + 恢复 App，给足时间 */
       /* 120 秒：建屏正常 60-120 秒。原来给 300 秒，而 busy 标志会把 daemon 探活
        * 一起挡住，等于 daemon 死了 5 分钟都没人发现（对抗审查 M5）。 */
