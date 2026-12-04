@@ -1607,11 +1607,20 @@ export async function shot(args) {
      * 一句话就能防住：图宽和设备宽不一样，x/y 用设备像素。
      */
     const _shotW = Number(r.imageWidth) || 0;
-    if (_shotW && Number(r.width) && _shotW !== Number(r.width)) {
-      const _ratio = (Number(r.width) / _shotW).toFixed(2);
-      lines.push(`⚠️ **这张图 ${_shotW}px 宽，设备是 ${r.width}px 宽（差 ${_ratio} 倍）。**`
-        + `x/y 一律按**设备像素**给，把图里的像素直接当 x/y 会偏 ${_ratio} 倍。`
-        + '最稳的写法是用 nx/ny（0..1），不用自己算像素。');
+    const _shotH = Number(r.imageHeight) || 0;
+    if (_shotW && _shotH && Number(r.width) && Number(r.height)
+        && (_shotW !== Number(r.width) || _shotH !== Number(r.height))) {
+      const _rx = (Number(r.width) / _shotW).toFixed(2);
+      const _ry = (Number(r.height) / _shotH).toFixed(2);
+      /* **两个轴都要说**（2026-12-04 审查）：只说宽度比例，模型会把 1.33 套到纵向，
+       * 或者拿图高去比设备高，纵向差 0.75 倍 = 约 400px = 好几行按键。 */
+      const _same = _rx === _ry;
+      lines.push(`⚠️ **这张图是 ${_shotW}x${_shotH}，设备是 ${r.width}x${r.height}。**`
+        + ( _same
+          ? `缩放比例 x/y 都是 ×${_rx}。`
+          : `逐轴比例：x×${_rx}、y×${_ry}（两轴不同，不能混用）。`)
+        + 'x/y 一律按**设备像素**给。'
+        + '最稳的写法是用 nx/ny（0..1）：nx = 图内 x / 图宽，ny = 图内 y / 图高。');
     } else {
       lines.push('点坐标时可以用 nx/ny（0..1 归一化）代替 x/y，不用自己算像素。');
     }
@@ -1619,9 +1628,10 @@ export async function shot(args) {
     // 对抗审查指出的第 4 条 —— 这里必须说清楚，否则模型照着推荐用 nx/ny 就会点歪。
     if (cropPx > 0) {
       lines.push(`⚠️ 已裁掉底部 ${cropPx}px 浏览器壳。这张图的 ny=0..1 对应的是「内容区」，不是整屏；`
-        + `若要用整屏归一化坐标，请改用 x/y（按图片像素给）。`);
+        + '若要用整屏归一化坐标，请改用 x/y（设备像素）。');
     }
-    if (region) lines.push('这是一张局部放大图，坐标请按这张图自己的像素给 x/y。');
+    if (region) lines.push('这是一张局部放大图：x/y 仍是**整屏设备像素**（区域偏移不会自动补），'
+      + '最稳是用 nx/ny，按整屏比例给。');
     if (cropNote) lines.push(cropNote);
     lines.push('');
     /* **引导到 vdisplay_burst，不要引导 frames=9**（2026-12-01 改）。
@@ -2513,12 +2523,14 @@ export async function text(args) {
 
   if (!r.ok) return { text: r.hint };
 
-  const W = shot.width || 720;
-  const H = shot.height || 1280;
+  /* **OCR 坐标是图内像素，必须按图尺寸归一化**（2026-12-04 审查）。
+   * 用设备宽（720）去除 540 宽的图，nx 会整体偏小 0.75 倍。 */
+  const W = Number(shot.imageWidth) || Number(shot.width) || 720;
+  const H = Number(shot.imageHeight) || Number(shot.height) || 1280;
   const lines = [
     `识别到 ${r.count} 行文字${r.total > r.count ? `（共 ${r.total}，已截断）` : ''}`
       + `，耗时 ${r.cached ? '0（画面没变，复用上次）' : `${(r.elapsedMs / 1000).toFixed(1)} 秒`}`,
-    `屏 ${W}x${H}，下面每行的 nx/ny 是归一化坐标，可直接传给 vdisplay_input。`,
+    `图 ${W}x${H}（OCR 在这张图上跑的），下面每行的 nx/ny 是归一化坐标，可直接传给 vdisplay_input。`,
     '',
   ];
   for (const l of r.lines) {
@@ -2616,7 +2628,9 @@ export async function findText(args) {
     return { text: `没找到「${need}」。${hint}`, found: 0 };
   }
 
-  const W = shot.width || 720, H = shot.height || 1280;
+  /* 同 text()：按交付图尺寸归一化（2026-12-04 审查） */
+  const W = Number(shot.imageWidth) || Number(shot.width) || 720;
+  const H = Number(shot.imageHeight) || Number(shot.height) || 1280;
   const nth = Math.min(Math.max(0, Number(args?.nth) || 0), hits.length - 1);
   const target = hits[nth];
   const cx = (target.x + target.w / 2) / W;
@@ -4319,8 +4333,10 @@ export async function burstCapture(args) {
       atMs: o.atMs !== undefined ? Number(o.atMs) : (_lastActionAtMs || 0),
       capturedAtMs: _capturedAtMs,
       /* H.265 裸流没有尺寸元数据，要显式告诉它 */
-      width: _srcKind === 'h265' ? 720 : undefined,
-      height: _srcKind === 'h265' ? 1592 : undefined,
+      /* **用当前屏尺寸，不要写死 720x1592**（2026-12-04 审查）：
+       * 横屏或改了分辨率之后，写死的尺寸会把拼图解错。 */
+      width: _srcKind === 'h265' ? Number(st.width) || 720 : undefined,
+      height: _srcKind === 'h265' ? Number(st.height) || 1592 : undefined,
     });
     if (!r.ok) {
       return {

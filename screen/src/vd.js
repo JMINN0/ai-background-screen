@@ -4249,11 +4249,12 @@ export async function input(kind, a = {}) {
   // 实测白点率 一定比例 的主因不是点不准，是模型不知道屏多大、坐标系对不上。
   // 三种坐标写法，优先级从高到低：
   //   nx/ny（0..1）  —— 最稳，永远对
-  //   x/y            —— **按"上一次截图里的像素"理解**，自动放大到显示坐标
+  //   x/y            —— **设备像素**（不是截图里的像素，代码不做任何缩放）
   //   都没给         —— (0,0)
   //
-  // 为什么要换算 x/y：截图默认是 540 宽，而显示是 720x1280。
-  // 实测照图片像素直接传会系统性偏 33%（点放大镜画面零变化）。
+  // **注意：x/y 不会被换算**（2026-12-04 审查更正）。
+  // 交付图默认 540 宽而设备是 720 宽，把图里的像素当 x/y 传会系统性偏 33%。
+  // 要从图上量，就除以图宽/图高换成 nx/ny 再传。
   // 先刷新真实尺寸：转屏后 state.width/height 是初始声明值，直接用来算 nx/ny 会点到屏外。
   await refreshRealSize();
   // **交付图可能只是屏幕的一块（region），也可能被裁过（cropPx）。**
@@ -5087,7 +5088,7 @@ export async function shot(dir = '/tmp', { width = 540, format = 'jpeg', cropPx 
     croppedBottom: cropPx > 0 && cropPx < state.height ? cropPx : 0,
     regionUsed: region ? { x: region.x || 0, y: region.y || 0, w: region.w, h: region.h } : null,
     hint: `这张图是 ${state.lastShotImgWidth || state.width} 宽，显示逻辑尺寸 ${state.width}x${state.height}。`
-      + '点 x/y 按图片里的像素给即可（插件自动换算），或者直接用 nx/ny（0..1）。',
+      + 'x/y 是设备像素，不是这张图里的像素（图被缩放过）；从图上量的坐标请先除以图宽/图高换成 nx/ny。',
   };
 }
 
