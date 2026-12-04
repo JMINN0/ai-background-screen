@@ -346,6 +346,14 @@ function savePersistedState() {
     try {
       const disk = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
       if (disk) {
+        /* 先把要写的时刻抬到「至少比盘上新 1」，时钟回拨也不会让旧值永远赢
+         *（2026-12-04 复核 M2）。 */
+        if ((disk.needsRecoveryAt || 0) >= (state.needsRecoveryAt || 0) && state.needsRecoveryAt > 0) {
+          state.needsRecoveryAt = disk.needsRecoveryAt + 1;
+        }
+        if ((disk.lastScreenPkgsAt || 0) >= _lastScreenPkgsAt && _lastScreenPkgsAt > 0) {
+          _lastScreenPkgsAt = disk.lastScreenPkgsAt + 1;
+        }
         if ((disk.needsRecoveryAt || 0) > (state.needsRecoveryAt || 0)) {
           state.needsRecovery = Boolean(disk.needsRecovery);
           state.needsRecoveryAt = disk.needsRecoveryAt;
@@ -2263,10 +2271,27 @@ export async function markLost() {
    * 盘上 displayId 为空 = 已经有人主动关了，这不是丢失。 */
   try {
     const j = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
-    if (j && !j.displayId) {
+    if (j && !j.displayId && !(state.launchedPkgs && state.launchedPkgs.length)) {
       console.error('[vd] 盘上显示屏已关闭（别的进程关的），不标记为意外丢失');
+      /* 收尾要跟正常丢失路径一致：只清 displayId 会留下 sfId/scid 和内存里的
+       * App 清单，进程一重启清单就没了（复核 L2）。 */
       state.displayId = null;
+      state.sfId = null;
+      state.scid = null;
+      state.startedAt = 0;
+      if (state.launchedPkgs && state.launchedPkgs.length) {
+        _lastScreenPkgs = [...new Set([...(_lastScreenPkgs || []), ...state.launchedPkgs])];
+        _lastScreenPkgsAt = Date.now();
+      }
+      state.launchedPkgs = [];
+      try { savePersistedState(); } catch { /* ignore */ }
       return { ok: true, lost, skipped: 'already-stopped' };
+    }
+    /* 盘上为空但内存里还有 App：可能是池里另一块屏留下的过期快照
+     *（destroy A 落盘 null，切到 B 却不落盘）。这时跳过会让 B 永远不恢复，
+     * 所以按丢屏处理（2026-12-04 复核 L1）。 */
+    if (j && !j.displayId) {
+      console.error('[vd] 盘上无屏但内存里还有 App，按意外丢失处理');
     }
   } catch { /* 读不到就按正常流程走 */ }
   state.displayId = null;

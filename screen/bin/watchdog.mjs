@@ -269,8 +269,11 @@ async function tick() {
          * 等于每小时复活一次，把那个设计彻底抵消。
          * 只在「应该有屏」或「有待恢复的屏」时才守它。
          */
-        const st = readJson(VD_STATE) || {};
-        if (!st.displayId && !st.needsRecovery) {
+        /* **读不到状态文件 ≠ 没有屏**（2026-12-04 复核 W1）：
+         * 文件可能被清理或损坏，而屏还在。只有明确读到「没有屏、也没有待恢复」
+         * 才放行空闲退出；读不到时保守地继续拉起 daemon。 */
+        const st = readJson(VD_STATE);
+        if (st && !st.displayId && !st.needsRecovery) {
           log('没有屏需要守护，尊重 daemon 的空闲退出');
           failStreak = 0;
         } else {

@@ -186,8 +186,49 @@ async function daemonPort() {
 const CLIENT_ID = (await import('node:crypto')).randomUUID().slice(0, 8);
 
 
+/**
+ * daemon 没在跑时按需拉起（2026-12-04 复核 W2）。
+ *
+ * daemon 会在「没屏 + 空闲 60 分钟」后主动退出，这是用户要的；
+ * 但 MCP 路径原来只在 daemon 已在跑时才能工作，于是退出后所有工具调用
+ * 全部失败，只能靠用户手动跑一次 CLI。CLI 有 ensureDaemon，这里也应该有。
+ */
+async function ensureDaemon() {
+  let port = await daemonPort();
+  if (port) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(5000) });
+      if (r.ok) return port;
+    } catch { /* 端口文件是旧的，下面重新拉起 */ }
+  }
+  try {
+    const { spawn } = await import('node:child_process');
+    const { openSync, mkdirSync } = await import('node:fs');
+    const { homedir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen');
+    mkdirSync(dir, { recursive: true });
+    const logFd = openSync(join(dir, 'vdisplayd.log'), 'a');
+    const child = spawn(process.execPath, [fileURLToPath(new URL('./vdisplayd.mjs', import.meta.url))], {
+      detached: true, stdio: ['ignore', logFd, logFd],
+    });
+    child.unref();
+    /* 等它监听（建屏前的启动只要几秒，不建屏更快） */
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 1000));
+      port = await daemonPort();
+      if (!port) continue;
+      try {
+        const r = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(3000) });
+        if (r.ok) return port;
+      } catch { /* 还没起来 */ }
+    }
+  } catch { /* 拉起失败，交给下面报错 */ }
+  return 0;
+}
+
 async function callDaemon(action, args) {
-  const port = await daemonPort();
+  const port = await ensureDaemon();
   if (!port) return { ok: false, hint: 'daemon 没在跑。先在设备上执行一次 `vdisplay start` 或 `vdisplay status` 把它拉起来。' };
   try {
     const fetch = globalThis.fetch;
