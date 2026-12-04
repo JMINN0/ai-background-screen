@@ -267,6 +267,7 @@ export async function create(o = {}) {
     owner: String(o.owner || o.__clientId || 'unknown').slice(0, 24),
     lastOpAt: Date.now(),
   });
+  savePool();   // 池的身份要能跨进程重启（原来这函数没人调）
 
   return { ok: true, screenId, displayId: r.displayId, dpi, requestedDpi: dpi };
 }
@@ -336,6 +337,7 @@ export async function destroy(a = {}, oo = {}) {
     await vd.stop({ forceStopApps: o.forceStopApps === true });
   } catch { /* 尽力而为 */ }
   screens.delete(screenId);
+  savePool();   // 池的身份要能跨进程重启（原来这函数没人调）
 
   // 活动上下文被销毁了，切到剩下的任意一块（或重置）
   const rest = [...screens.values()];

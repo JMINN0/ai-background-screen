@@ -294,16 +294,9 @@ let _vdRestored = false;
  * 修法：关屏时把清单挪到这个模块级变量，不清空；
  * start() 恢复时优先用它。`launchedPkgs` 仍只表示「当前屏上有什么」。
  */
-let _lastScreenPkgs = [];
-/* 恢复相关字段的写入时刻（2026-12-04 P0 状态模型）。
- * 多个进程各持一份旧内存，落盘时按字段比较时间戳、取较新的一份，
- * 避免陈旧进程把别人刚写的恢复信息覆盖掉。 */
-let _lastScreenPkgsAt = 0;
-/* 加载时的基线（2026-12-04 复核 #0）：只有本进程**改过**字段，落盘时才用自己的值；
- * 没改过就完全采纳盘上的。原来用「时间戳 bump」防时钟回拨，结果 bump 之后
- * 采纳条件永远不成立，等于把合并彻底关掉了。 */
-let _baseNeedsRecovery = null;
-let _baseLastScreenPkgs = null;
+/* **恢复清单现在是每块屏自己的**（2026-12-04 复核：原来是模块级全局，
+ * 池里 A 屏关掉后的清单会被 B 屏拿去恢复）。字段定义在 makeState 里。 */
+let _baseNeedsRecovery = null;   // needsRecovery 的加载基线（单个字段，跟活动上下文走）
 
 function loadPersistedState() {
   if (_vdRestored) return;
@@ -315,13 +308,13 @@ function loadPersistedState() {
      * 这时候才最需要。放在 if (j.displayId) 里面等于永远读不到。 */
     if (j) {
       if (Array.isArray(j.lastScreenPkgs)) {
-        _lastScreenPkgs = j.lastScreenPkgs.filter((x) => typeof x === 'string' && x);
-        _lastScreenPkgsAt = j.lastScreenPkgsAt || 0;
+        state.lastScreenPkgs = j.lastScreenPkgs.filter((x) => typeof x === 'string' && x);
+        state.lastScreenPkgsAt = j.lastScreenPkgsAt || 0;
       }
       state.needsRecovery = Boolean(j.needsRecovery);
       state.needsRecoveryAt = j.needsRecoveryAt || 0;
       _baseNeedsRecovery = state.needsRecovery;
-      _baseLastScreenPkgs = JSON.stringify(_lastScreenPkgs);
+      state.lastScreenPkgsBase = JSON.stringify(state.lastScreenPkgs);
     }
     if (j && j.displayId) {
       state.displayId = j.displayId;
@@ -422,13 +415,13 @@ function savePersistedStateUnlocked() {
 
         const _diskPAt = disk.lastScreenPkgsAt || 0;
         const _diskPkgs = Array.isArray(disk.lastScreenPkgs) ? disk.lastScreenPkgs : [];
-        if (_baseLastScreenPkgs !== null && JSON.stringify(_lastScreenPkgs) === _baseLastScreenPkgs) {
-          _lastScreenPkgs = _diskPkgs;
-          _lastScreenPkgsAt = _diskPAt;
+        if (state.lastScreenPkgsBase !== null && JSON.stringify(state.lastScreenPkgs) === state.lastScreenPkgsBase) {
+          state.lastScreenPkgs = _diskPkgs;
+          state.lastScreenPkgsAt = _diskPAt;
         } else {
-          _lastScreenPkgsAt = Math.max(Date.now(), _diskPAt + 1, _lastScreenPkgsAt || 0);
+          state.lastScreenPkgsAt = Math.max(Date.now(), _diskPAt + 1, state.lastScreenPkgsAt || 0);
         }
-        _baseLastScreenPkgs = JSON.stringify(_lastScreenPkgs);
+        state.lastScreenPkgsBase = JSON.stringify(state.lastScreenPkgs);
       }
     } catch { /* 没有旧文件或读坏了，正常写 */ }
     /* **原子写。** 别的进程（浮窗、另一个 Node 进程）会读这个文件判断屏在不在。
@@ -465,13 +458,13 @@ function savePersistedStateUnlocked() {
       stoppingAt: state.stoppingAt || 0,
       /* **关屏后的恢复清单也要落盘**（2026-12-04）。
        *
-       * 原来 `_lastScreenPkgs` 只活在模块变量里：进程一旦死掉
+       * 原来 `state.lastScreenPkgs` 只活在模块变量里：进程一旦死掉
        * （OOM / 引擎重启 / daemon 崩溃），恢复清单就没了，
        * 重建屏时完全不知道该把哪些 App 拉回来。
        * 现在跟其他状态一起原子写盘，重启后还能读回来。
        */
-      lastScreenPkgs: [...(_lastScreenPkgs || [])],
-      lastScreenPkgsAt: _lastScreenPkgsAt,
+      lastScreenPkgs: [...(state.lastScreenPkgs || [])],
+      lastScreenPkgsAt: state.lastScreenPkgsAt,
       /* 意外丢屏的标记：看门狗看到它就会重建（2026-12-04） */
       needsRecovery: Boolean(state.needsRecovery),
       needsRecoveryAt: state.needsRecoveryAt || 0,
@@ -621,6 +614,10 @@ function makeState() {
    * 落盘后看门狗据此重建；用户 stop() 时清零。2026-12-04 加。 */
   needsRecovery: false,
   needsRecoveryAt: 0,   // needsRecovery 最后一次改变的时刻
+  /* 关屏后的恢复清单（原来在模块级，多屏时会串） */
+  lastScreenPkgs: [],
+  lastScreenPkgsAt: 0,
+  lastScreenPkgsBase: null,
   // HWC 虚拟屏：部分 Qualcomm 设备的 HWC 支持合成虚拟屏，能让 3D 游戏不再黑屏。
   // hwcPrev 记的是开启前的原值，hwcChanged 表示这次是不是我们改的——只恢复自己改过的。
   hwcPrev: null,
@@ -1590,13 +1587,13 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
    */
   let _restoredApps = null;
   /* **恢复清单的两个来源**（2026-12-04 修）：
-   *   ① `_lastScreenPkgs` —— 这次进程里刚关掉的屏（主动 stop → start）
+   *   ① `state.lastScreenPkgs` —— 这次进程里刚关掉的屏（主动 stop → start）
    *   ② `state.launchedPkgs` —— 从磁盘读回来的（daemon 崩溃后重启）
    * 取并集。原来只看 ②，而 stop() 会把 ② 清空，
    * 所以「主动关屏再重建」永远恢复不出任何东西。
    */
   const _restoreCand = [...new Set([
-    ...(_lastScreenPkgs || []),
+    ...(state.lastScreenPkgs || []),
     ...((state.launchedPkgs || [])),
   ])].filter((x) => typeof x === 'string' && x);
   if (_restoreCand.length) {
@@ -1622,7 +1619,7 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
         if ((_restoredApps?.failed || []).length) {
           console.error('[vd] 有 App 恢复失败，保留清单等下次: ' + JSON.stringify(_restoredApps.failed));
         } else {
-          _lastScreenPkgs = []; _lastScreenPkgsAt = Date.now();   // 全恢复了才清
+          state.lastScreenPkgs = []; state.lastScreenPkgsAt = Date.now();   // 全恢复了才清
           state.needsRecovery = false; state.needsRecoveryAt = Date.now();
         }
       } catch (e) {
@@ -1888,12 +1885,12 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
    * 原来这里是 `state.launchedPkgs = []` —— 那等于关屏就把恢复清单删了。
    */
   if (state.launchedPkgs && state.launchedPkgs.length) {
-    _lastScreenPkgs = [...state.launchedPkgs]; _lastScreenPkgsAt = Date.now();
-    console.error('[vd] 记住关屏前的 App: ' + JSON.stringify(_lastScreenPkgs));
+    state.lastScreenPkgs = [...state.launchedPkgs]; state.lastScreenPkgsAt = Date.now();
+    console.error('[vd] 记住关屏前的 App: ' + JSON.stringify(state.lastScreenPkgs));
   }
   state.launchedPkgs = [];
   /* **立刻落盘**（2026-12-04）：上面刚清掉 displayId、把恢复清单挪到
-   * `_lastScreenPkgs`，而磁盘上的旧文件还留着旧 displayId 和旧 App 列表。
+   * `state.lastScreenPkgs`，而磁盘上的旧文件还留着旧 displayId 和旧 App 列表。
    * 不写盘会有两个后果：看门狗误判「屏还应该在」并自动重建；
    * 进程重启后读到过期状态。 */
   state.needsRecovery = false; state.needsRecoveryAt = Date.now();   // 用户主动关屏：看门狗不该再重建
@@ -2360,8 +2357,8 @@ export async function markLost() {
       state.scid = null;
       state.startedAt = 0;
       if (state.launchedPkgs && state.launchedPkgs.length) {
-        _lastScreenPkgs = [...new Set([...(_lastScreenPkgs || []), ...state.launchedPkgs])];
-        _lastScreenPkgsAt = Date.now();
+        state.lastScreenPkgs = [...new Set([...(state.lastScreenPkgs || []), ...state.launchedPkgs])];
+        state.lastScreenPkgsAt = Date.now();
       }
       state.launchedPkgs = [];
       try { savePersistedState(); } catch { /* ignore */ }
@@ -2387,8 +2384,8 @@ export async function markLost() {
    * 用户主动 stop() 会清掉这个标记，所以看门狗不会把用户关掉的屏又拉起来。
    */
   if (state.launchedPkgs && state.launchedPkgs.length) {
-    _lastScreenPkgs = [...new Set([...(_lastScreenPkgs || []), ...state.launchedPkgs])];
-    _lastScreenPkgsAt = Date.now();
+    state.lastScreenPkgs = [...new Set([...(state.lastScreenPkgs || []), ...state.launchedPkgs])];
+    state.lastScreenPkgsAt = Date.now();
   }
   state.launchedPkgs = [];
   state.needsRecovery = true; state.needsRecoveryAt = Date.now();
