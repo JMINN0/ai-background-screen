@@ -262,8 +262,21 @@ async function tick() {
       failStreak += 1;
       log(`daemon 无响应（连续 ${failStreak}/${FAIL_THRESHOLD} 次）`);
       if (failStreak >= FAIL_THRESHOLD && Date.now() - lastRestartAt >= RESTART_COOLDOWN_MS) {
-        log('判定 daemon 已死，尝试重启');
-        if (startDaemon()) failStreak = 0;
+        /* **没有屏在跑时不要跟 daemon 的空闲退出对着干**（2026-12-04 P0 决策）。
+         *
+         * daemon 自己会在「没屏 + 空闲 60 分钟」后退出，这是用户明确要的
+         *（不能让虚拟屏和悬浮窗永远占后台）。看门狗如果无条件拉起，
+         * 等于每小时复活一次，把那个设计彻底抵消。
+         * 只在「应该有屏」或「有待恢复的屏」时才守它。
+         */
+        const st = readJson(VD_STATE) || {};
+        if (!st.displayId && !st.needsRecovery) {
+          log('没有屏需要守护，尊重 daemon 的空闲退出');
+          failStreak = 0;
+        } else {
+          log('判定 daemon 已死，尝试重启');
+          if (startDaemon()) failStreak = 0;
+        }
       }
     }
 
