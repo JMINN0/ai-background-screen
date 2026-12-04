@@ -159,3 +159,26 @@
 - [ ] stop() 不清持久化状态
 - [ ] 文档：工具数 39 vs 40、两个 README 都说「还没发 npm」、llms.txt 版本包名全错、
       fetch-sdk 的 r8 URL 404、GitHub 无 tag/release
+
+### 架构级问题（2026-12-04 复查）
+
+> 已修的两项在 2026-12-04 真机验证过：杀掉 DisplayHost → 看门狗 15 秒内发现 →
+> 重建屏 255 → 计算器自动回到前台；随后主动关屏，看门狗没有再把它拉起来。
+- [x] **状态落盘时机不对**（2026-12-04 已修）：`savePersistedState()` 全文只有 3 个调用点
+      （`src/vd.js` 的 724 / 879 / 1432），`launch()` 投完 App 不落盘。
+      daemon 被 OOM 杀掉时内存里的 `launchedPkgs` 丢，磁盘还是旧值，
+      重建屏不知道该把哪些 App 拉回来。`_lastScreenPkgs` 只覆盖正常关屏。
+      修法：`launch` / stopApp 之后立即原子写一次。**已做**：launchedPkgs 投一个写一次，
+      关屏后的恢复清单 lastScreenPkgs 也落盘；stop() 现在会清 displayId 并立刻写盘。
+- [x] **看门狗盯错对象且覆盖不全**（2026-12-04 已修）：`screen/bin/watchdog.mjs` 只 ping daemon 的
+      `/health`，完全不看 DisplayHost（它才是持有虚拟屏的那个进程，一死屏就没）。
+      另外 `screen/bin/mcp-server.mjs` 里 0 处 `watchdog`，只有 CLI 路径
+      （`bin/vdisplay.mjs`）会拉起它 → 走 MCP 工具的用户根本没有看门狗。
+      间隔仍是 45s，用户要求调短。**已做**：15 秒一轮，daemon 3 次失败重启、
+      DisplayHost 2 次失败重建；mcp-server 启动时也会拉起看门狗（单例锁）。
+      顺带修了两个真 bug：看门狗原来的 `setInterval(...).unref()` 会让进程在第一轮后就退出；
+      屏意外丢失时 daemon 直接把状态文件删了，导致「想重建却没有任何依据」。
+      现在 `markLost()` 保留恢复清单并打 needsRecovery 标记，用户主动 stop 则清零。
+- [ ] **两套取帧路径**：`framesrv` 走 ImageReader 镜像，scrcpy 同时又在编码 H.265
+      推 `/stream.h265`。同一块屏读两遍 = 两份 CPU/内存/故障点。
+      是否合并到 H.265 消费：【推断】需要先实测代价（Node 侧软解可能更贵）。

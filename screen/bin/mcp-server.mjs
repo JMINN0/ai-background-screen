@@ -32,6 +32,25 @@
  */
 
 import { createInterface } from 'node:readline';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+/**
+ * 把看门狗拉起来（2026-12-04 加）。
+ *
+ * 原来只有 CLI 路径（bin/vdisplay.mjs）会起看门狗，走 MCP 工具的用户
+ * 根本没有守护进程。看门狗自己是单例（锁文件 + pid 校验），
+ * 多个 MCP server 进程重复 spawn 也只会活一个。
+ *
+ * 起不来不影响任何主功能，所以静默失败。
+ */
+function ensureWatchdog() {
+  try {
+    const wd = fileURLToPath(new URL('./watchdog.mjs', import.meta.url));
+    const child = spawn(process.execPath, [wd], { detached: true, stdio: 'ignore' });
+    child.unref();
+  } catch { /* 看门狗起不来不影响工具本身 */ }
+}
 
 // tools.js 里的执行体。注意：这些函数返回 `{ text }`，要转成 MCP 的 content 数组。
 let T = null;
@@ -416,6 +435,7 @@ async function handle(msg) {
 }
 
 async function main() {
+  ensureWatchdog();
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity });
 
   // **stdin 关了不能立刻 exit。**

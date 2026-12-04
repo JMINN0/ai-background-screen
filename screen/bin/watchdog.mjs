@@ -1,81 +1,139 @@
 #!/usr/bin/env node
 /**
- * **看门狗 —— daemon 死了就把它拉起来**（2026-12-02 加）。
+ * **看门狗 —— 盯住两条命：daemon 和 DisplayHost**（2026-12-02 加，2026-12-04 扩）。
  *
- * ## 为什么需要
+ * ## 为什么要盯两条
  *
- * 虚拟屏的生命完全绑在 daemon 的 socket 连接上：daemon 一死，
- * scrcpy 检测到 EPIPE 就 `VirtualDisplay.release()`，屏立刻消失，
- * 屏上的 App 也跟着没（Task 被销毁）。
+ * 虚拟屏的持有者是 **DisplayHost**（独立的 app_process 进程），不是 daemon。
+ * DisplayHost 一死，VirtualDisplay 被销毁，屏上的 App 的 Task 跟着没。
+ * 而 daemon 是一次性的 Node 进程，负责协调和工具调用。
  *
- * 而 daemon 有三条会死掉的路径，**没有一条会自动重启**：
- *   · 空闲 10 分钟主动退出（IDLE_EXIT_MS）
- *   · 被系统 OOM 杀
- *   · 未捕获异常导致进程崩溃
+ * 两条命都会死，死法不同：
+ *   · daemon：空闲 10 分钟主动退出 / 被 OOM 杀 / 未捕获异常
+ *   · DisplayHost：被系统回收 / app_process 崩溃 / 被手动 pkill
  *
- * 用户的要求是「尽可能保证虚拟屏和悬浮窗一直在跑，哪怕对话结束了」。
- * 那就必须有人盯着 daemon。
+ * 只盯 daemon 等于漏掉最要命的那条。
  *
- * ## 这个进程做什么
+ * ## 检查频率（用户 2026-12-04 要求调短）
  *
- * 极其简单，每 N 秒 ping 一次 `/health`：
- *   · 通 → 什么都不做
- *   · 连续 K 次不通 → 拉起 daemon
+ * 15 秒一轮。原来 45 秒一轮、3 次失败才动手，最坏情况要等 135 秒。
+ * 现在 daemon 3 次（~45 秒）、DisplayHost 2 次（~30 秒）。
  *
- * **它自己绝不做重活**：不建屏、不读 dumpsys、不碰设备。
- * 这样即使主逻辑有 bug，看门狗也不会成为新的故障源。
+ * ## 它自己绝不做重活
+ *
+ * 不建屏、不读 dumpsys、不碰设备状态。发现 DisplayHost 没了就**请求 daemon 重建**
+ * （POST /cmd {"action":"start"}），重建逻辑仍然只有一份，在 tools.js 里。
+ *
+ * ## 只在「本来应该有屏」时才修
+ *
+ * 判据是持久化状态文件里的 displayId。用户主动关屏时 `vd.stop()` 会清空它并落盘，
+ * 所以看门狗不会把用户关掉的屏又拉起来。
  *
  * ## 用法
  *
  * ```
  * node bin/watchdog.mjs            # 前台跑（调试用）
- * node bin/watchdog.mjs --detach   # 后台跑（生产用）
+ * node bin/watchdog.mjs --detach   # 后台跑（生产用，单例）
  * ```
  */
 
-import { spawn } from 'node:child_process';
-import { readFileSync, existsSync, unlinkSync } from 'node:fs';
+import { spawn, execFile } from 'node:child_process';
+import { readFileSync, existsSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const DAEMON = join(HERE, 'vdisplayd.mjs');
-const STATE_FILE = join(homedir(), '.dsh', 'plugin-screen', 'cli-daemon.json');
+const DIR = join(homedir(), '.dsh', 'plugin-screen');
+const STATE_FILE = join(DIR, 'cli-daemon.json');   // daemon 的 pid/port
+const VD_STATE = join(DIR, 'vdisplay.json');       // 虚拟屏状态（displayId 等）
+const LOCK_FILE = join(DIR, 'watchdog.lock');      // 单例锁
 
-const PING_INTERVAL_MS = 45 * 1000;   // 每 45 秒 ping 一次
-const FAIL_THRESHOLD = 3;             // 连续 3 次失败才重启（容忍 ~135 秒的忙状态）
-const RESTART_COOLDOWN_MS = 90 * 1000; // 重启后至少等 90 秒（建屏要 60-120 秒）
+const PING_INTERVAL_MS = 15 * 1000;        // 每 15 秒一轮
+const FAIL_THRESHOLD = 3;                  // daemon 连续 3 次失败才重启（建屏时可能长时间忙）
+const HOST_FAIL_THRESHOLD = 2;             // DisplayHost 连续 2 次探不到就修
+const RESTART_COOLDOWN_MS = 90 * 1000;     // 拉起 daemon 后的冷却
+const HOST_REPAIR_COOLDOWN_MS = 5 * 60 * 1000; // 重建成功后等 5 分钟（重建要 60-120 秒）
+const HOST_REPAIR_RETRY_MS = 60 * 1000;    // 重建**失败**后只等 60 秒：常见失败是屏被别人占着，
+                                          // 操作锁 61 秒无操作就释放，等 5 分钟纯属浪费
+const HOST_PORT = 38890;
+const ADB_LOOPBACK = '127.0.0.1:5555';
 
 let failStreak = 0;
+let hostFailStreak = 0;
 let lastRestartAt = 0;
+let lastHostRepairAt = 0;
+let lastRepairOk = true;   // 上一次重建成功还是失败，决定冷却多久
+let busy = false;          // 一轮没跑完不开下一轮（建屏可能要好几分钟）
+let adbTargetCache = null;
+let adbTargetAt = 0;
 
 function log(msg) {
   const t = new Date().toISOString().slice(11, 19);
   console.log(`[watchdog ${t}] ${msg}`);
 }
 
-/** 读 daemon 端口（从发现文件）。 */
-function daemonPort() {
+/** 读 JSON 文件，坏了返回 null。 */
+function readJson(p) {
   try {
-    if (!existsSync(STATE_FILE)) return 0;
-    const j = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-    return Number(j?.port) || 0;
-  } catch { return 0; }
+    if (!existsSync(p)) return null;
+    return JSON.parse(readFileSync(p, 'utf8'));
+  } catch { return null; }
 }
 
-/** ping /health，返回 true 表示活着。 */
-async function ping() {
+/** 读 daemon 端口。 */
+function daemonPort() {
+  return Number(readJson(STATE_FILE)?.port) || 0;
+}
+
+
+/** ping daemon /health。 */
+async function pingDaemon() {
   const port = daemonPort();
   if (!port) return false;
   try {
     const r = await fetch(`http://127.0.0.1:${port}/health`, {
-      /* **超时不能太短**：daemon 建屏要 60-120 秒，期间 event loop 可能被
-       * 同步 IO 阻塞。/health 虽然不占锁，但 4 秒太容易误判。
-       */
+      /* 建屏要 60-120 秒，期间 event loop 可能被同步 IO 阻塞，超时不能太短 */
       signal: AbortSignal.timeout(15000),
     });
     return r.ok;
+  } catch { return false; }
+}
+
+/** 解析一次 adb 目标（缓存 60 秒）。 */
+async function adbTarget() {
+  if (adbTargetCache && Date.now() - adbTargetAt < 60 * 1000) return adbTargetCache;
+  try {
+    const { stdout } = await exec('adb', ['devices'], { timeout: 10000 });
+    const lines = String(stdout).split('\n').slice(1)
+      .map((l) => l.trim()).filter((l) => /\sdevice$/.test(l))
+      .map((l) => l.split(/\s+/)[0]);
+    /* 优先回环：插件全程用 127.0.0.1:5555，坐标和 forward 都按它算 */
+    const t = lines.find((x) => x === ADB_LOOPBACK) || lines[0] || null;
+    adbTargetCache = t; adbTargetAt = Date.now();
+    return t;
+  } catch { return null; }
+}
+
+/**
+ * DisplayHost 活着吗。
+ * @returns {Promise<boolean|null>} true/false，null = 没法判断（adb 不通）
+ */
+async function pingHost() {
+  const target = await adbTarget();
+  if (!target) return null;
+  try {
+    const { stdout } = await exec('adb', [
+      '-s', target, 'shell',
+      `curl -s --noproxy '*' -m 5 "http://127.0.0.1:${HOST_PORT}/status" 2>/dev/null`,
+    ], { timeout: 20000, maxBuffer: 1024 * 1024 });
+    const txt = String(stdout).trim();
+    if (!txt) return false;
+    try { return Boolean(JSON.parse(txt)?.ok); } catch { return false; }
   } catch { return false; }
 }
 
@@ -91,32 +149,20 @@ function startDaemon() {
      *   3. spawn 第二个 daemon → 它的单例检查读到空 → 通过
      *   4. 两个 daemon 并发建屏 → **两块虚拟屏 + 两套悬浮窗**
      *
-     * 这正是 vdisplayd.mjs 注释里记过的那个事故（pid 5036 + 8519）。
-     * 看门狗差点把它重新打开。
-     *
      * 现在：**只有确认原进程真的死了（kill -0 失败）才清状态文件**。
      */
+    const oldPid = Number(readJson(STATE_FILE)?.pid) || 0;
     let oldAlive = false;
-    try {
-      const j = JSON.parse(readFileSync(STATE_FILE, 'utf8'));
-      const pid = Number(j?.pid) || 0;
-      if (pid > 0) {
-        try { process.kill(pid, 0); oldAlive = true; } catch { oldAlive = false; }
-      }
-    } catch { /* 文件不存在或坏了 → 当作没有旧实例 */ }
-
+    if (oldPid > 0) {
+      try { process.kill(oldPid, 0); oldAlive = true; } catch { oldAlive = false; }
+    }
     if (oldAlive) {
       log('原 daemon 进程还活着（只是没响应 /health），不重启，避免双实例');
       lastRestartAt = Date.now();
       return false;
     }
-
     try { unlinkSync(STATE_FILE); } catch { /* 文件不存在，正常 */ }
-
-    const child = spawn(process.execPath, [DAEMON], {
-      detached: true,
-      stdio: 'ignore',
-    });
+    const child = spawn(process.execPath, [DAEMON], { detached: true, stdio: 'ignore' });
     child.unref();
     log(`已拉起 daemon（pid ${child.pid}）`);
     lastRestartAt = Date.now();
@@ -127,39 +173,120 @@ function startDaemon() {
   }
 }
 
+/** 请求 daemon 重建屏（DisplayHost 已死 → 屏一定已经没了）。 */
+async function repairHost() {
+  const port = daemonPort();
+  if (!port) { log('没有 daemon 端口，无法修屏'); return false; }
+  log('判定 DisplayHost 已死，请求 daemon 重建屏（会尽量把 App 拉回来）');
+  try {
+    const r = await fetch(`http://127.0.0.1:${port}/cmd`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-client-id': 'watchdog' },
+      body: JSON.stringify({ action: 'start', args: {} }),
+      /* 建屏 + 自检 + 恢复 App，给足时间 */
+      signal: AbortSignal.timeout(300000),
+    });
+    const j = await r.json().catch(() => null);
+    log(`重建结果: ok=${Boolean(j?.ok)} ${j?.ok ? '' : String(j?.error || '').slice(0, 120)}`);
+    return Boolean(j?.ok);
+  } catch (e) {
+    log(`重建失败: ${e?.message || e}`);
+    return false;
+  }
+}
+
 async function tick() {
-  const alive = await ping();
-  if (alive) {
-    if (failStreak > 0) log('daemon 重新响应了');
-    failStreak = 0;
-    return;
+  if (busy) return;
+  busy = true;
+  try {
+    /* ---- 第一条命：daemon ---- */
+    const daemonAlive = await pingDaemon();
+    if (daemonAlive) {
+      if (failStreak > 0) log('daemon 重新响应了');
+      failStreak = 0;
+    } else {
+      failStreak += 1;
+      log(`daemon 无响应（连续 ${failStreak}/${FAIL_THRESHOLD} 次）`);
+      if (failStreak >= FAIL_THRESHOLD && Date.now() - lastRestartAt >= RESTART_COOLDOWN_MS) {
+        log('判定 daemon 已死，尝试重启');
+        if (startDaemon()) failStreak = 0;
+      }
+    }
+
+    /* ---- 第二条命：DisplayHost ---- */
+    const st = readJson(VD_STATE) || {};
+
+    /* ① 意外丢屏：daemon 已经在状态文件里打了 needsRecovery 标记。
+     *    这时不用探 DisplayHost —— 宿主可能还活着但没有屏，探活会误判成正常。 */
+    if (st.needsRecovery) {
+      log('检测到 needsRecovery：屏意外丢失，准备重建');
+      if (!daemonAlive) { log('daemon 不在，等 daemon 起来再说'); return; }
+      const _cool = lastRepairOk ? HOST_REPAIR_COOLDOWN_MS : HOST_REPAIR_RETRY_MS;
+      if (Date.now() - lastHostRepairAt < _cool) { log('刚修过，等冷却'); return; }
+      lastHostRepairAt = Date.now();
+      lastRepairOk = await repairHost();
+      if (lastRepairOk) { hostFailStreak = 0; log('重建完成'); }
+      return;
+    }
+
+    /* ② 用户主动关屏：stop() 会清掉 displayId 并落盘，没有「应该有屏」的证据，不探也不修。 */
+    if (!st.displayId) {
+      if (hostFailStreak > 0) log('屏已关闭，停止盯 DisplayHost');
+      hostFailStreak = 0;
+      return;
+    }
+
+    /* ③ 屏应该还在：探 DisplayHost，连续失败就修。 */
+    const hostAlive = await pingHost();
+    if (hostAlive === null) return;           // adb 不通，不算失败
+    if (hostAlive) {
+      if (hostFailStreak > 0) log('DisplayHost 重新响应了');
+      hostFailStreak = 0;
+      return;
+    }
+    hostFailStreak += 1;
+    log(`DisplayHost 无响应（连续 ${hostFailStreak}/${HOST_FAIL_THRESHOLD} 次）`);
+    if (hostFailStreak < HOST_FAIL_THRESHOLD) return;
+    if (!daemonAlive) { log('daemon 也不在，先等 daemon 起来'); return; }
+    if (Date.now() - lastHostRepairAt < HOST_REPAIR_COOLDOWN_MS) { log('刚修过，等冷却'); return; }
+    lastHostRepairAt = Date.now();
+    if (await repairHost()) hostFailStreak = 0;
+  } finally {
+    busy = false;
   }
+}
 
-  failStreak += 1;
-  log(`daemon 无响应（连续 ${failStreak}/${FAIL_THRESHOLD} 次）`);
-
-  if (failStreak < FAIL_THRESHOLD) return;
-
-  /* 刚重启过就多等一会，避免 daemon 启动慢被连着拉起多次 */
-  if (Date.now() - lastRestartAt < RESTART_COOLDOWN_MS) {
-    log('刚重启过，等冷却');
-    return;
-  }
-
-  log('判定 daemon 已死，尝试重启');
-  if (startDaemon()) failStreak = 0;
+/** 单例：已有活着的看门狗就直接退出。 */
+function claimSingleton() {
+  try {
+    const pid = Number(readJson(LOCK_FILE)?.pid) || 0;
+    if (pid > 0 && pid !== process.pid) {
+      try {
+        process.kill(pid, 0);
+        console.log(`watchdog 已在运行（pid ${pid}），本实例退出`);
+        return false;
+      } catch { /* 旧的锁，进程已死 */ }
+    }
+  } catch { /* ignore */ }
+  try { writeFileSync(LOCK_FILE, JSON.stringify({ pid: process.pid, at: Date.now() })); } catch { /* ignore */ }
+  return true;
 }
 
 function main() {
-  log(`启动，每 ${PING_INTERVAL_MS / 1000}s 检查一次 daemon`);
-  // 立刻检查一次
+  if (!claimSingleton()) return;
+  log(`启动，每 ${PING_INTERVAL_MS / 1000}s 检查一次（daemon + DisplayHost）`);
   tick().catch((e) => log(`tick 异常: ${e?.message || e}`));
-  setInterval(() => {
-    tick().catch((e) => log(`tick 异常: ${e?.message || e}`));
-  }, PING_INTERVAL_MS).unref?.();
+  /* **不能 unref**：unref 的定时器不维持事件循环，进程会在第一轮结束后直接退出
+   * （原来的写法就是这样，看门狗其实活不过第一轮）。 */
+  setInterval(() => { tick().catch((e) => log(`tick 异常: ${e?.message || e}`)); }, PING_INTERVAL_MS);
 
   process.on('uncaughtException', (e) => log(`uncaught: ${e?.message || e}`));
   process.on('unhandledRejection', (e) => log(`unhandled: ${e?.message || e}`));
+  process.on('exit', () => {
+    try {
+      if (Number(readJson(LOCK_FILE)?.pid) === process.pid) unlinkSync(LOCK_FILE);
+    } catch { /* ignore */ }
+  });
 }
 
 if (process.argv.includes('--detach')) {

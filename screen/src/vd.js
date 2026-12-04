@@ -297,6 +297,15 @@ function loadPersistedState() {
   _vdRestored = true;
   try {
     const j = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
+    /* **恢复相关的字段要在 displayId 判断之外读**（2026-12-04）：
+     * 屏意外丢失时文件里 displayId 是空的，但恢复清单和 needsRecovery 正是
+     * 这时候才最需要。放在 if (j.displayId) 里面等于永远读不到。 */
+    if (j) {
+      if (Array.isArray(j.lastScreenPkgs)) {
+        _lastScreenPkgs = j.lastScreenPkgs.filter((x) => typeof x === 'string' && x);
+      }
+      state.needsRecovery = Boolean(j.needsRecovery);
+    }
     if (j && j.displayId) {
       state.displayId = j.displayId;
       state.sfId = j.sfId || null;
@@ -310,6 +319,7 @@ function loadPersistedState() {
       if (Array.isArray(j.launchedPkgs)) {
         state.launchedPkgs = j.launchedPkgs.filter((x) => typeof x === 'string' && x);
       }
+      /* 关屏后留下的恢复清单（2026-12-04）：上面已经读过了 */
       if (j.width) state.width = j.width;
       if (j.height) state.height = j.height;
       state.startedAt = j.startedAt || 0;
@@ -350,6 +360,16 @@ function savePersistedState() {
        * 只能让调用方重新 vdisplay_launch。
        */
       launchedPkgs: [...(state.launchedPkgs || [])],
+      /* **关屏后的恢复清单也要落盘**（2026-12-04）。
+       *
+       * 原来 `_lastScreenPkgs` 只活在模块变量里：进程一旦死掉
+       * （OOM / 引擎重启 / daemon 崩溃），恢复清单就没了，
+       * 重建屏时完全不知道该把哪些 App 拉回来。
+       * 现在跟其他状态一起原子写盘，重启后还能读回来。
+       */
+      lastScreenPkgs: [...(_lastScreenPkgs || [])],
+      /* 意外丢屏的标记：看门狗看到它就会重建（2026-12-04） */
+      needsRecovery: Boolean(state.needsRecovery),
       width: state.width, height: state.height, startedAt: state.startedAt,
       at: Date.now(),
     });
@@ -484,6 +504,9 @@ function makeState() {
   byHost: false,
   dpi: 320,                                    // 建屏时用的 dpi，池用来做身份金丝雀
   launchedPkgs: [],
+  /* 屏是**意外**没的（DisplayHost 被杀 / 被系统回收），不是用户主动关的。
+   * 落盘后看门狗据此重建；用户 stop() 时清零。2026-12-04 加。 */
+  needsRecovery: false,
   // HWC 虚拟屏：部分 Qualcomm 设备的 HWC 支持合成虚拟屏，能让 3D 游戏不再黑屏。
   // hwcPrev 记的是开启前的原值，hwcChanged 表示这次是不是我们改的——只恢复自己改过的。
   hwcPrev: null,
@@ -1472,10 +1495,19 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
         _restoredApps = await restoreApps(_prev);
         console.error('[vd] 自动恢复 App: ' + JSON.stringify(_restoredApps));
         _lastScreenPkgs = [];   // 恢复过了就清，避免下次重复拉
+        state.needsRecovery = false;  // 已经恢复，标记失效
       } catch (e) {
         console.error('[vd] 自动恢复失败: ' + (e?.message || e));
       }
     }
+  }
+
+  /* **屏已经重建成功，意外丢屏的标记必须清掉**（2026-12-04）。
+   * 不清的话看门狗每隔一个冷却期就会再重建一次，无限循环。
+   * 注意要在这里再落一次盘：上面建屏时的落盘发生在恢复之前。 */
+  if (state.needsRecovery) {
+    state.needsRecovery = false;
+    savePersistedState();
   }
 
   return {
@@ -1571,9 +1603,12 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
         } else {
           await shell(`am force-stop ${pkg}`);
           await sleep(600);
+          /* **只有真的执行了 force-stop 才算 killed**（2026-12-04）。
+           * 原来无论跳过与否都 push，于是「用户正在主屏用、故意没杀」的 App
+           * 也被报成 killed，和 stillRunning 自相矛盾。 */
+          killed.push(pkg);
         }
       }
-      killed.push(pkg);
     }
   }
   // 逐个包判断：以前只要有一个命中就把整个列表都报成"还在跑"（复核实测）。
@@ -1719,15 +1754,32 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
     console.error('[vd] 记住关屏前的 App: ' + JSON.stringify(_lastScreenPkgs));
   }
   state.launchedPkgs = [];
+  /* **立刻落盘**（2026-12-04）：上面刚清掉 displayId、把恢复清单挪到
+   * `_lastScreenPkgs`，而磁盘上的旧文件还留着旧 displayId 和旧 App 列表。
+   * 不写盘会有两个后果：看门狗误判「屏还应该在」并自动重建；
+   * 进程重启后读到过期状态。 */
+  state.needsRecovery = false;   // 用户主动关屏：看门狗不该再重建
+  savePersistedState();
   /* 屏都销毁了，下一块屏是全新的会话，L3 警告应该重新算。 */
   try { clearL3Warned(); } catch { /* 不影响销毁 */ }
   return {
     ok: true,
     killed,
     stillRunning: still,
-    hint: still.length
-      ? `虚拟屏已销毁。这些 App 仍在后台运行：${still.join('、')}。如果要清掉，下次 stop 时传 forceStopApps:true（DSH 和 Shizuku 会被跳过）。`
-      : '虚拟屏已销毁，没有需要清理的后台 App。',
+    hint: (() => {
+      if (!still.length) return '虚拟屏已销毁，没有需要清理的后台 App。';
+      const base = `虚拟屏已销毁。这些 App 仍在后台运行：${still.join('、')}。`;
+      /* forceStopApps 已经开过了还留着，就别再劝用户开一次（2026-12-04）：
+       * 实测 force-stop 之后 pidof 还能查到一小会儿，两个列表会同时出现同一个包，
+       * 旧文案会让人以为开关没生效。 */
+      if (forceStopApps) {
+        const both = still.filter((p) => killed.includes(p));
+        return base + (both.length
+          ? `（${both.join('、')} 的界面任务已结束，进程还没完全退出，系统会自己回收）`
+          : '（已请求 force-stop，但进程仍未退出）');
+      }
+      return base + '如果要清掉，下次 stop 时传 forceStopApps:true（DSH 和 Shizuku 会被跳过）。';
+    })(),
   };
 }
 
@@ -2111,7 +2163,20 @@ export async function markLost() {
   state.sfId = null;
   state.scid = null;
   state.startedAt = 0;
-  try { clearPersistedState(); } catch { /* 落盘失败不影响内存状态修正 */ }
+  /* **屏意外消失 ≠ 用户不要它了**（2026-12-04）。
+   *
+   * 原来这里直接 clearPersistedState()，把「屏上有哪些 App」一起删掉，
+   * 重建时根本不知道该恢复什么，看门狗也没有任何信号可以依据。
+   *
+   * 现在：App 列表挪进恢复清单，并打 needsRecovery 标记。
+   * 用户主动 stop() 会清掉这个标记，所以看门狗不会把用户关掉的屏又拉起来。
+   */
+  if (state.launchedPkgs && state.launchedPkgs.length) {
+    _lastScreenPkgs = [...new Set([...(_lastScreenPkgs || []), ...state.launchedPkgs])];
+  }
+  state.launchedPkgs = [];
+  state.needsRecovery = true;
+  try { savePersistedState(); } catch { /* 落盘失败不影响内存状态修正 */ }
   return { ok: true, lost };
 }
 
@@ -2325,6 +2390,10 @@ export async function launch(pkg, activity, mode = 'move') {
     await sleep(600);
   }
   if (!state.launchedPkgs.includes(pkg)) state.launchedPkgs.push(pkg);
+  /* **投一个就写一次盘**（2026-12-04）：原来只有 start/restartEncoder 才落盘，
+   * daemon 被 OOM 杀掉时内存里的列表跟着没，重建屏不知道该拉回哪些 App。
+   * 一次原子写只有几毫秒，换的是崩溃后还能恢复。 */
+  savePersistedState();
 
   // 省略 activity 时不能只写 `-n <pkg>`——实测报 Bad component name。
   // 先用 resolve-activity 查出默认入口，查不到再退回 monkey 的 launcher intent。
