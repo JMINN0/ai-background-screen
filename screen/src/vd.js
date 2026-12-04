@@ -274,6 +274,9 @@ async function sfIds() {
  * 修法：把 displayId/sfId/scid 写盘，模块加载时读回来。
  */
 const VD_STATE_FILE = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen', 'vdisplay.json');
+/* **墓碑单独一个文件**（2026-12-04 复核）：它原来放在 vdisplay.json 里，
+ * 任何进程的一次普通落盘都会把它写成 0 抹掉，正好破坏它要防的那个场景。 */
+const VD_STOPPING_FILE = join(dirname(VD_STATE_FILE), 'stopping.json');
 let _vdRestored = false;
 
 /* **上一块屏上有过哪些 App**（2026-12-04 加，实测发现恢复功能从来不生效）。
@@ -1584,8 +1587,7 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
    * daemon 在另一个进程里持有一份旧内存，它可能在屏销毁之后、本次落盘之前
    * 抢先把屏判成「意外丢失」并打上 needsRecovery —— 看门狗就会把用户刚关掉的
    * 屏重建回来。墓碑带时间戳，只在一段时间内有效，进程崩了也不会永久挡住恢复。 */
-  state.stoppingAt = Date.now();
-  savePersistedState();
+  try { writeFileSync(VD_STOPPING_FILE, JSON.stringify({ pid: process.pid, at: Date.now() })); } catch { /* ignore */ }
   // 默认**不杀**投过的 App：里面有可能是 DSH、Shizuku、微信这类不能随便杀的。
   // 需要清后台时调用方显式传 forceStopApps:true，并且自己判断这个包该不该杀。
   if (forceStopApps) {
@@ -1782,7 +1784,8 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
    * 不写盘会有两个后果：看门狗误判「屏还应该在」并自动重建；
    * 进程重启后读到过期状态。 */
   state.needsRecovery = false;   // 用户主动关屏：看门狗不该再重建
-  state.stoppingAt = 0;          // 关屏结束，墓碑撤掉
+  state.stoppingAt = 0;
+  try { rmSync(VD_STOPPING_FILE, { force: true }); } catch { /* ignore */ }   // 关屏结束，墓碑撤掉
   savePersistedState();
   /* 屏都销毁了，下一块屏是全新的会话，L3 警告应该重新算。 */
   try { clearL3Warned(); } catch { /* 不影响销毁 */ }
@@ -2186,13 +2189,15 @@ export async function markLost() {
   /* 别的进程正在主动关屏 → 这不是意外丢失（2026-12-04 对抗审查 H3）。
    * 墓碑 5 分钟内有效：进程中途崩掉也不会永久挡住真正的恢复。 */
   try {
-    const j = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
-    if (j?.stoppingAt && Date.now() - j.stoppingAt < 5 * 60 * 1000) {
+    const j = JSON.parse(readFileSync(VD_STOPPING_FILE, 'utf8'));
+    let ownerAlive = false;
+    try { process.kill(Number(j?.pid) || 0, 0); ownerAlive = true; } catch { ownerAlive = false; }
+    /* 墓碑的主人还活着才算「正在关屏」：进程被杀留下的墓碑不会挡 5 分钟。 */
+    if (ownerAlive && j?.at && Date.now() - j.at < 5 * 60 * 1000) {
       console.error('[vd] 另一个进程正在主动关屏，不标记为意外丢失');
-      state.stoppingAt = 0;
       return { ok: true, lost, skipped: 'stopping' };
     }
-  } catch { /* 没有状态文件就按正常流程走 */ }
+  } catch { /* 没有墓碑就按正常流程走 */ }
   state.displayId = null;
   state.sfId = null;
   state.scid = null;

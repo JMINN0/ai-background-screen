@@ -71,6 +71,7 @@ let lastRestartAt = 0;
 let lastHostRepairAt = 0;
 let lastRepairOk = true;   // 上一次重建成功还是失败，决定冷却多久
 let repairFailCount = 0;   // 连续失败次数，用来退避和放弃
+let prevNeedsRecovery = false;  // 上一轮的状态，用来判断「新的一轮丢屏」
 let busy = false;          // 一轮没跑完不开下一轮（建屏可能要好几分钟）
 let adbTargetCache = null;
 let adbTargetAt = 0;
@@ -137,6 +138,21 @@ async function pingHost() {
     const txt = String(stdout).trim();
     if (!txt) return false;
     try { return Boolean(JSON.parse(txt)?.ok); } catch { return false; }
+  } catch { return false; }
+}
+
+/**
+ * 这块 display 在系统里还存在吗。
+ * 路径③ 只是探不到 DisplayHost，可能是一次 adb 堵塞的假阴性；
+ * 真去 start 会重起推流并可能自动投一个 App，把前台换掉（2026-12-04 复核）。
+ */
+async function displayExists(displayId) {
+  const target = await adbTarget();
+  if (!target || !displayId) return false;
+  try {
+    const { stdout } = await exec('adb', ['-s', target, 'shell',
+      `dumpsys display 2>/dev/null | grep -c "mDisplayId=${displayId}"`], { timeout: 20000 });
+    return Number(String(stdout).trim()) > 0;
   } catch { return false; }
 }
 
@@ -227,6 +243,8 @@ async function tick() {
 
     /* ① 意外丢屏：daemon 已经在状态文件里打了 needsRecovery 标记。
      *    这时不用探 DisplayHost —— 宿主可能还活着但没有屏，探活会误判成正常。 */
+    if (st.needsRecovery && !prevNeedsRecovery) repairFailCount = 0;   // 新的一轮，重新给机会
+    prevNeedsRecovery = Boolean(st.needsRecovery);
     if (st.needsRecovery) {
       log('检测到 needsRecovery：屏意外丢失，准备重建');
       if (!daemonAlive) { log('daemon 不在，等 daemon 起来再说'); return; }
@@ -267,6 +285,12 @@ async function tick() {
     if (hostFailStreak < HOST_FAIL_THRESHOLD) return;
     if (!daemonAlive) { log('daemon 也不在，先等 daemon 起来'); return; }
     if (Date.now() - lastHostRepairAt < HOST_REPAIR_COOLDOWN_MS) { log('刚修过，等冷却'); return; }
+    /* 先确认屏真的不在了：探不到宿主可能只是 adb 抖动。 */
+    if (await displayExists(st.displayId)) {
+      log(`屏 ${st.displayId} 还在系统里，只是探不到 DisplayHost，不重建`);
+      hostFailStreak = 0;
+      return;
+    }
     lastHostRepairAt = Date.now();
     /* 分支③ 只是「探不到宿主」，没有 needsRecovery 那种「daemon 判定屏已丢」的证据，
      * 所以不抢租约（对抗审查 F1）：探活可能是 adb 堵塞造成的假阴性。 */
