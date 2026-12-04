@@ -154,7 +154,9 @@ async function displayExists(displayId) {
     /* **必须精确匹配**（2026-12-04 复核 D1）：`grep -c "mDisplayId=278"`
      * 会把 mDisplayId=2780 也算进去，于是丢了的屏被判定成还在、永不修复。 */
     const { stdout } = await exec('adb', ['-s', target, 'shell',
-      `dumpsys display 2>/dev/null | grep -cE "mDisplayId=${displayId}([^0-9]|$)"`], { timeout: 20000 });
+      /* `grep -c` 零匹配时退出码是 1，execFile 会 reject → 被当成「查询失败」。
+       * 加 `|| true` 让「确实不存在」和「查不到」区分开（2026-12-04 复核实测）。 */
+      `dumpsys display 2>/dev/null | grep -cE "mDisplayId=${displayId}([^0-9]|$)" || true`], { timeout: 20000 });
     return Number(String(stdout).trim()) > 0;
   } catch { return null; }   // 查不到 = 不知道，不能当成「屏不存在」（D2）
 }

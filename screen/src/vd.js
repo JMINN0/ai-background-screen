@@ -1800,8 +1800,12 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
   state.stoppingAt = 0;
   savePersistedState();
   /* 墓碑最后删（2026-12-04 复核 T1）：先删的话，两步之间的 markLost 读不到墓碑，
-   * 仍会给用户刚关的屏打上 needsRecovery。 */
-  try { rmSync(VD_STOPPING_FILE, { force: true }); } catch { /* ignore */ }
+   * 仍会给用户刚关的屏打上 needsRecovery。
+   * **只删自己写的那个**：并发 stop 时无条件删会把别人的墓碑抹掉（复核 A4）。 */
+  try {
+    const _t = JSON.parse(readFileSync(VD_STOPPING_FILE, 'utf8'));
+    if (Number(_t?.pid) === process.pid) rmSync(VD_STOPPING_FILE, { force: true });
+  } catch { /* 没有墓碑或已坏，没关系 */ }
   /* 屏都销毁了，下一块屏是全新的会话，L3 警告应该重新算。 */
   try { clearL3Warned(); } catch { /* 不影响销毁 */ }
   return {
@@ -2209,7 +2213,16 @@ export async function markLost() {
     const _ownerPid = Number(j?.pid);
     /* pid 0 是「当前进程组」，kill(0,0) 永远成功 → 缺 pid 的畸形墓碑会被误判成活着 */
     if (_ownerPid > 0) {
-      try { process.kill(_ownerPid, 0); ownerAlive = true; } catch { ownerAlive = false; }
+      try {
+        process.kill(_ownerPid, 0);
+        ownerAlive = true;
+        /* pid 会被复用（2026-12-04 复核）：核对命令行确实是我们的 node 进程。
+         * 读不到 /proc 就保守认为活着（最多多等 5 分钟，不会永久卡死）。 */
+        try {
+          const cmd = readFileSync('/proc/' + _ownerPid + '/cmdline', 'utf8').replace(/\0/g, ' ');
+          if (!/node|dsh/.test(cmd)) ownerAlive = false;
+        } catch { /* 保守：保持 true */ }
+      } catch { ownerAlive = false; }
     }
     /* 墓碑的主人还活着才算「正在关屏」：进程被杀留下的墓碑不会挡 5 分钟。 */
     if (ownerAlive && j?.at && Date.now() - j.at < 5 * 60 * 1000) {

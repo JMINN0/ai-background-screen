@@ -849,7 +849,8 @@ async function handle(req, res) {
     return send(res, 409, {
       ok: false,
       code: _opr.code,
-      /* 持有者可能是看门狗（恢复中），说成「另一个 AI 会话」会误导（2026-12-04 复核） */
+      /* 看门狗现在不接管租约，所以 holder 实际不会是 watchdog；
+       * 这个分支留着是为了以后有人给它加租约时文案不会说谎。 */
       error: (_opr.holder === 'watchdog'
         ? `看门狗正在恢复这块屏（${_opr.remainSec} 秒无操作后自动释放）。`
         : `这块屏正被另一个 AI 会话操作（${_opr.remainSec} 秒无操作后自动释放）。`)
