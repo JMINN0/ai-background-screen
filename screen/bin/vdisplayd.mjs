@@ -258,6 +258,17 @@ const ACTIONS = {
      * 三个入口拿到的是同一份结果、同一段文案。
      */
     const T = await import("../src/tools.js");
+    /* **按屏修复**（2026-12-04 复核 W2）：看门狗发现的是某个槽位丢了屏，
+     * 但 start 原来只作用在「活动上下文」上 —— 修的可能完全是另一块屏，
+     * 而那块屏的 needsRecovery 永远清不掉，于是每 5 分钟循环一次。
+     * 带了 screenId 就先切到那块屏。 */
+    if (args?.screenId) {
+      try {
+        const pool = await import("../src/pool.js");
+        const used = await pool.use({ screenId: String(args.screenId), __clientId: args?.__clientId });
+        if (!used?.ok) console.error('[vdisplayd] 切屏失败: ' + JSON.stringify(used).slice(0, 160));
+      } catch (e) { console.error('[vdisplayd] 切屏异常: ' + String(e?.message || e).slice(0, 160)); }
+    }
     /* **opBusy 必须 try/finally 包住。**
      * 2026-11-22 复核抓到一个泄漏：T.start 一抛异常，opBusy 就永久 >0，
      * 看门狗从此永久跳过判断 —— 而且没有任何日志。

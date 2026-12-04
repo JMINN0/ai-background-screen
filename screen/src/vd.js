@@ -505,6 +505,12 @@ function savePersistedStateUnlocked() {
 }
 
 function clearPersistedState() {
+  /* 和 save 用同一把锁（2026-12-04 复核 S3）：不锁的话，clear 与另一个进程的
+   * save 交错会把对方刚写的槽位覆盖掉。 */
+  return withStateLock(clearPersistedStateUnlocked);
+}
+
+function clearPersistedStateUnlocked() {
   /* **只删自己那块屏的槽位**（2026-12-04）：整份删掉会把别的屏的
    * displayId 和恢复信息一起丢掉。空了才删文件。 */
   try {
@@ -2380,7 +2386,9 @@ export async function markLost() {
    * 看门狗随后把用户刚关掉的屏重建回来。
    * 盘上 displayId 为空 = 已经有人主动关了，这不是丢失。 */
   try {
-    const j = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
+    /* **必须读自己槽位**（2026-12-04 复核 N1）：v2 文档顶层没有 displayId，
+     * 直接读整个文件会让 `!j.displayId` 恒为真，空屏丢失时永远不恢复。 */
+    const j = readStateDoc().screens[screenKey()] || null;
     if (j && !j.displayId && !(state.launchedPkgs && state.launchedPkgs.length)) {
       console.error('[vd] 盘上显示屏已关闭（别的进程关的），不标记为意外丢失');
       /* 收尾要跟正常丢失路径一致：只清 displayId 会留下 sfId/scid 和内存里的

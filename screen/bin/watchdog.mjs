@@ -100,10 +100,14 @@ function screenSummary() {
   if (!j) return null;
   const screens = (j.screens && typeof j.screens === 'object') ? j.screens : { default: j };
   const list = Object.values(screens).filter(Boolean);
+  const keys = Object.keys(screens).filter((k) => screens[k]);
+  const lostKey = keys.find((k) => screens[k].needsRecovery) || null;
   return {
-    needsRecovery: list.some((e) => e.needsRecovery),
-    /* 任何一块屏还活着就值得盯 DisplayHost */
-    displayId: list.map((e) => Number(e.displayId)).find((x) => x > 0) || null,
+    needsRecovery: Boolean(lostKey),
+    /* **丢屏的是哪一块**：修复要打到它身上，否则会修错屏并循环（复核 W2）。 */
+    recoveryKey: lostKey,
+    displayIds: keys.map((k) => Number(screens[k].displayId)).filter((x) => x > 0),
+    displayId: keys.map((k) => Number(screens[k].displayId)).find((x) => x > 0) || null,
     count: list.length,
   };
 }
@@ -239,7 +243,7 @@ function startDaemon() {
 }
 
 /** 请求 daemon 重建屏（DisplayHost 已死 → 屏一定已经没了）。 */
-async function repairHost({ force = false } = {}) {
+async function repairHost({ force = false, screenId = null } = {}) {
   const port = daemonPort();
   if (!port) { log('没有 daemon 端口，无法修屏'); return false; }
   log('判定 DisplayHost 已死，请求 daemon 重建屏（会尽量把 App 拉回来）');
@@ -251,7 +255,7 @@ async function repairHost({ force = false } = {}) {
        * 还挂在它名下（OP_HOLD_MS=90 秒无操作才释放），不带 force 的重建会被 409 挡住，
        * 退避重试也只是白等。屏已经没了，强制接手是安全的。
        * 代价：修复成功后锁归看门狗，之后最多 90 秒内别的会话写操作会被挡（已知取舍）。 */
-      body: JSON.stringify({ action: 'start', args: force ? { force: true } : {} }),
+      body: JSON.stringify({ action: 'start', args: { ...(force ? { force: true } : {}), ...(screenId ? { screenId } : {}) } }),
       /* 建屏 + 自检 + 恢复 App，给足时间 */
       /* 120 秒：建屏正常 60-120 秒。原来给 300 秒，而 busy 标志会把 daemon 探活
        * 一起挡住，等于 daemon 死了 5 分钟都没人发现（对抗审查 M5）。 */
@@ -326,7 +330,7 @@ async function tick() {
       const _cool = lastRepairOk ? HOST_REPAIR_COOLDOWN_MS : _backoff;
       if (Date.now() - lastHostRepairAt < _cool) { log('刚修过，等冷却'); return; }
       lastHostRepairAt = Date.now();
-      lastRepairOk = await repairHost({ force: true });
+      lastRepairOk = await repairHost({ force: true, screenId: st.recoveryKey });
       if (lastRepairOk) { hostFailStreak = 0; repairFailCount = 0; log('重建完成'); }
       else repairFailCount += 1;
       return;
@@ -353,9 +357,15 @@ async function tick() {
     if (!daemonAlive) { log('daemon 也不在，先等 daemon 起来'); return; }
     if (Date.now() - lastHostRepairAt < HOST_REPAIR_COOLDOWN_MS) { log('刚修过，等冷却'); return; }
     /* 先确认屏真的不在了：探不到宿主可能只是 adb 抖动。 */
-    const _exists = await displayExists(st.displayId);
-    if (_exists === null) { log('查不到屏是否存在（adb 不通），本轮不修'); return; }
-    if (_exists) {
+    /* 多屏时逐块查：第一块活着不代表第二块没丢（复核 W1）。 */
+    const _ids = st.displayIds || (st.displayId ? [st.displayId] : []);
+    let _exists = false;
+    for (const _id of _ids) {
+      const r = await displayExists(_id);
+      if (r === null) { log('查不到屏是否存在（adb 不通），本轮不修'); return; }
+      if (r) _exists = true;
+    }
+    if (_exists && _ids.length <= 1) {
       log(`屏 ${st.displayId} 还在系统里，只是探不到 DisplayHost，不重建`);
       hostFailStreak = 0;
       return;
