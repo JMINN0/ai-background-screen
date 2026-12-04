@@ -306,7 +306,39 @@ export function stats(st) {
    * @param {number} [o.cellWidth=138] 每格宽度（138 → 总 220 token）
    * @returns {Promise<{ok:boolean, path?:string, hint?:string}>}
    */
-  export async function burstJpeg(st, o = {}) {
+  /**
+ * 只保留最近 N 张临时截图，按修改时间从旧到新删。
+ *
+ * 为什么需要：每次操作都会生成一张拼接图，`/tmp` 里实测已累积 84 张
+ * （平均 63KB，合计 5.6MB）。它们不进相册，但会一直堆着。
+ * 留 20 张而不是 1 张：一张循环覆盖会把用户正在看的那张也删掉。
+ *
+ * 失败一律忽略：清理属于尽力而为，不能因为它影响截图本身。
+ */
+export async function pruneOldShots(keep = 20) {
+  try {
+    const { readdirSync, statSync, unlinkSync } = await import('node:fs');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const dir = tmpdir();
+    const files = readdirSync(dir)
+      .filter((f) => /^vd-(burst|live)-\d+\.(jpg|h264|h265)$/.test(f))
+      .map((f) => {
+        /* **按文件名里的时间戳排序，不用 mtime**（2026-12-05 实测）：
+         * 同一秒内写出的多个文件 mtime 精度不够，排序不稳定，
+         * 实测会留下 ...006~...029 而不是最新的 ...010~...029。
+         * 文件名就是生成时的 Date.now()，天然单调。 */
+        const ts = Number((f.match(/\d+/) || [0])[0]) || 0;
+        return { full: join(dir, f), ts };
+      })
+      .sort((a, b) => b.ts - a.ts);   // 新的在前
+    for (const f of files.slice(keep)) {
+      try { unlinkSync(f.full); } catch { /* ignore */ }
+    }
+  } catch { /* 尽力而为 */ }
+}
+
+export async function burstJpeg(st, o = {}) {
     const t0 = Date.now();
     /* **两种输入都能吃**（2026-12-02 加）：
      *   · st 是 videoReader 状态对象 → 老的 scrcpy H.264 路径
@@ -862,6 +894,7 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
           + (ffErr ? `；ffmpeg 输出：${ffErr.slice(0, 400)}` : '；ffmpeg 没有输出'),
       };
     }
+    pruneOldShots(20);
     return {
       ok: true,
       path: out,
