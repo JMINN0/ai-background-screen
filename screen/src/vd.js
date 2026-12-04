@@ -41,7 +41,7 @@ import { promisify } from 'node:util';
 import net from 'node:net';
 import { mkdir, readFile, writeFile, access } from 'node:fs/promises';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
-  openSync, writeSync, closeSync, fsyncSync } from 'node:fs';
+  openSync, writeSync, closeSync, fsyncSync, unlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -337,7 +337,50 @@ function loadPersistedState() {
   } catch { /* 没有或读坏了就算了 */ }
 }
 
+/* **同步小睡**：save 是同步函数，等锁时不能 await。
+ * Atomics.wait 在 Node 主线程可用（本机实测），不占 CPU。 */
+const _sleepBuf = new Int32Array(new SharedArrayBuffer(4));
+function syncSleep(ms) { try { Atomics.wait(_sleepBuf, 0, 0, ms); } catch { /* 不支持就忙等 */ } }
+
+/**
+ * 在状态文件锁里执行 fn（2026-12-04 复核建议）。
+ *
+ * 时间戳合并解决了「旧内存覆盖新值」，但「读-合并-写」本身不是原子的：
+ * 两个进程可能都读完再各自写，后 rename 的那个就算旧也赢。
+ * 加一把 O_EXCL 锁把这段临界区串起来。
+ *
+ * 拿不到锁时**仍然执行** fn：宁可偶尔有一次非原子写，也不能因为锁写不进去
+ * 就整份状态不落盘。锁是改善，不是前置条件。
+ */
+function withStateLock(fn) {
+  const lockPath = VD_STATE_FILE + '.lock';
+  try { mkdirSync(dirname(lockPath), { recursive: true }); } catch { /* ignore */ }
+  for (let i = 0; i < 40; i += 1) {
+    try {
+      const fd = openSync(lockPath, 'wx');
+      try { writeSync(fd, String(process.pid)); } finally { closeSync(fd); }
+      try { return fn(); } finally { try { unlinkSync(lockPath); } catch { /* ignore */ } }
+    } catch (e) {
+      if (e?.code !== 'EEXIST') return fn();   // 锁不可用（只读目录等）：照常写
+      /* 陈旧锁：持有者已死，或超过 5 秒（正常临界区只有几毫秒） */
+      try {
+        const pid = Number(readFileSync(lockPath, 'utf8').trim()) || 0;
+        let alive = false;
+        if (pid > 0) { try { process.kill(pid, 0); alive = true; } catch { alive = false; } }
+        const age = Date.now() - statSync(lockPath).mtimeMs;
+        if (!alive || age > 5000) { try { unlinkSync(lockPath); } catch { /* ignore */ } continue; }
+      } catch { /* 锁文件刚被删，下一轮重试 */ }
+      syncSleep(15);
+    }
+  }
+  return fn();   // 等太久就不等了，保证数据能写出去
+}
+
 function savePersistedState() {
+  return withStateLock(savePersistedStateUnlocked);
+}
+
+function savePersistedStateUnlocked() {
   try {
     mkdirSync(dirname(VD_STATE_FILE), { recursive: true });
     /* **先跟盘上合并，再写**（2026-12-04 P0）。
