@@ -1102,7 +1102,10 @@ function startIdleWatch() {
         let poolCount = 0;
         try {
           const pool = await import('../src/pool.js');
-          poolCount = Array.isArray(pool.list()?.screens) ? pool.list().screens.length : 0;
+          /* list() 是 async：同步取 Promise.screens 恒为 undefined，
+           * 守卫等于没生效（2026-12-06 审查实测指出）。 */
+          const pl = await pool.list();
+          poolCount = Array.isArray(pl?.screens) ? pl.screens.length : 0;
         } catch { /* 读不到就按 0 处理 */ }
         if (poolCount > 0) {
           streamFailStreak = 0;

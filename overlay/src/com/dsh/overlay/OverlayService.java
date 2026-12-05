@@ -431,10 +431,11 @@ public class OverlayService extends Service {
 
         // ③ 新建/更新一个窗口
         int p = it.getIntExtra("port", 0);
+        int wantDisplayId = it.getIntExtra("displayId", 0);
         if (p > 0) {
             Win w = wins.get(p);
             if (w == null) {
-                w = new Win(p);
+                w = new Win(p, wantDisplayId);
                 wins.put(p, w);
                 w.show();          // 位置按当前 wins.size() 级联
             }
@@ -449,7 +450,7 @@ public class OverlayService extends Service {
                     try {
                         int q = Integer.parseInt(s.trim());
                         if (q > 0 && !wins.containsKey(q)) {
-                            Win w = new Win(q);
+                            Win w = new Win(q, wantDisplayId);
                             wins.put(q, w);
                             w.show();
                             w.startLoop();
@@ -1033,6 +1034,8 @@ public class OverlayService extends Service {
 
     private class Win {
         final int port;
+        /** 这块窗口对应的虚拟屏 id；0 = 未知（旧版 JS 不发）。 */
+        final int displayId;
         volatile boolean alive = true;
         volatile boolean looping = false;
         /** MJPEG 长连接连续失败次数。到 3 次改用单帧轮询兜底。 */
@@ -1081,7 +1084,8 @@ public class OverlayService extends Service {
         long lastFrameAt = 0;        // 上一帧显示时间（限帧用）
         int dropped = 0;             // 被限帧丢掉的帧数（诊断）
 
-        Win(int port) { this.port = port; }
+        Win(int port) { this(port, 0); }
+        Win(int port, int displayId) { this.port = port; this.displayId = displayId; }
 
         /** 建这个窗口的视图树并加进 WindowManager。 */
         void show() {
@@ -1342,7 +1346,21 @@ public class OverlayService extends Service {
              *   · 用户看到的其实是上一块屏的画面，但自检一路 ✅。
              * 加 title 之后外部可以精确匹配 `dsh-overlay:<port>`，一个端口对一个窗口。
              */
-            try { lp.setTitle("dsh-overlay:" + port); } catch (Throwable t) { /* 老 API 忽略 */ }
+            /* **标题里带上 displayId**（2026-12-06）。
+             *
+             * 端口是按 displayId 推导的，但撞车时会漂移，而窗口端口是 final 字段。
+             * 于是「这个窗口属于哪块屏」只能靠问端口上的 framesrv 反推 ——
+             * framesrv 一死就问不出来，JS 侧也就无法判断该不该关窗。
+             * 把身份直接写进标题，外部用 dumpsys 就能查到，不依赖端口应答。
+             *
+             * 前缀保持 `dsh-overlay:<port>` 不变，旧的解析方式继续可用。
+             */
+            try {
+                String t = "dsh-overlay:" + port;
+                if (displayId > 0) t += "@" + displayId;
+                lp.setTitle(t);
+                Log.i(TAG, "窗口标题定为 " + t);
+            } catch (Throwable t2) { /* 老 API 忽略 */ }
 
             // 先给个临时位置，等第一帧拿到尺寸后 relayoutAuto() 会重排
             lp.x = edgeGuard();   // 避开返回手势边缘区，见 clampPos

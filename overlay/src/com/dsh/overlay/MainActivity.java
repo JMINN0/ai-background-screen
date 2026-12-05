@@ -67,6 +67,8 @@ public class MainActivity extends Activity {
 
         int port = it != null ? it.getIntExtra("port", 0) : 0;
         int closePort = it != null ? it.getIntExtra("closePort", 0) : 0;
+        // displayId 必须一起转发给 OverlayService，否则窗口标题里永远没有屏号
+        int displayId = it != null ? it.getIntExtra("displayId", 0) : 0;
         String state = it != null ? it.getStringExtra("state") : null;
 
         // ① 要悬浮窗权限
@@ -88,6 +90,7 @@ public class MainActivity extends Activity {
         Intent sv = new Intent(this, OverlayService.class);
         if (port > 0) sv.putExtra("port", port);
         if (closePort > 0) sv.putExtra("closePort", closePort);
+        if (displayId > 0) sv.putExtra("displayId", displayId);
         if (state != null) sv.putExtra("state", state);
         if (Build.VERSION.SDK_INT >= 26) startForegroundService(sv);
         else startService(sv);

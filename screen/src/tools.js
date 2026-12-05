@@ -329,7 +329,7 @@ async function _start(args) {
               + '（这是 bug，不是正常现象，请重试或报告）');
             // 再拉一次，尽量自愈
             try {
-              await overlayStart(sc.port);
+              await overlayStart(sc.port, sc.displayId || 0);
               await new Promise((res) => setTimeout(res, 700));
               const again = await verifyOverlayVisible(sc.port);
               parts.push(again.ok ? '  🔧 已重新拉起，窗口回来了' : '  ❌ 重新拉起也失败');
@@ -510,11 +510,18 @@ export async function autoRepair(checks, ctx = {}) {
         let p = ctx.port || 0;
         if (!p && ctx.displayId != null) p = screenPorts.get(Number(ctx.displayId)) || 0;
         if (!p) { skipped.push(c.name + '（拿不到端口，不敢动窗口）'); continue; }
-        await overlayStop(p).catch(() => {});
-        await new Promise((res) => setTimeout(res, 500));
-        await overlayStart(p);
-        await new Promise((res) => setTimeout(res, 800));
-        repaired.push(c.name + '（已重启浮窗 port=' + p + '）');
+        /* **不要「先关再开」**（2026-12-06 审查指出）：
+         * 那 500ms 里窗口是全黑的，而且关窗是有副作用的动作。
+         * 同一个端口再发一次 start 是幂等的（wins 里已有就复用），
+         * 所以只要确保窗口存在就行。 */
+        const existing = new Set((await listOverlayPortsWithDisplay()).map((x) => x.port));
+        if (!existing.has(p)) {
+          await overlayStart(p, ctx.displayId || 0);
+          await new Promise((res) => setTimeout(res, 800));
+          repaired.push(c.name + '（已补开浮窗 port=' + p + '）');
+        } else {
+          skipped.push(c.name + '（窗口已存在，不重启，避免黑屏）');
+        }
       } else skipped.push(c.name);
     } catch (e) {
       skipped.push(c.name + '（修复失败：' + String(e?.message || e).slice(0, 40) + '）');
@@ -2102,17 +2109,38 @@ export async function verifyOverlayVisible(port) {
  * 端口不应答 = 那块屏的取帧服务已经不在了，返回 displayId: null。
  */
 export async function listOverlayPortsWithDisplay() {
+  /* **优先从窗口标题读 displayId**（2026-12-06）。
+   * 标题形如 `dsh-overlay:<port>@<displayId>`，由窗口自己携带身份 ——
+   * 不依赖端口上有没有 framesrv 应答。framesrv 死掉时端口不应答，
+   * 以前就完全查不出这个窗口属于哪块屏。 */
+  const titleMap = new Map();
+  try {
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const run = promisify(execFile);
+    const target = await adbTarget();
+    const r = await run('adb', ['-s', target, 'shell',
+      "dumpsys window windows 2>/dev/null | grep -oE 'dsh-overlay:[0-9]+(@[0-9]+)?' | sort -u"],
+      { timeout: 8000 }).catch(() => ({ stdout: '' }));
+    for (const line of String(r.stdout || '').split('\n')) {
+      const m = line.trim().match(/^dsh-overlay:(\d+)(?:@(\d+))?$/);
+      if (m) titleMap.set(Number(m[1]), m[2] ? Number(m[2]) : null);
+    }
+  } catch { /* 拿不到就退回问端口 */ }
+
   const ports = await listOverlayPorts();
   const out = [];
   for (const p of ports) {
-    let displayId = null;
-    try {
-      const r = await fetch('http://127.0.0.1:' + p + '/status', { signal: AbortSignal.timeout(1500) });
-      if (r.ok) {
-        const j = await r.json().catch(() => null);
-        if (j && j.displayId != null) displayId = Number(j.displayId);
-      }
-    } catch { /* 不应答 */ }
+    let displayId = titleMap.has(p) ? titleMap.get(p) : null;
+    if (displayId == null) {
+      try {
+        const r = await fetch('http://127.0.0.1:' + p + '/status', { signal: AbortSignal.timeout(1500) });
+        if (r.ok) {
+          const j = await r.json().catch(() => null);
+          if (j && j.displayId != null) displayId = Number(j.displayId);
+        }
+      } catch { /* 不应答 */ }
+    }
     out.push({ port: p, displayId });
   }
   return out;
@@ -2187,7 +2215,7 @@ export async function closeOrphanWindows(validPorts) {
   }
 }
 
-async function overlayStart(port) {
+async function overlayStart(port, displayId = 0) {
   try {
     const { execFile } = await import('node:child_process');
     const { promisify } = await import('node:util');
@@ -2201,7 +2229,8 @@ async function overlayStart(port) {
       `appops set ${OVERLAY_PKG} SYSTEM_ALERT_WINDOW allow`], { timeout: 8000 }).catch(() => {});
     // 拉起并把端口传进去
     await run('adb', ['-s', target, 'shell',
-      `am start -n ${OVERLAY_PKG}/.MainActivity --ei port ${port}`], { timeout: 8000 });
+      `am start -n ${OVERLAY_PKG}/.MainActivity --ei port ${port}`
+        + (Number(displayId) > 0 ? ` --ei displayId ${Number(displayId)}` : '')], { timeout: 8000 });
 
     /* **必须验证窗口真的出现了。**
      *
@@ -2614,7 +2643,7 @@ export async function streamStart(args) {
   }
   let ov;
   if (wantOverlay) {
-    ov = await overlayStart(viewPort);
+    ov = await overlayStart(viewPort, s.displayId);
   } else {
     /* 无窗口模式：顺手把这块屏已有的窗口关掉。
      * 否则窗口服务被系统拉起时会从 SharedPreferences 复活旧窗口，
