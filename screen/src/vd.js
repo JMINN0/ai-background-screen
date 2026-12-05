@@ -43,6 +43,7 @@ import { mkdir, readFile, writeFile, access } from 'node:fs/promises';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
   openSync, writeSync, closeSync, fsyncSync, unlinkSync } from 'node:fs';
 import { diag } from './diaglog.mjs';
+import { atomicWriteSync } from './atomic-write.js';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -3533,7 +3534,9 @@ function loadRiskState() {
 function saveRiskState() {
   try {
     mkdirSync(dirname(RISK_STATE_FILE), { recursive: true });
-    writeFileSync(RISK_STATE_FILE, JSON.stringify(_riskAssessment || null));
+    /* 原子写：和同目录的 vdisplay.json 保持一致。
+     * 裸 writeFileSync 在进程被杀时可能留下半截 JSON（2026-12-05 审查指出）。 */
+    atomicWriteSync(RISK_STATE_FILE, JSON.stringify(_riskAssessment || null));
   } catch { /* 写不进去不影响本次评估 */ }
 }
 loadRiskState();
