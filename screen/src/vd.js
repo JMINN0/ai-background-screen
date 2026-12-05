@@ -3652,8 +3652,7 @@ export async function syncRiskLevel() {
      * 现在要求前面有 `u0 ` / `u999 ` 这种用户前缀，
      * 那是 dumpsys 输出里 ActivityRecord 的固定格式。
      */
-    const m = String(st.focusedApp || '').match(/u\d+\s+([a-zA-Z][\w.]*)\//);
-    const pkg = m ? m[1] : '';
+    const pkg = parseFocusPkg(st.focusedApp);
     let lv = '';
     /* **优先用 AI 的评估；没评估过就显示「未评估」，不再默认 L3。**
      *

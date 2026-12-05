@@ -1345,7 +1345,10 @@ export async function input(args) {
      * 连拍失败（解码器起不来 / 没有视频流 / 抓帧失败）就退回单张截图 —— 这一步不能什么都不返回。
      */
     const burst = await burstCapture({});
-    if (burst.ok) {
+    if (burst.ok && burst.degraded) {
+      /* 降级成单帧：没有 9 格的字段，照实说，别打印 undefined。 */
+      shotInfo = '\n' + String(burst.text || '');
+    } else if (burst.ok && burst.path) {
       shotInfo = `\n画面（9 格连拍）：${burst.path}`
         + `\n  ${burst.cells} 格，画布 ${burst.canvasW}x${burst.canvasH}，`
         + `覆盖最近约 ${(Number(burst.spanMs || 0) / 1000).toFixed(1)} 秒（${burst.fps} fps）`
@@ -1665,7 +1668,7 @@ export async function shot(args) {
      */
     lines.push('想看"刚才发生了什么"用 **vdisplay_burst**（读视频缓冲，能抓到转场，约 350ms）。');
     lines.push('`frames=9` 这条老路只有 2fps，画面在动也可能采到重复帧 —— 不推荐。');
-    return { text: lines.join('\n') };
+    return { text: lines.join('\n'), path: r.path, width: r.width, height: r.height };
   }
 
   /* **多帧分支已删除**（2026-12-02 用户要求）。
@@ -2831,7 +2834,8 @@ export async function tapId(args) {
   if (!hit) hit = parsed.elements.find((e) => e.id && e.id.endsWith('/' + want));
   if (!hit) hit = parsed.elements.find((e) => e.id && e.id.endsWith(want));
   if (!hit) {
-    const near = parsed.elements.filter((e) => e.id).map((e) => '#' + e.id).slice(0, 12);
+    const near = parsed.elements.filter((e) => e.id)
+      .map((e) => (String(e.id).startsWith('#') ? String(e.id) : '#' + e.id)).slice(0, 12);
     return {
       text: `没找到 id 为「${want}」的控件。\n`
         + `这个界面有的 id：${near.join(' ')}\n`
@@ -2858,14 +2862,14 @@ export async function tapId(args) {
  * 但原生控件树里有 `#eq` / `#op_div` 这种稳定 id，按 id 点才可靠（2026-12-05）。
  */
 const SYMBOL_IDS = {
-  '×': ['mul', 'op_mul', 'multiply'],
-  '=': ['eq', 'equal', 'op_eq'],
-  '÷': ['div', 'op_div'],
-  '−': ['sub', 'minus', 'op_sub'],
-  '-': ['sub', 'minus', 'op_sub'],
-  '+': ['add', 'plus', 'op_add'],
-  '%': ['pct', 'percent', 'op_pct'],
+  '×': ['mul', 'multiply'],
+  '=': ['eq', 'equal'],
+  '÷': ['div'],
+  '−': ['sub', 'minus'],
+  '-': ['sub', 'minus'],
   '.': ['dot', 'point', 'decimal'],
+  /* + 和 % 故意不放：OCR 一般能认出来，
+   * 而 `add`/`pct` 这类短片段很容易命中 add_contact、discount_pct 之类的无关按钮。 */
 };
 
 /** OCR 找不到符号时，按控件 id 再试一次。返回 null 表示也没找到。 */
@@ -2882,10 +2886,18 @@ async function tapSymbolById(args) {
   const parsed = U.parseTopDump(raw, disp);
   if (!parsed.elements.length) return null;
   for (const c of cands) {
-    const hit = parsed.elements.find((e) => e.id
-      && (e.id === c || e.id.endsWith('/' + c) || e.id.endsWith('_' + c)));
+    /* 只接受可点击控件，且 id 必须精确等于或作为完整段结尾：
+     * 避免把 `#submit` 之类的 id 误判成 `sub`。 */
+    /* 只接受这几种确定形式：完全相等、`/c` 结尾、或 `op_c`（计算器用 op_div / op_mul）。
+     * 不允许任意 `_c` 后缀 —— 那会把 add_contact 当成 `+`。 */
+    const hit = parsed.elements.find((e) => e.clickable && e.id
+      && (e.id === c || e.id.endsWith('/' + c) || e.id === 'op_' + c
+          || e.id.endsWith('/op_' + c) || e.id.endsWith('_op_' + c)));
     if (hit) {
       const res = await tapId({ id: hit.id, displayId: disp });
+      if (res?.clicked !== true) {
+        return { ...res, text: `（OCR 认不出「${want}」，按控件 id 也没点成）\n` + String(res?.text || '') };
+      }
       return { ...res, text: `（OCR 认不出「${want}」，已按控件 id 点击）\n` + String(res.text || '') };
     }
   }
@@ -4415,9 +4427,15 @@ async function burstFallbackShot(reason, args) {
       width: Number(args?.width) || 418,
       ...(args?.region ? { region: args.region } : {}),
     });
+    const txt = String(s?.text || '');
+    /* 截图也可能失败（例如 adb 掉线）。别把失败包成 ok:true 骗调用方。 */
+    if (!txt || txt.startsWith('截图失败') || !txt.includes('/tmp/')) {
+      return { text: `9 格拼图不可用（${reason}），单张截图也失败：${txt.slice(0, 120)}`, ok: false, fallback: 'vdisplay_shot' };
+    }
     return {
-      text: `（9 格拼图不可用：${reason}；已自动降级为单张截图）\n` + String(s?.text || ''),
+      text: `（9 格拼图不可用：${reason}；已自动降级为单张截图，这是静止的单帧，没有操作前后对比）\n` + txt,
       ok: true,
+      path: s?.path,
       fallback: 'vdisplay_shot',
       degraded: true,
     };
