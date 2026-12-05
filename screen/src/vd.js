@@ -3518,10 +3518,16 @@ export function parseFocusPkg(s) {
 
 /** 风控评估落盘：进程重启后等级不该归零（2026-12-05）。 */
 const RISK_STATE_FILE = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen', 'risk-state.json');
+/* 定级只活 30 分钟：它本来是为了「daemon 重启后别归零」，
+ * 不是让几天前的判断继续冒充「AI 刚判断过」（2026-12-05 审查指出）。 */
+const RISK_STATE_TTL_MS = 30 * 60 * 1000;
+
 function loadRiskState() {
   try {
     const j = JSON.parse(readFileSync(RISK_STATE_FILE, 'utf8'));
-    if (j && j.pkg && j.level) _riskAssessment = j;
+    if (!j || !j.pkg || !j.level) return;
+    if (!j.at || Date.now() - Number(j.at) > RISK_STATE_TTL_MS) return;   // 过期就丢掉
+    _riskAssessment = j;
   } catch { /* 没有就是没评估过 */ }
 }
 function saveRiskState() {
