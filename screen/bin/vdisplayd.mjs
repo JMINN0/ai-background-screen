@@ -988,23 +988,48 @@ async function shutdown(reason, { keepScreens = false } = {}) {
    * 顺序很重要：先关窗口（用户先看不到），再停推流，最后销毁屏。
    * 每一步独立 try —— 一步失败不能把后面的都跳过。
    */
-  // ① 先关所有悬浮窗：用户最先感知到的就是屏幕上的窗口
+  // ① 关悬浮窗
+  let keptWindows = 0;
   try {
     const T = await import('../src/tools.js');
-    await T.overlayStop('all');
+    if (!keepScreens) {
+      await T.overlayStop('all');
+    } else {
+      /* **保留屏退出时不要关窗口**（2026-12-06）。
+       * 屏还在，窗口就该在；关掉窗口才是用户看到的「用着就消失」。
+       * 只关那些所属屏已经不存在、且没人应答的窗口。 */
+      for (const { port: wp, displayId: wd } of await T.listOverlayPortsWithDisplay()) {
+        let dead = false;
+        if (wd != null) dead = !(await vd.displayExists(Number(wd)));
+        else {
+          // 标题里没有屏号（旧窗口）：端口不应答才算孤儿
+          try {
+            const r = await fetch('http://127.0.0.1:' + wp + '/status', { signal: AbortSignal.timeout(1500) });
+            dead = !r.ok;
+          } catch { dead = true; }
+        }
+        if (dead) await T.overlayStop(wp).catch?.(() => {});
+        else keptWindows += 1;
+      }
+      if (keptWindows) console.error(`[vdisplayd] 保留 ${keptWindows} 个窗口（屏还在）`);
+    }
   } catch { /* 浮窗服务本来就没起 */ }
 
-  // ② 停掉 framesrv：它是最耗 CPU 的那个
-  try {
-    const fsrv = await import('../src/framesrv.js');
-    await fsrv.stop();
-  } catch { /* 没起来就算了 */ }
+  // ② 停掉 framesrv：它是最耗 CPU 的那个（但要保留的窗口还得靠它供帧）
+  if (!keptWindows) {
+    try {
+      const fsrv = await import('../src/framesrv.js');
+      await fsrv.stop();
+    } catch { /* 没起来就算了 */ }
+  }
 
-  // ③ 停推流服务（Node 侧）
-  try {
-    const st = await import('../src/stream.js');
-    await st.stop();
-  } catch { /* ignore */ }
+  // ③ 停推流服务（Node 侧）—— 有窗口要保留时也跳过，否则窗口断帧
+  if (!keptWindows) {
+    try {
+      const st = await import('../src/stream.js');
+      await st.stop();
+    } catch { /* ignore */ }
+  }
 
   /* **空闲退出时不销毁屏**（2026-11-30 用户需求）。
    *
