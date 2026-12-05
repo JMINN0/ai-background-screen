@@ -207,6 +207,20 @@ export async function apply(ctx) {
               // 条件等待（2026-11-19）：替代固定 sleep，每步省 1-2 秒
               [waitForSpec, (a) => T.waitFor(a)],
           ];
+          /**
+           * 规范化 output：宿主要求 `{ schema, render }`。
+           * 个别 spec 给的是裸 schema（`{type,properties}`）或函数，注册时会被拒，
+           * 于是工具静默消失（2026-12-05 实测：vdisplay_burst / vdisplay_tap_id /
+           * screen_claim / vdisplay_window 等都因此注册失败）。
+           * 在这里统一包一层，一处修完所有 spec。
+           */
+          const normOutput = (o) => {
+            const v = typeof o === 'function' ? o() : o;
+            if (!v) return undefined;
+            if (v.schema) return v;
+            return { schema: v, render: (r) => (r && r.text) || '' };
+          };
+          const regFailures = [];
           for (const [spec, exec] of defs) {
             try {
               // **每次工具调用都刷新空闲计时**，看门狗据此判断「AI 还在干活」。
@@ -214,11 +228,15 @@ export async function apply(ctx) {
                 try { T.touchActivity(); } catch { /* ignore */ }
                 return exec(a);
               };
-              disposers.push(c.tools.register(defineTool({ ...spec(), execute: wrapped })));
+              const sp = spec();
+              disposers.push(c.tools.register(defineTool({ ...sp, output: normOutput(sp.output), execute: wrapped })));
             } catch (e) {
+              regFailures.push(String(e?.message || e).slice(0, 120));
               console.error('[ai-background-screen] register failed:', e?.message || e);
             }
           }
+          /* 把注册失败集合留给状态输出，别让工具静默消失（2026-12-05）。 */
+          try { globalThis.__VDISPLAY_REG_FAILURES = regFailures; } catch { /* ignore */ }
         })
         .catch((e) => console.error('[ai-background-screen] apply failed, plugin disabled:', e?.message || e));
     });

@@ -234,7 +234,7 @@ export function inputSpec() {
       scale: { type: 'number', description: 'pinch 用：缩放倍数，默认 1.6，范围 1.1-4。' },
       force: { type: 'boolean', description: '默认 false。这块屏正被另一个 AI 会话操作时会被拒绝（避免两边交替注入把画面搞乱）。确认要立刻接手就传 true —— 会立刻抢过操作权。' },
       jitter: {
-        type: ['integer', 'string'],
+        type: 'string',   // 宿主只接受单个类型；数字字符串在内部 Number() 转换
         description: '点击位置抖动幅度（防风控用）。tap/swipe 默认 "medium"（±3%），hold 默认 2 逻辑像素。'
           + '可选 "none"/"small"(±1.5%)/"medium"(±3%)/"large"(±5%)，或直接给数字（0.02 = ±2%，上限 0.05）。'
           + '所有档位的最大偏移都小于典型按钮的 1/4，不影响点准；要绝对精确就传 0 或 "none"。',
@@ -787,7 +787,13 @@ export function returnSpec() {
       pkg: { type: 'string', required: true, description: '包名，比如 com.microsoft.emmx' },
       activity: { type: 'string', description: '可选。不传会自动查启动入口。' },
     },
-    output: { text: 'string' },
+    output: () => ({
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: { text: { type: 'string', required: true } },
+      },
+      render: (r) => (r && r.text) || '',
+    }),
   };
 }
 
@@ -832,7 +838,13 @@ export function uiSpec() {
       onlyClickable: { type: 'boolean', description: '可选。只要可点击的控件，列表更短。' },
       limit: { type: 'number', description: '可选。最多列几个，默认 60。' },
     },
-    output: { text: 'string' },
+    output: () => ({
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: { text: { type: 'string', required: true } },
+      },
+      render: (r) => (r && r.text) || '',
+    }),
   };
 }
 
@@ -854,7 +866,13 @@ export function windowStateSpec() {
     parameters: {
       port: { type: 'number', description: '可选。不传就查第一个浮窗。' },
     },
-    output: { text: 'string' },
+    output: () => ({
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: { text: { type: 'string', required: true } },
+      },
+      render: (r) => (r && r.text) || '',
+    }),
   };
 }
 
@@ -891,7 +909,13 @@ export function riskSetSpec() {
         description: '依据，一句话。比如「银行类，实名+支付，只能交给人」。',
       },
     },
-    output: { text: 'string' },
+    output: () => ({
+      schema: {
+        type: 'object', additionalProperties: true,
+        properties: { text: { type: 'string', required: true } },
+      },
+      render: (r) => (r && r.text) || '',
+    }),
   };
 }
 
@@ -972,13 +996,10 @@ export function screenClaimSpec() {
       '落到你的屏上 —— 双方都不会收到提示。',
     ].join('\n'),
     parameters: {
-      type: 'object', additionalProperties: true, required: ['screenId'],
-      properties: {
-        screenId: { type: 'string', description: '要接管的屏，比如 "sd-2"' },
-        force: { type: 'boolean', description: 'true = 即使对方正在用也接管（危险，先确认）' },
-        intent: { type: 'string', enum: ['read', 'write', 'pay', 'login', 'face'] },
-      },
-    },
+      screenId: { required: true, type: 'string', description: '要接管的屏，比如 "sd-2"' },
+      force: { type: 'boolean', description: 'true = 即使对方正在用也接管（危险，先确认）' },
+      intent: { type: 'string', enum: ['read', 'write', 'pay', 'login', 'face'] },
+        },
     output: out(),
   };
 }
@@ -997,10 +1018,7 @@ export function screenReleaseSpec() {
       '',
       '你干完活但想留着屏给别的时候用，就调这个。',
     ].join('\n'),
-    parameters: {
-      type: 'object', additionalProperties: true, required: ['screenId'],
-      properties: { screenId: { type: 'string', description: '要释放的屏' } },
-    },
+    parameters: { screenId: { type: 'string', description: '要释放的屏' }     },
     output: out(),
   };
 }
@@ -1044,27 +1062,24 @@ export function burstSpec() {
       '想更清楚就传 cellWidth:168（324 token）或 210（510 token）。',
     ].join('\n'),
     parameters: {
-      type: 'object', additionalProperties: true,
-      properties: {
-        cols: { type: 'number', description: '列数，默认 3' },
-        rows: { type: 'number', description: '行数，默认 3' },
-        cellWidth: {
-          type: 'number',
-          description: '每格宽度。默认 138 = 画布 414×915 = 220 token。168 → 324，210 → 510。',
-        },
-        action: {
-          type: 'object', additionalProperties: true,
-          description: '动作信息。不传会自动继承上一次 vdisplay_input 的。',
-          properties: {
-            kind: { type: 'string', enum: ['tap', 'swipe', 'text', 'key'] },
-            nx: { type: 'number' }, ny: { type: 'number' },
-            nx1: { type: 'number' }, ny1: { type: 'number' },
-            nx2: { type: 'number' }, ny2: { type: 'number' },
-            label: { type: 'string', description: '这次做了什么，比如"点了确定"' },
-          },
+      cols: { type: 'number', description: '列数，默认 3' },
+      rows: { type: 'number', description: '行数，默认 3' },
+      cellWidth: {
+        type: 'number',
+        description: '每格宽度。默认 138 = 画布 414×915 = 220 token。168 → 324，210 → 510。',
+      },
+      action: {
+        type: 'object', additionalProperties: true,
+        description: '动作信息。不传会自动继承上一次 vdisplay_input 的。',
+        properties: {
+          kind: { type: 'string', enum: ['tap', 'swipe', 'text', 'key'] },
+          nx: { type: 'number' }, ny: { type: 'number' },
+          nx1: { type: 'number' }, ny1: { type: 'number' },
+          nx2: { type: 'number' }, ny2: { type: 'number' },
+          label: { type: 'string', description: '这次做了什么，比如"点了确定"' },
         },
       },
-    },
+        },
     output: out(),
   };
 }
@@ -1103,23 +1118,18 @@ export function tapIdSpec() {
       '· 那种情况退回 `vdisplay_tap_text`（有文字）或 `vdisplay_input`（自己给坐标）',
     ].join('\n'),
     parameters: {
-      type: 'object',
-      additionalProperties: true,
-      required: ['id'],
-      properties: {
-        id: {
-          type: 'string',
-          description: '控件 ID，比如 "digit_4"。可以带 # 也可以不带。'
-            + '来源是 vdisplay_ui 输出里 # 后面那段。',
-        },
-        displayId: { type: 'number', description: '可选。不传用当前虚拟屏。' },
-        intent: {
-          type: 'string',
-          enum: ['read', 'write', 'pay', 'login', 'face'],
-          description: '这次动作的意图。不传时按 write 处理；有 forbid 的包会被拦。',
-        },
+      id: { required: true,
+        type: 'string',
+        description: '控件 ID，比如 "digit_4"。可以带 # 也可以不带。'
+          + '来源是 vdisplay_ui 输出里 # 后面那段。',
       },
-    },
+      displayId: { type: 'number', description: '可选。不传用当前虚拟屏。' },
+      intent: {
+        type: 'string',
+        enum: ['read', 'write', 'pay', 'login', 'face'],
+        description: '这次动作的意图。不传时按 write 处理；有 forbid 的包会被拦。',
+      },
+        },
     output: out(),
   };
 }
