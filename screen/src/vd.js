@@ -1919,6 +1919,7 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
   state.sockets = [];
   state.videoReader = null;
   state.child = null;
+  const closedDisplayId = state.displayId;   // 返回给调用方，别让它只能从文本里解析
   state.displayId = null; state.sfId = null; state.scid = null; state.port = null;
   resetShotBasis();             // **8 个字段一次清全**（原来只清 3 个，region 会漏）
   /* **不清空，挪到模块级变量里等重建时用**（2026-12-04 修）。
@@ -1953,6 +1954,7 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
   try { clearL3Warned(); } catch { /* 不影响销毁 */ }
   return {
     ok: true,
+    displayId: closedDisplayId,
     killed,
     stillRunning: still,
     hint: (() => {
@@ -4789,9 +4791,9 @@ export async function input(kind, a = {}) {
   if (cmd) {
     out = await shell(cmd);
   } else if (kind === 'paste' && a.text) {
-    out = '（已写入剪贴板并粘贴。注意：这会覆盖设备上原有的剪贴板内容）';
+    out = '已写入剪贴板并粘贴。注意：这会覆盖设备上原有的剪贴板内容';
   } else {
-    out = '（已注入）';
+    out = '已注入';
   }
 
   await sleep(Number(a.settleMs) || 500);

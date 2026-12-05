@@ -398,7 +398,8 @@ async function _start(args) {
     }
   } catch { /* 查不到不影响建屏结果 */ }
 
-  return { text: parts.join('\n') };
+  /* 结构化字段：调用方不该只能从文本里正则解析 displayId（2026-12-05）。 */
+  return { text: parts.join('\n'), displayId: r.displayId, port: sc?.port || 0 };
 }
 
 /**
