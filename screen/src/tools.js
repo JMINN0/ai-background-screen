@@ -1692,11 +1692,21 @@ export async function mainShot(args) {
   return { text: `主屏截图：${r.path}\n主屏当前焦点：${focus || '(未测到)'}` };
 }
 
+/** 注册失败的工具（本会话不可用），一句话说明；没有就返回空串。 */
+function regFailureNote() {
+  try {
+    const fails = globalThis.__VDISPLAY_REG_FAILURES;
+    if (!Array.isArray(fails) || !fails.length) return '';
+    return `\n⚠️ ${fails.length} 个工具注册失败（本会话不可用）：`
+      + fails.slice(0, 6).map((x) => String(x).slice(0, 60)).join('；');
+  } catch { return ''; }
+}
+
 export async function status() {
   const st = await vd.status();
   const focus = await vd.mainFocus();
   if (!st.running) {
-    return { text: `虚拟屏没有在运行。\n主屏焦点：${focus || '(未测到)'}\n所有屏：${Array.isArray(st.allDisplays) ? st.allDisplays.join(', ') : '(查询失败)'}` };
+    return { text: `虚拟屏没有在运行。\n主屏焦点：${focus || '(未测到)'}\n所有屏：${Array.isArray(st.allDisplays) ? st.allDisplays.join(', ') : '(查询失败)'}` + regFailureNote() };
   }
   /* **把「屏上还有没有 App」变成明确的一句话。**
    *
@@ -1731,7 +1741,17 @@ export async function status() {
         });
         return '\n所有屏：' + labeled.join('  ');
       })()
-      + extra,
+      + extra
+      /* 注册失败的工具必须说出来，不能只打一行日志就消失（2026-12-05）：
+       * 之前 9 个工具（含 vdisplay_input / vdisplay_burst）就是这样静默不见的。 */
+      + (() => {
+        try {
+          const fails = globalThis.__VDISPLAY_REG_FAILURES;
+          if (!Array.isArray(fails) || !fails.length) return '';
+          return `\n⚠️ ${fails.length} 个工具注册失败（本会话不可用）：`
+            + fails.slice(0, 6).map((x) => String(x).slice(0, 60)).join('；');
+        } catch { return ''; }
+      })(),
   };
 }
 
