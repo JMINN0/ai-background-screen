@@ -4,6 +4,7 @@ import * as stream from './stream.js';
 import * as timeline from './timeline.js';
 import { adbTarget } from './target.js';
 import { diag } from './diaglog.mjs';
+import { wantsOverlay, setMode } from './screens-mode.js';
 
 export async function modes() {
   return {
@@ -497,6 +498,13 @@ export async function autoRepair(checks, ctx = {}) {
           repaired.push(c.name + '（已重投 ' + ctx.castPkg + '）');
         } else skipped.push(c.name);
       } else if (c.name === '悬浮窗可见') {
+        /* **无窗口模式（模式 B）下这一项本来就不该通过，也不要修**（2026-12-05）。
+         * 不判断模式的话，自检发现「没有窗口」→ 自动修复把窗口拉起来，
+         * 用户要求的 headless 就被悄悄破坏了。 */
+        if (ctx.displayId != null && !wantsOverlay(Number(ctx.displayId))) {
+          skipped.push(c.name + '（这块屏按无窗口模式运行，不修）');
+          continue;
+        }
         /* 端口可能来自自检结果（ctx.port），也可能要从账本查（ctx.displayId）。
          * 都拿不到就没法定位是哪个窗口 —— 那就跳过，不要盲目 closeAll。 */
         let p = ctx.port || 0;
@@ -2532,9 +2540,22 @@ export async function streamStart(args) {
    * **窗口要不要存在由用户和 AI 决定**，不由看门狗决定。
    * 推流端起来但没窗口，下次用户主动开屏/开窗就能直接用。
    */
-  const ov = (args && args.overlay === false)
-    ? { ok: true, skipped: 'overlay:false' }
-    : await overlayStart(viewPort);
+  /* **窗口意图按屏记录**（2026-12-05 审查后改）。
+   *
+   * 原来只有本次调用的 `overlay:false` 参数，没有任何地方记住它：
+   * 看门狗、自检修复、下一次 start 都不知道这块屏本来就不该有窗口，
+   * 于是「用户删掉的窗口又回来」和「该有的窗口没人管」都会发生。
+   *
+   * 现在：显式参数优先并落盘；没传就查记录；没记录默认 true（兼容旧行为）。
+   */
+  let wantOverlay = wantsOverlay(s.displayId);
+  if (args && typeof args.overlay === 'boolean') {
+    wantOverlay = args.overlay;
+    setMode(s.displayId, args.overlay);
+  }
+  const ov = wantOverlay
+    ? await overlayStart(viewPort)
+    : { ok: true, skipped: 'overlay:false（这块屏按无窗口模式运行）' };
 
   const lines = [];
   if (fast.ok) {
