@@ -1768,6 +1768,7 @@ export async function stop(args) {
   const stopDisp = vd.getActive()?.displayId;
   const stopPort = stopDisp != null ? (screenPorts.get(Number(stopDisp)) || 0) : 0;
   await overlayStop(stopPort || undefined).catch(() => {});
+
   // **屏关了就停 framesrv** —— 用户的要求：「关闭就跟着自动关闭推流屏」
   /* **只停这一块屏的推流，不要全停。**
    *
@@ -1845,6 +1846,37 @@ const OVERLAY_PKG = 'com.dsh.overlay';
  * 2026-11-26 实测：pm list packages 要 100-300ms，而每次 streamStart
  * 都会查一遍。浮窗包在运行期间不会消失了，缓存到进程结束足够。 */
 let _overlayInstalled = false;
+/* 惰性取路径：tools.js 里的 join/homedir 都是在函数内动态引入的，
+ * 模块顶层用它们会直接 ReferenceError（2026-12-05 实测踩到）。 */
+async function overlayMarkerPath() {
+  const { join } = await import('node:path');
+  const { homedir } = await import('node:os');
+  return join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen', 'overlay-installed.sha256');
+}
+
+/** 内置悬浮窗 APK 的路径（找不到返回 null）。 */
+async function findOverlayApk() {
+  try {
+    const { existsSync } = await import('node:fs');
+    const { fileURLToPath } = await import('node:url');
+    const { dirname, join: j } = await import('node:path');
+    const here = dirname(fileURLToPath(import.meta.url));
+    for (const rel of ['../assets/overlay/ai-overlay.apk', './assets/overlay/ai-overlay.apk']) {
+      const p = j(here, rel);
+      if (existsSync(p)) return p;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+async function sha256OfFile(p) {
+  try {
+    const { readFileSync } = await import('node:fs');
+    const { createHash } = await import('node:crypto');
+    return createHash('sha256').update(readFileSync(p)).digest('hex');
+  } catch { return ''; }
+}
+
 async function ensureOverlayInstalled(run, target) {
   if (_overlayInstalled) return { ok: true, already: true, cached: true };
   // 已装就直接返回
@@ -1854,9 +1886,24 @@ async function ensureOverlayInstalled(run, target) {
     /* **花括号不能省。** 2026-11-26 审查抓到：
      * 原来写在同一行没加 {}，return 跑到 if 外面 ——
      * 函数永远返回「已装」，永远不会执行安装，缓存也永远不置位。 */
+    /* **装了不等于是最新的**（2026-12-05 审查指出）。
+     * 只看「包存在」就返回，改过悬浮窗之后永远不会升级 ——
+     * 用户手上的还是旧行为（比如旧的「3 分钟后自毁窗口」）。
+     * 现在用 APK 的 sha256 做版本标记：变了就重装。 */
     if (String(stdout || '').includes(OVERLAY_PKG)) {
-      _overlayInstalled = true;
-      return { ok: true, already: true };
+      const apkPath = await findOverlayApk();
+      const curHash = apkPath ? await sha256OfFile(apkPath) : '';
+      let installedHash = '';
+      try {
+        const { readFileSync } = await import('node:fs');
+        installedHash = readFileSync(await overlayMarkerPath(), 'utf8').trim();
+      } catch { /* 没标记 = 旧版 */ }
+      if (curHash && installedHash === curHash) {
+        _overlayInstalled = true;
+        return { ok: true, already: true, hash: curHash.slice(0, 12) };
+      }
+      console.error('[overlay] 已装但不是最新（' + (installedHash || '无标记').slice(0, 12)
+        + ' → ' + (curHash || '?').slice(0, 12) + '），重新安装');
     }
   } catch { /* 查不到就当没装，继续试装 */ }
 
@@ -1885,6 +1932,18 @@ async function ensureOverlayInstalled(run, target) {
     // 给悬浮窗权限（不用用户手点）
     await run('adb', ['-s', target, 'shell',
       `appops set ${OVERLAY_PKG} SYSTEM_ALERT_WINDOW allow`], { timeout: 8000 }).catch(() => {});
+    /* 记下装了哪个版本，下次才知道要不要升级（见上面的版本标记说明）。 */
+    try {
+      const h = await sha256OfFile(apk);
+      if (h) {
+        const { mkdirSync, writeFileSync } = await import('node:fs');
+        const { dirname } = await import('node:path');
+        const marker = await overlayMarkerPath();
+        mkdirSync(dirname(marker), { recursive: true });
+        writeFileSync(marker, h);
+      }
+    } catch { /* 标记写不进去只是下次会重装，不影响功能 */ }
+    _overlayInstalled = true;
     return { ok: true, already: false };
   } catch (e) {
     return { ok: false, why: String(e?.message || e).slice(0, 80) };
@@ -2551,11 +2610,23 @@ export async function streamStart(args) {
   let wantOverlay = wantsOverlay(s.displayId);
   if (args && typeof args.overlay === 'boolean') {
     wantOverlay = args.overlay;
-    setMode(s.displayId, args.overlay);
+    await setMode(s.displayId, args.overlay);
   }
-  const ov = wantOverlay
-    ? await overlayStart(viewPort)
-    : { ok: true, skipped: 'overlay:false（这块屏按无窗口模式运行）' };
+  let ov;
+  if (wantOverlay) {
+    ov = await overlayStart(viewPort);
+  } else {
+    /* 无窗口模式：顺手把这块屏已有的窗口关掉。
+     * 否则窗口服务被系统拉起时会从 SharedPreferences 复活旧窗口，
+     * 「没有窗口」就只是暂时的（2026-12-05 审查指出）。 */
+    let closed = 0;
+    for (const { port: wp, displayId: wd } of await listOverlayPortsWithDisplay()) {
+      if (wd != null && Number(wd) === Number(s.displayId)) {
+        if ((await overlayStop(wp).catch(() => ({})))?.ok) closed += 1;
+      }
+    }
+    ov = { ok: true, skipped: 'overlay:false（这块屏按无窗口模式运行）', closedWindows: closed };
+  }
 
   const lines = [];
   if (fast.ok) {

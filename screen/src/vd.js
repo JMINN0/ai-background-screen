@@ -44,6 +44,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, s
   openSync, writeSync, closeSync, fsyncSync, unlinkSync } from 'node:fs';
 import { diag } from './diaglog.mjs';
 import { atomicWriteSync } from './atomic-write.js';
+import { deleteMode } from './screens-mode.js';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1921,6 +1922,10 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
   state.videoReader = null;
   state.child = null;
   const closedDisplayId = state.displayId;   // 返回给调用方，别让它只能从文本里解析
+  /* 这块屏关掉了：删掉它的窗口意图记录。放在这里而不是 tools.stop()，
+   * 因为 daemon/CLI 的 stop 走的是自己的路径，不经过 tools.stop()
+   *（2026-12-05 实测：daemon 停屏后 screens.json 里的旧条目还在）。 */
+  if (closedDisplayId != null) { deleteMode(Number(closedDisplayId)).catch(() => {}); }
   state.displayId = null; state.sfId = null; state.scid = null; state.port = null;
   resetShotBasis();             // **8 个字段一次清全**（原来只清 3 个，region 会漏）
   /* **不清空，挪到模块级变量里等重建时用**（2026-12-04 修）。
