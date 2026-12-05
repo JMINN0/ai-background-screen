@@ -162,7 +162,8 @@ async function _start(args) {
     // 这样用户不用手动调 vdisplay_stream，建屏就能看到画面。
     let streamOk = false, streamDetail = '';
     try {
-      const auto = await streamStart({ fps: 10, width: 480 });
+      /* overlay:false 必须转发下去，否则「只建屏、不要窗口」根本不生效（2026-12-05）。 */
+      const auto = await streamStart({ fps: 10, width: 480, ...(args?.overlay === false ? { overlay: false } : {}) });
       const t = String(auto?.text || '');
       /* **只有浮窗真的浮起来才算 streamOk。**
        *
