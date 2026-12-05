@@ -28,11 +28,23 @@ def main():
     try:
         # det_limit_side_len=320：实测比默认 736 快 2.5 倍（4.5s → 1.6s），
         # 文本框从 101 降到 96，关键文案 6/6 全保留。
-        engine = RapidOCR(
-            det_limit_side_len=320,
-            det_limit_type="min",
-            intra_op_num_threads=6,
-        )
+        _engines = {}
+
+        def get_engine(limit):
+            """按检测分辨率缓存引擎。
+
+            320 是默认值（实测快 2.5 倍）。但单字符符号（× = ÷）在 320 下
+            会被缩得认不出来，所以允许请求方按次要求更高分辨率（2026-12-05）。
+            """
+            if limit not in _engines:
+                _engines[limit] = RapidOCR(
+                    det_limit_side_len=limit,
+                    det_limit_type="min",
+                    intra_op_num_threads=6,
+                )
+            return _engines[limit]
+
+        engine = get_engine(320)
         # 预热：先跑一张 1x1 的假图，把第一个 conv 的分配做完
         from PIL import Image
         import tempfile
@@ -66,6 +78,7 @@ def main():
         path = req.get("image")
         min_conf = float(req.get("minConf") or 0.45)
         max_lines = int(req.get("maxLines") or 80)
+        det_limit = int(req.get("detLimit") or 320)
 
         if not path:
             print(json.dumps({"id": rid, "ok": False, "hint": "缺 image 路径"}), flush=True)
@@ -73,7 +86,7 @@ def main():
 
         t0 = time.time()
         try:
-            out = engine(path)
+            out = get_engine(det_limit)(path)
             raw = out[0] if isinstance(out, tuple) else out
         except Exception as e:
             print(json.dumps({"id": rid, "ok": False, "hint": f"识别失败: {e}"}), flush=True)

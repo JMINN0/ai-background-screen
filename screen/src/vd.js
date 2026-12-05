@@ -3504,6 +3504,35 @@ function isForbidden(forbid, readOnly, intent) {
 let _riskAssessment = null;
 
 /**
+ * 从 dumpsys 的前台 Activity 串里取包名。
+ *
+ * **必须只有一份实现**（2026-12-05）：tools.js 和这里原来各写一个正则，
+ * 一个要求 `u0 `（无多余空格），另一个认 `u\d+\s+`，
+ * 同一条 dumpsys 在两个函数里解析出不同结果 ——
+ * 一个说「风控没评估」，另一个照常按等级执行。
+ */
+export function parseFocusPkg(s) {
+  const m = String(s || '').match(/u\d+\s+([\w.]+)\//);
+  return m ? m[1] : '';
+}
+
+/** 风控评估落盘：进程重启后等级不该归零（2026-12-05）。 */
+const RISK_STATE_FILE = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen', 'risk-state.json');
+function loadRiskState() {
+  try {
+    const j = JSON.parse(readFileSync(RISK_STATE_FILE, 'utf8'));
+    if (j && j.pkg && j.level) _riskAssessment = j;
+  } catch { /* 没有就是没评估过 */ }
+}
+function saveRiskState() {
+  try {
+    mkdirSync(dirname(RISK_STATE_FILE), { recursive: true });
+    writeFileSync(RISK_STATE_FILE, JSON.stringify(_riskAssessment || null));
+  } catch { /* 写不进去不影响本次评估 */ }
+}
+loadRiskState();
+
+/**
  * 哪些包已经报过 L3 警告（第二阶段 B）。
  *
  * **必须是模块级**：项目里「跨调用要保持的状态放进了函数作用域」这类问题
@@ -3561,6 +3590,7 @@ export function setRiskAssessment(a = {}) {
    * AI 通过 vdisplay_risk 给的「只读观察」「先问用户」永远显示不出来。 */
   /* **op 要一起带上**：AI 给的操作方式（只读观察/先问用户）必须显示出来，
    * 不能被这次重置冲掉 —— 否则浮窗永远显示「待机」。 */
+  saveRiskState();
   _riskCache = { at: 0, pkg: '', lv: '', op: String(a.mode || '').trim().slice(0, 20) || '待机' };
   /* **立刻同步到浮窗，不要等 5 秒那次定时。**
    *
@@ -3600,7 +3630,9 @@ export async function syncRiskLevel() {
      * 现在：缓存里的 pkg 必须和当前评估的 pkg 一致才算命中。
      */
     const _cachePkgOk = _riskCache.pkg && _riskAssessment && _riskCache.pkg === _riskAssessment.pkg;
-    if (Date.now() - _riskCache.at < 5000 && _riskCache.lv && _cachePkgOk) {
+    /* 还要比对等级：只比 pkg 时，5 秒内改过等级会继续显示旧档（2026-12-05 查到的） */
+    if (Date.now() - _riskCache.at < 5000 && _riskCache.lv && _cachePkgOk
+        && _riskCache.lv === _riskAssessment.level) {
       /* **缓存命中也要写完整三段。**
        * 2026-11-22 实机踩到：原来这里只写 `L2` 一段，而重算路径写 `L2|注入·tap|699` 三段，
        * 浮窗就在「风控 中」和「风控 中 · 注入·tap · 屏699」之间来回切，
@@ -4173,8 +4205,7 @@ export async function input(kind, a = {}) {
     let onPkg = '';
     try {
       const st0 = await status();
-      const m0 = String((st0 && st0.focusedApp) || '').match(/u\d+\s+([\w.]+)\//);
-      onPkg = m0 ? m0[1] : '';
+      onPkg = parseFocusPkg(st0 && st0.focusedApp);
     } catch { onPkg = ''; }
     if (riskRaw && riskRaw.level && riskRaw.pkg && riskRaw.pkg === onPkg) {
       riskLevel = riskRaw.level;

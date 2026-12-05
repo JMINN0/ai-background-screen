@@ -144,11 +144,14 @@ export async function warm() {
 export async function recognize(imagePath, o = {}) {
   const minConf = Number(o.minConf) || 0.45;
   const maxLines = Math.max(1, Math.min(200, Number(o.maxLines) || 80));
+  /* 检测分辨率：默认 320（快）。要认小符号时传更高值（2026-12-05）。
+   * 必须进缓存键，否则同一张图用不同分辨率请求会拿到上次的结果。 */
+  const detLimit = Math.max(320, Math.min(1280, Number(o.detLimit) || 320));
   const hash = o.hash || null;
 
   // 缓存键必须带上 minConf/maxLines：同一个 hash 用不同阈值请求，
   // 返回的应该是不同结果，只按 hash 命中会把上次的低置信度过滤结果当成这次的。
-  const cacheKey = hash ? `${hash}|${minConf}|${maxLines}` : null;
+  const cacheKey = hash ? `${hash}|${minConf}|${maxLines}|${detLimit}` : null;
   if (cacheKey && state.lastKey === cacheKey && state.lastResult) {
     return { ...state.lastResult, cached: true, elapsedMs: 0 };
   }
@@ -175,7 +178,7 @@ export async function recognize(imagePath, o = {}) {
     }, 20000);
     state.pending.set(id, { resolve, timer });
     try {
-      state.child.stdin.write(JSON.stringify({ id, image: imagePath, minConf, maxLines }) + '\n');
+      state.child.stdin.write(JSON.stringify({ id, image: imagePath, minConf, maxLines, detLimit }) + '\n');
     } catch (e) {
       clearTimeout(timer);
       state.pending.delete(id);

@@ -1248,8 +1248,9 @@ export async function input(args) {
   try {
     const cur = vd.getRiskAssessment ? vd.getRiskAssessment() : null;
     const st0 = await vd.status().catch(() => null);
-    const curPkg = String(st0 && st0.focusedApp || '').match(/u0 ([\w.]+)\//);
-    const onScreenPkg = curPkg ? curPkg[1] : '';
+    /* 与 vd.js 用同一个解析：两套正则曾对同一条 dumpsys 给出不同包名，
+     * 一个说「没评估」、另一个照常执行（2026-12-05 查到的多因之一）。 */
+    const onScreenPkg = vd.parseFocusPkg ? vd.parseFocusPkg(st0 && st0.focusedApp) : '';
     if (cur && cur.level && cur.level !== '?' && cur.pkg === onScreenPkg) {
       _riskWarn = '\n风控等级：' + cur.level + (cur.mode ? '（' + cur.mode + '）' : '');
     } else if (onScreenPkg) {
@@ -2668,7 +2669,7 @@ export async function findText(args) {
 
   const mode = String(args?.mode || 'contains');
   const rx = mode === 'regex' ? new RegExp(need) : null;
-  const hits = [];
+  let hits = [];
   for (const l of rr.lines) {
     const t = String(l.text || '');
     let hit = false;
@@ -2681,6 +2682,49 @@ export async function findText(args) {
      */
     else hit = t.includes(need);
     if (hit) hits.push(l);
+  }
+  /* **符号同义回退**（2026-12-05）：OCR 对数学符号不可靠 ——
+   * × 常读成大写 X，= ÷ − 经常整行读不出。
+   * 真的找不到时，用等价字形再试一轮，不要直接判失败。 */
+  let symbolNote = '';
+  if (!hits.length) {
+    const ALIASES = {
+      '×': ['×', 'x', 'X', '✕', '✖', '*', '＊'],
+      '÷': ['÷', '/', '／'],
+      '−': ['−', '-', '–', '—'],
+      '-': ['-', '−', '–', '—'],
+      '=': ['=', '≡', '＝'],
+      '+': ['+', '＋'],
+      '.': ['.', '·', '•'],
+    };
+    const aliases = ALIASES[need] || [];
+    for (const al of aliases) {
+      if (al === need) continue;
+      for (const l of rr.lines) {
+        if (String(l.text || '').includes(al)) hits.push(l);
+      }
+      if (hits.length) { symbolNote = `（「${need}」按等价字形「${al}」命中）`; break; }
+    }
+  }
+  /* **仍然没命中 → 提高检测分辨率重试一次。**
+   *
+   * 默认 det_limit_side_len=320 是为了速度（实测快 2.5 倍），
+   * 但单字符符号（× = ÷）在 320 下会被缩得认不出来。
+   * 只对短目标重试，且只在已经失败时才多花这一次时间（2026-12-05）。
+   */
+  if (!hits.length && need.length <= 3) {
+    const hi = await ocr.recognize(shot.path, {
+      minConf: args?.minConf ?? 0.4, maxLines: 200, detLimit: 960, hash: null,
+    });
+    if (hi.ok) {
+      for (const l of hi.lines) {
+        const t = String(l.text || '');
+        const hit = mode === 'exact' ? t.trim() === need
+          : mode === 'regex' ? rx.test(t) : t.includes(need);
+        if (hit) hits.push(l);
+      }
+      if (hits.length) symbolNote = '（高分辨率重识别命中）';
+    }
   }
   if (!hits.length) {
     const near = rr.lines
@@ -2703,7 +2747,7 @@ export async function findText(args) {
   const cy = (target.y + target.h / 2) / H;
 
   const lines = [
-    `找到 ${hits.length} 处「${need}」，用第 ${nth + 1} 处：`,
+    `找到 ${hits.length} 处「${need}」${symbolNote}，用第 ${nth + 1} 处：`,
   ];
   hits.slice(0, 5).forEach((l, i) => {
     const x = ((l.x + l.w / 2) / W).toFixed(3);
@@ -2804,10 +2848,59 @@ export async function tapId(args) {
 }
 
 
+/**
+ * 符号 → 常见控件 id 片段。
+ *
+ * 为什么需要：OCR 对细线符号经常**完全检测不到**（实测 320 和 960 两档都读不出
+ * `=` 和 `−`，`÷` 也没有），这时任何分辨率重试都没用。
+ * 但原生控件树里有 `#eq` / `#op_div` 这种稳定 id，按 id 点才可靠（2026-12-05）。
+ */
+const SYMBOL_IDS = {
+  '×': ['mul', 'op_mul', 'multiply'],
+  '=': ['eq', 'equal', 'op_eq'],
+  '÷': ['div', 'op_div'],
+  '−': ['sub', 'minus', 'op_sub'],
+  '-': ['sub', 'minus', 'op_sub'],
+  '+': ['add', 'plus', 'op_add'],
+  '%': ['pct', 'percent', 'op_pct'],
+  '.': ['dot', 'point', 'decimal'],
+};
+
+/** OCR 找不到符号时，按控件 id 再试一次。返回 null 表示也没找到。 */
+async function tapSymbolById(args) {
+  const want = String(args?.text || '').trim();
+  const cands = SYMBOL_IDS[want];
+  if (!cands) return null;
+  const st = await vd.status().catch(() => null);
+  const disp = Number(args?.displayId || (st && st.displayId) || 0);
+  if (!disp) return null;
+  let raw = '';
+  try { raw = await vd.shell(`dumpsys activity -d ${disp} top 2>/dev/null`); } catch { return null; }
+  const U = await import('./ui-tree.js');
+  const parsed = U.parseTopDump(raw, disp);
+  if (!parsed.elements.length) return null;
+  for (const c of cands) {
+    const hit = parsed.elements.find((e) => e.id
+      && (e.id === c || e.id.endsWith('/' + c) || e.id.endsWith('_' + c)));
+    if (hit) {
+      const res = await tapId({ id: hit.id, displayId: disp });
+      return { ...res, text: `（OCR 认不出「${want}」，已按控件 id 点击）\n` + String(res.text || '') };
+    }
+  }
+  return null;
+}
+
 export async function tapText(args) {
   try { vd.touchWorking(); void vd.flushAutoEdge('working')?.catch?.(() => {}); } catch { /* ignore */ }
   const r = await findText(args);
-  if (!r.found) return r;
+  if (!r.found) {
+    /* OCR 完全失败时，有控件树就按 id 再试一次。 */
+    try {
+      const byId = await tapSymbolById(args);
+      if (byId) return byId;
+    } catch { /* 回退失败就照原样报 OCR 的错 */ }
+    return r;
+  }
 
   // **点击前记画面指纹 —— 复用 findText 已经截过的那张图，不再单独截。**
   // 原来这里额外调一次 vd.shot(160 宽)，250-400ms；加上后面的固定 1.2 秒，
