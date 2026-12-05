@@ -4402,6 +4402,30 @@ let _lastShotImgH = 0;
  *
  * 比连续截图快 5 倍：一条 ffmpeg 命令解码 9 帧（350ms vs 2.2 秒）。
  */
+/**
+ * 拼图不可用时**自动降级为单张截图**，而不是让模型自己再发一次请求。
+ *
+ * 用户明确要求这条链全自动（2026-12-05）：
+ * 拼图 → 备用拼图 → 截图，不该由模型去选。
+ */
+async function burstFallbackShot(reason, args) {
+  try {
+    const s = await shot({
+      dir: '/tmp',
+      width: Number(args?.width) || 418,
+      ...(args?.region ? { region: args.region } : {}),
+    });
+    return {
+      text: `（9 格拼图不可用：${reason}；已自动降级为单张截图）\n` + String(s?.text || ''),
+      ok: true,
+      fallback: 'vdisplay_shot',
+      degraded: true,
+    };
+  } catch (e) {
+    return { text: `拼图不可用（${reason}），单张截图也失败：${String(e?.message || e).slice(0, 90)}`, ok: false };
+  }
+}
+
 export async function burstCapture(args) {
   /* **`o` 必须在这里定义**（2026-12-03 修，实测抓到的真 bug）。
    *
@@ -4419,12 +4443,7 @@ export async function burstCapture(args) {
     /* **必须先启动解码器**，不然没有视频缓冲可用 */
     const live = await vd.startLive({ quality: Number(args?.quality) || 5 });
     if (!live || live.ok === false) {
-      return {
-        text: '视频解码器起不来：' + String(live?.hint || '未知原因')
-          + '\n这种情况请用 vdisplay_shot（截图，静止也能截）或者 vdisplay_text。',
-        ok: false,
-        fallback: 'vdisplay_shot',
-      };
+      return await burstFallbackShot('视频解码器起不来：' + String(live?.hint || '未知原因'), args);
     }
     const videoMod = await import('./video.js');
     /* **优先用 DisplayHost 的 H.265 流**（2026-12-02 加）。
@@ -4472,7 +4491,7 @@ export async function burstCapture(args) {
       _srcKind = 'h264';
     }
     if (!st) {
-      return { text: '视频流还没接上，重试一次或者用 vdisplay_shot。', ok: false };
+      return await burstFallbackShot('视频流还没接上', args);
     }
 
     const cols = Number(o.cols) || 3;
@@ -4501,12 +4520,7 @@ export async function burstCapture(args) {
       height: _srcKind === 'h265' ? (Number(vd.getActive()?.height) || 1592) : undefined,
     });
     if (!r.ok) {
-      return {
-        text: `抓帧失败：${r.hint || '未知'}。改用 vdisplay_shot 单张截图。`,
-        ok: false,
-        hint: r.hint,
-        fallback: 'vdisplay_shot',
-      };
+      return await burstFallbackShot(`抓帧失败：${r.hint || '未知'}`, args);
     }
 
     const ms = Math.round(r.spanMs || 0);
