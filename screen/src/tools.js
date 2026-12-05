@@ -2665,7 +2665,12 @@ export async function streamStart(args) {
     lines.push(`取帧走 screencap（慢路径，${fps} fps）：127.0.0.1:${r.port}`);
     lines.push(`ImageReader 没起来：${fast.why || '未知'} —— 先跑 framesrv/build.sh 编译`);
   }
-  lines.push(ov.ok ? '悬浮窗已浮起（可拖动，单击收起，浮在任何 App 上）' : `悬浮窗没起来（${ov.why}）`);
+  lines.push(ov.ok
+    ? (wantOverlay
+      ? '悬浮窗已浮起（可拖动，单击收起，浮在任何 App 上）'
+      /* 无窗口模式要说清楚「什么在跑、什么没跑」，否则看起来像没成功 */
+      : `无窗口模式：未创建窗口（推流${fast.ok ? ' ✓' : ' 走 screencap'}；取帧服务仍在跑，AI 照样能看屏）`)
+    : `悬浮窗没起来（${ov.why}）`);
   lines.push('打开 DSH Go 输入框上方的「AI 画面」胶囊也能看。');
   return { text: lines.join('\n') };
 }
