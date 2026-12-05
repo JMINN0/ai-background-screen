@@ -458,8 +458,14 @@ export async function autoRepair(checks, ctx = {}) {
              * 账本是进程内的，别的进程建的窗口在这里查不到端口，
              * 于是旧窗口留着对死端口重试 → 「重连中」→ 两三分钟后消失。
              * 这块屏马上就要重建，设备上现存的窗口都是旧的，全部关掉。 */
-            for (const p of await listOverlayPorts()) {
-              await overlayStop(p).catch(() => {});
+            /* **只关属于这块屏的窗口**（2026-12-05 审查指出）：
+             * 无条件关全部会把别的屏正在用的窗口也关掉。
+             * 端口应答且 displayId 是别的屏 → 留着；
+             * displayId 相同 → 关；端口根本不应答 → 是孤儿，关。 */
+            for (const { port: wp, displayId: wd } of await listOverlayPortsWithDisplay()) {
+              if (wd == null || oldId == null || wd === Number(oldId)) {
+                await overlayStop(wp).catch(() => {});
+              }
             }
           }
           if (oldId != null) {
@@ -2023,6 +2029,27 @@ export async function verifyOverlayVisible(port) {
  * 于是「重建屏前先关掉旧窗口」那一步拿不到端口，旧窗口留着对死端口重试，
  * 屏幕上挂「重连中」，两三分钟后自己消失（2026-12-05 实测确认这条链）。
  */
+/**
+ * 每个悬浮窗端口对应哪块屏（问 framesrv 的 /status）。
+ * 端口不应答 = 那块屏的取帧服务已经不在了，返回 displayId: null。
+ */
+export async function listOverlayPortsWithDisplay() {
+  const ports = await listOverlayPorts();
+  const out = [];
+  for (const p of ports) {
+    let displayId = null;
+    try {
+      const r = await fetch('http://127.0.0.1:' + p + '/status', { signal: AbortSignal.timeout(1500) });
+      if (r.ok) {
+        const j = await r.json().catch(() => null);
+        if (j && j.displayId != null) displayId = Number(j.displayId);
+      }
+    } catch { /* 不应答 */ }
+    out.push({ port: p, displayId });
+  }
+  return out;
+}
+
 export async function listOverlayPorts() {
   try {
     const { execFile } = await import('node:child_process');
