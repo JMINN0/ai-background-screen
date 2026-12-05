@@ -19,6 +19,7 @@ import('./../src/stream.js').then(m => m.reconcileStreamState()).catch(() => {})
 import { createServer } from 'node:http';
 import { readFile, writeFile, mkdir, unlink, rename } from 'node:fs/promises';
 import { openSync, writeSync, closeSync, readFileSync, unlinkSync } from 'node:fs';
+import { diag } from '../src/diaglog.mjs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -971,6 +972,7 @@ async function handle(req, res) {
 }
 
 async function shutdown(reason, { keepScreens = false } = {}) {
+  diag('daemon', 'shutdown', { reason, keepScreens });
   /*
    * **退出前把所有东西收干净。**
    *
@@ -1286,6 +1288,7 @@ function startIdleWatch() {
              *
              * 所以要按 displayId 精确停掉旧的，再起新的。fsrv.stop(id) 只停这一块。
              */
+            diag('framesrv', 'respawn', { displayId: Number(st.displayId), port, fails: streamFailStreak });
             try {
               const fsrv = await import('../src/framesrv.js');
               await fsrv.stop(Number(st.displayId));

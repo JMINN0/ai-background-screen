@@ -42,6 +42,7 @@ import net from 'node:net';
 import { mkdir, readFile, writeFile, access } from 'node:fs/promises';
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
   openSync, writeSync, closeSync, fsyncSync, unlinkSync } from 'node:fs';
+import { diag } from './diaglog.mjs';
 import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -2371,6 +2372,7 @@ export async function markLost() {
      *（2026-12-04 复核 #6）。displayId 递增分配、不会很快复用，所以不会误挡别的屏。 */
     if (_age < 5 * 60 * 1000 && j?.displayId != null && Number(j.displayId) === Number(lost)) {
       console.error('[vd] 这块屏是主动关掉的（墓碑 displayId 匹配），不标记为意外丢失');
+      diag('state', 'skip-tombstone', { displayId: lost });
       return { ok: true, lost, skipped: 'stopping' };
     }
     /* 正在关屏中（还没记下 displayId）时才看主人是否活着。 */

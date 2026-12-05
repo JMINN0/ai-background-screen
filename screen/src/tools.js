@@ -3,6 +3,7 @@ import * as vd from './vd.js';
 import * as stream from './stream.js';
 import * as timeline from './timeline.js';
 import { adbTarget } from './target.js';
+import { diag } from './diaglog.mjs';
 
 export async function modes() {
   return {
@@ -2105,10 +2106,11 @@ async function overlayStart(port) {
         `dumpsys window windows 2>/dev/null | grep -c 'dsh-overlay:${port}'`],
         { timeout: 6000 }).catch(() => ({ stdout: '0' }));
       const cnt = Number(String(r.stdout).trim());
-      if (cnt > 0) return { ok: true, autoInstalled: inst.already === false, wins: cnt };
+      if (cnt > 0) { diag('overlay', 'start', { port, wins: cnt }); return { ok: true, autoInstalled: inst.already === false, wins: cnt }; }
       /* **100ms 而不是 500ms**：窗口通常 100-200ms 就出现，500ms 粒度太粗。 */
       await new Promise((res) => setTimeout(res, 100));
     }
+    diag('overlay', 'start-failed', { port });
     return { ok: false, why: 'am start 成功但窗口没出现（可能缺悬浮窗权限，或服务被系统拦了）' };
   } catch (e) {
     return { ok: false, why: String(e?.message || e).slice(0, 60) };
@@ -2331,7 +2333,10 @@ export async function overlayStop(port) {
     const { stdout: svc } = await run0('adb', ['-s', t0, 'shell',
       `dumpsys activity services ${OVERLAY_PKG} 2>/dev/null | grep -c "${OVERLAY_PKG}"`],
       { timeout: 6000 });
-    if (Number(String(svc).trim()) === 0) return { ok: true, skipped: 'service-not-running' };
+    if (Number(String(svc).trim()) === 0) {
+      diag('overlay', 'stop-skipped', { reason: 'service-not-running' });
+      return { ok: true, skipped: 'service-not-running' };
+    }
   } catch { /* 查不到就当它在跑，继续原来的路 */ }
 
   try {
@@ -2356,11 +2361,18 @@ export async function overlayStop(port) {
     let arg = null;
     if (port === 'all') arg = '--ez stop true';
     else if (typeof port === 'number' && port > 0) arg = `--ei closePort ${port}`;
-    else return { ok: false, skipped: 'unknown-port（不知道关哪个，不动）' };
+    else {
+      diag('overlay', 'stop-skipped', { reason: 'unknown-port', port: String(port) });
+      return { ok: false, skipped: 'unknown-port（不知道关哪个，不动）' };
+    }
     await run('adb', ['-s', target, 'shell',
       `am start -n ${OVERLAY_PKG}/.MainActivity ${arg}`], { timeout: 8000 });
+    diag('overlay', 'stop', { port: port === 'all' ? 'all' : port });
     return { ok: true };
-  } catch { return { ok: false }; }
+  } catch (e) {
+    diag('overlay', 'stop-failed', { port: String(port), err: String(e?.message || e).slice(0, 60) });
+    return { ok: false };
+  }
 }
 
 /** 开始把虚拟屏画面推给原生胶囊插件（装了悬浮窗 APK 的话一起拉起来）。 */

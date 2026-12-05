@@ -26,6 +26,7 @@
  * 老调用方不用改。
  */
 import { spawn, execFile } from 'node:child_process';
+import { diag } from './diaglog.mjs';
 import { promisify } from 'node:util';
 import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -158,6 +159,7 @@ function allocPort(displayId) {
        * 用户看到「重连中」然后窗口消失。至少要能在日志里查到是这块屏漂了。
        */
       console.error(`[framesrv] 端口漂移：displayId=${id} 固定端口 ${preferred} 被占用，改用 ${p}（悬浮窗可能连不上旧端口）`);
+      diag('port', 'drift', { displayId: id, preferred, actual: p });
       return p;
     }
   }
