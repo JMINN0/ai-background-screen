@@ -1345,7 +1345,7 @@ export async function input(args) {
      * 连拍失败（解码器起不来 / 没有视频流 / 抓帧失败）就退回单张截图 —— 这一步不能什么都不返回。
      */
     const burst = await burstCapture({});
-    if (burst.ok && burst.degraded) {
+    if (burst.ok && burst.degraded && burst.path) {
       /* 降级成单帧：没有 9 格的字段，照实说，别打印 undefined。 */
       shotInfo = '\n' + String(burst.text || '');
     } else if (burst.ok && burst.path) {
@@ -1742,16 +1742,7 @@ export async function status() {
         return '\n所有屏：' + labeled.join('  ');
       })()
       + extra
-      /* 注册失败的工具必须说出来，不能只打一行日志就消失（2026-12-05）：
-       * 之前 9 个工具（含 vdisplay_input / vdisplay_burst）就是这样静默不见的。 */
-      + (() => {
-        try {
-          const fails = globalThis.__VDISPLAY_REG_FAILURES;
-          if (!Array.isArray(fails) || !fails.length) return '';
-          return `\n⚠️ ${fails.length} 个工具注册失败（本会话不可用）：`
-            + fails.slice(0, 6).map((x) => String(x).slice(0, 60)).join('；');
-        } catch { return ''; }
-      })(),
+      + regFailureNote(),
   };
 }
 
@@ -2910,7 +2901,13 @@ async function tapSymbolById(args) {
      * 避免把 `#submit` 之类的 id 误判成 `sub`。 */
     /* 只接受这几种确定形式：完全相等、`/c` 结尾、或 `op_c`（计算器用 op_div / op_mul）。
      * 不允许任意 `_c` 后缀 —— 那会把 add_contact 当成 `+`。 */
-    const hit = parsed.elements.find((e) => e.clickable && e.id
+    /* 控件自身的文字必须对得上（或没有文字）：
+     * 只靠 id 后缀会点到名称巧合的无关控件（2026-12-05 审查指出）。 */
+    const textOk = (e) => {
+      const t = String(e.title || '').trim();
+      return !t || t.includes(want) || t === c;
+    };
+    const hit = parsed.elements.find((e) => e.clickable && e.id && textOk(e)
       && (e.id === c || e.id.endsWith('/' + c) || e.id === 'op_' + c
           || e.id.endsWith('/op_' + c) || e.id.endsWith('_op_' + c)));
     if (hit) {
