@@ -141,9 +141,11 @@ async function _start(args) {
    * 放在第一行是因为：这是 agent 建完屏读到的第一句话，
    * 后面那段自检明细很长，容易只扫一眼结论。
    */
-  parts.push('👉 操作这块屏**只用 vdisplay_input / vdisplay_text / vdisplay_shot**。'
-    + '不要用 `adb shell input -d` 自己敲：它按设备像素，'
-    + '和截图宽度不是一个体系，坐标会整体偏，看起来就像"工具时灵时不灵"。');
+  parts.push('👉 操作这块屏**只用插件工具**。看画面按这个优先级：'
+    + '① vdisplay_burst（9 格拼图，能看到过程）'
+    + '② 不可用时 vdisplay_live_shot / vdisplay_shot（单帧）'
+    + '③ **只有要找文字才用 vdisplay_text / vdisplay_tap_text（OCR）**。'
+    + '不要用 `adb shell input -d` 自己敲：它按设备像素，和截图宽度不是一个体系。');
   if (r.canHost === false) {
     parts.push('⚠️ 这块屏不能托管 App（缺 OWN_CONTENT_ONLY/OWN_FOCUS）—— 建屏参数可能不对');
   }
