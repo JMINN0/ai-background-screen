@@ -585,9 +585,15 @@ public class Main {
                      * UNKNOWN 不再无条件保活 —— 那正是原来那个「永不退出」的来源。 */
                     final boolean noViewer = mjpegClients.isEmpty();
                     final int ds = displayState();
-                    if (idle > IDLE_EXIT_MS && noViewer
-                            && (ds == DISP_DEAD || ds == DISP_UNKNOWN)) {
-                        // 屏没了 + 没人看 → 才是真的可以退
+                    /* **判断不了就不要退**（2026-12-05 改）。
+                     *
+                     * 原来 UNKNOWN 也退。但 UNKNOWN 只代表这次反射查询失败
+                     *（binder 抖动、权限变化），屏可能好好地在。
+                     * 一旦退出，窗口的端口就没人应答，用户看到「重连中」。
+                     * 现在只在**确定屏已不存在**时才退；UNKNOWN 留给 JS 侧
+                     * 对账清理（它能用 dumpsys 拿到真正的事实）。
+                     */
+                    if (idle > IDLE_EXIT_MS && noViewer && ds == DISP_DEAD) {
                         System.out.println("IDLE_EXIT idleMs=" + idle + "（屏已不存在）");
                         System.exit(0);
                     }
