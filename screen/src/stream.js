@@ -358,16 +358,30 @@ async function writeState() {
     // 胶囊/标记全失联。所以「没端口也没在跑」时直接跳过写盘。
     if (!st.extPort && !st.running && !st.port) return;
     await mkdir(STATE_DIR, { recursive: true });
+    /* **必须合并，不能整份覆盖**（2026-12-05 实测踩到）。
+     *
+     * 原来这里直接写本进程的 st：一个只调过 setState() 的进程
+     *（st.displayId=null、st.startedAt=0）会把 framesrv 写好的好文件
+     * 覆盖成 `{"port":38837,"running":true,"startedAt":0,"displayId":null}`。
+     * 现场实测就是这个形态：说在跑，但屏号是 null、启动时间是 0，
+     * 胶囊和任何读这个文件的东西都被骗。
+     *
+     * 现在先读旧的，只用本进程确实知道的字段覆盖，其余保留。
+     */
+    let prev = {};
+    try { prev = JSON.parse(await readFile(STATE_FILE, 'utf8')) || {}; } catch { /* 没有旧文件 */ }
     await writeFile(STATE_FILE, JSON.stringify({
+      ...prev,
       // **有外部后端时报它的端口**，否则胶囊会去连死的 screencap 端口
-      port: st.extPort || st.port,
-      backend: st.extBackend || (st.running ? 'screencap' : ''),
-      running: st.extPort ? true : st.running,
-      startedAt: st.startedAt,
-      fps: st.fps, width: st.width, displayId: st.displayId,
-      focusedApp: st.focusedApp || '',   // 胶囊靠这个显示"AI 在操作 XX"，以前压根没写
-      state: st.state,                   // idle/thinking/looking/acting/done/error
-      aspect: st.aspect || 0,            // 真实画面比例，横竖屏自适应用
+      port: st.extPort || st.port || prev.port || 0,
+      backend: st.extBackend || (st.running ? 'screencap' : (prev.backend || '')),
+      running: st.extPort ? true : Boolean(st.running || prev.running),
+      startedAt: st.startedAt || prev.startedAt || 0,
+      fps: st.fps || prev.fps, width: st.width || prev.width,
+      displayId: st.displayId ?? prev.displayId ?? null,
+      focusedApp: st.focusedApp || prev.focusedApp || '',   // 胶囊靠这个显示"AI 在操作 XX"
+      state: st.state || prev.state,                         // idle/thinking/looking/acting/done/error
+      aspect: st.aspect || prev.aspect || 0,                 // 真实画面比例，横竖屏自适应用
     }));
   } catch { /* 写不进去不影响推帧 */ }
 }

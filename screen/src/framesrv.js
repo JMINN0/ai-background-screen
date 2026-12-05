@@ -152,7 +152,14 @@ function allocPort(displayId) {
   // ② 固定位置被别的屏占了，往后找下一个空的
   for (let i = 1; i < span; i++) {
     const p = BASE_PORT + ((id % span) + i) % span;
-    if (!used.has(p)) return p;
+    if (!used.has(p)) {
+      /* **漂移必须吼一声**（2026-12-05 改）。
+       * 悬浮窗的端口是 final 字段、不会重协商：静默换端口 = 旧窗口永远连不上，
+       * 用户看到「重连中」然后窗口消失。至少要能在日志里查到是这块屏漂了。
+       */
+      console.error(`[framesrv] 端口漂移：displayId=${id} 固定端口 ${preferred} 被占用，改用 ${p}（悬浮窗可能连不上旧端口）`);
+      return p;
+    }
   }
   return 0;
 }

@@ -447,7 +447,17 @@ export async function autoRepair(checks, ctx = {}) {
         try {
           const oldId = ctx.displayId;
           const oldPort = oldId != null ? (screenPorts.get(Number(oldId)) || 0) : 0;
-          if (oldPort) await overlayStop(oldPort).catch(() => {});
+          if (oldPort) {
+            await overlayStop(oldPort).catch(() => {});
+          } else {
+            /* **账本为空时也要关。**（2026-12-05 实测）
+             * 账本是进程内的，别的进程建的窗口在这里查不到端口，
+             * 于是旧窗口留着对死端口重试 → 「重连中」→ 两三分钟后消失。
+             * 这块屏马上就要重建，设备上现存的窗口都是旧的，全部关掉。 */
+            for (const p of await listOverlayPorts()) {
+              await overlayStop(p).catch(() => {});
+            }
+          }
           if (oldId != null) {
             const fsrv = await import('./framesrv.js');
             await fsrv.stop(Number(oldId)).catch(() => {});
@@ -1987,6 +1997,28 @@ export async function verifyOverlayVisible(port) {
 }
 
 
+/**
+ * 从设备上读出**实际存在的**悬浮窗端口。
+ *
+ * 为什么需要：`screenPorts` 是进程内 Map，换一个进程就是空的。
+ * 于是「重建屏前先关掉旧窗口」那一步拿不到端口，旧窗口留着对死端口重试，
+ * 屏幕上挂「重连中」，两三分钟后自己消失（2026-12-05 实测确认这条链）。
+ */
+export async function listOverlayPorts() {
+  try {
+    const { execFile } = await import('node:child_process');
+    const { promisify } = await import('node:util');
+    const run = promisify(execFile);
+    const target = await adbTarget();
+    const r = await run('adb', ['-s', target, 'shell',
+      "dumpsys window windows 2>/dev/null | grep -oE 'dsh-overlay:[0-9]+' | sort -u"],
+      { timeout: 8000 }).catch(() => ({ stdout: '' }));
+    return String(r.stdout || '').split('\n')
+      .map((x) => Number(String(x).trim().split(':')[1]))
+      .filter((n) => n > 0 && !Number.isNaN(n));
+  } catch { return []; }
+}
+
 export async function closeOrphanWindows(validPorts) {
   try {
     const { execFile } = await import('node:child_process');
@@ -2015,7 +2047,23 @@ export async function closeOrphanWindows(validPorts) {
         // 一个有效端口都没拿到 → 不敢判断谁是僵尸，直接不动
         return { ok: false, skipped: 'no-valid-ports（不敢清，怕关错）' };
     }
-    const orphans = alive.filter((p) => !keep.has(p));
+    /* **只关确实没人应答的窗口**（2026-12-05 改）。
+     *
+     * 原来按「不在我的账本里」判孤儿 —— 但账本是进程内的，
+     * 另一个进程正在用的活窗口会被当成僵尸关掉。
+     * 现在先探 /status：有人应答就是活的，留着。
+     */
+    const dead = [];
+    for (const p of alive) {
+      if (keep.has(p)) continue;
+      let live = false;
+      try {
+        const resp = await fetch('http://127.0.0.1:' + p + '/status', { signal: AbortSignal.timeout(1500) });
+        live = resp.ok;
+      } catch { live = false; }
+      if (!live) dead.push(p);
+    }
+    const orphans = dead;
     for (const p of orphans) {
       try { await overlayStop(p); } catch { /* 单个失败不影响其它 */ }
     }
