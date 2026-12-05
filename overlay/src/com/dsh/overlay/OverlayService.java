@@ -1062,6 +1062,9 @@ public class OverlayService extends Service {
         int armDir = 0;                // -1 左=只关浮窗 / +1 右=关浮窗+关后台屏 / 0 未选
         boolean statusTimerStarted = false;
         int statusFails = 0;
+        /* 上次真正发起 /status 的时刻。降频靠它，不能靠 sleep：
+         * tick 每 3 秒新起一个线程，sleep 只会把线程堆起来（2026-12-05 实测）。 */
+        long lastStatusAttemptAt = 0;
         /** 当前是否处于「连不上、正在重连」的显示状态。只用于避免重复刷文案。 */
         boolean reconnecting = false;
         int curW = 0, curH = 0;   // 当前实际尺寸（relayoutAuto 要用）
@@ -2413,6 +2416,10 @@ int dx = (int)(e.getRawX() - downX);
 
         /** 查 /status；服务端说没在跑就关掉自己这个窗口。 */
         boolean pollStatus() {
+            /* 连续 60 次不通之后降频到每 30 秒一次，窗口一直保留。 */
+            long now = System.currentTimeMillis();
+            if (statusFails >= 60 && now - lastStatusAttemptAt < 30000) return true;
+            lastStatusAttemptAt = now;
             try {
                 String st = http("http://127.0.0.1:" + port + "/status");
                 if (st == null) {
@@ -2444,10 +2451,19 @@ int dx = (int)(e.getRawX() - downX);
                      * 换了 displayId 就是换了端口）。这时关窗比留着更有用：
                      * 屏幕干净，用户也知道该重新建屏了。
                      */
-                    if (statusFails >= 60) {
-                        Log.i(TAG, "端口 " + port + " 重试 3 分钟仍不通，判定这块屏已关闭，移除窗口");
-                        ui.post(new Runnable() { public void run() { removeWin(port); } });
-                        return false;
+                    /* **永不自动关窗**（2026-12-05 用户要求：
+                     * 「只要虚拟屏还在，悬浮窗就要在」）。
+                     *
+                     * 原来 60 次（约 3 分钟）不通就移除窗口。问题是窗口自己
+                     * 无法判断屏是否还在：它只有 HTTP 端口，屏和推流一抖动，
+                     * 或 daemon 换进程，它就会把还活着的屏判死并消失。
+                     *
+                     * 现在：窗口一直留着，超过 60 次后降频到每 30 秒试一次
+                     * （省电，也不再刷屏）。真正该不该关，由 JS 侧决定
+                     * （它知道哪些屏还在，可以发 closePort / stop 主动关）。
+                     */
+                    if (statusFails == 60) {
+                        Log.i(TAG, "端口 " + port + " 已连续 " + statusFails + " 次不通，转入慢速重试（窗口保留）");
                     }
                     return true;    // **继续轮询，不关窗**
                 }
@@ -2466,10 +2482,9 @@ int dx = (int)(e.getRawX() - downX);
                 if (st.contains("\"running\":false")) {
                     statusFails++;
                     Log.i(TAG, "端口 " + port + " 报 running:false（第 " + statusFails + " 次），继续等");
-                    if (statusFails >= 60) {
-                        Log.i(TAG, "端口 " + port + " 连续 " + statusFails + " 次报 running:false，关窗");
-                        ui.post(new Runnable() { public void run() { removeWin(port); } });
-                        return false;
+                    /* 同上：running:false 只说明推流停了，不等于屏没了。永不自动关窗。 */
+                    if (statusFails == 60) {
+                        Log.i(TAG, "端口 " + port + " 连续 " + statusFails + " 次报 running:false，转入慢速重试（窗口保留）");
                     }
                     return true;
                 }

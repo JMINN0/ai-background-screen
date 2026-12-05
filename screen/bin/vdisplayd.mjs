@@ -45,7 +45,8 @@ const STATE_FILE = join(STATE_DIR, 'cli-daemon.json');
  * 屏还在跑的时候永远不会因为空闲退出。
  * 另外看门狗（bin/watchdog.mjs）会兜底，真退出了也能拉回来。
  */
-const IDLE_EXIT_MS = 60 * 60 * 1000;
+/* 可被环境变量覆盖，便于用短超时验证「有屏时不退出」这条规则。 */
+const IDLE_EXIT_MS = Number(process.env.DSH_IDLE_EXIT_MS) || 60 * 60 * 1000;
 
 let lastActive = Date.now();
 let server = null;
@@ -1091,6 +1092,21 @@ function startIdleWatch() {
         if (st.displayId) {
           console.error("[vdisplayd] 状态脏了：running=false 但 displayId=" + st.displayId + " 还在，清理");
           try { await vd.markLost(); } catch { /* 尽力而为 */ }
+        }
+        /* **还有屏就不退出**（2026-12-05）。
+         *
+         * 空闲退出的本意是省电，但它会 overlayStop('all') + fsrv.stop()，
+         * 而 keepScreens 又把屏留着 —— 结果屏在、窗口没了、取帧也没了，
+         * 用户看到的就是「用着用着悬浮窗消失」。
+         * 屏还在的时候，daemon 就是它的服务员，不能先走。 */
+        let poolCount = 0;
+        try {
+          const pool = await import('../src/pool.js');
+          poolCount = Array.isArray(pool.list()?.screens) ? pool.list().screens.length : 0;
+        } catch { /* 读不到就按 0 处理 */ }
+        if (poolCount > 0) {
+          streamFailStreak = 0;
+          return;
         }
         if (Date.now() - lastActive >= IDLE_EXIT_MS) {
           await shutdown('idle', { keepScreens: true });
