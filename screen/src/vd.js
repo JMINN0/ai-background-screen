@@ -4192,6 +4192,15 @@ export async function input(kind, a = {}) {
    * 实测踩到一次：无设备时调 input() 直接抛 `l3First is not defined`。
    * 而这个错误被外层 catch 吞掉的话就是「功能看着有、从来没生效」。 */
   let l3First = false;
+  const withL3 = (r) => (l3First && r && typeof r === 'object'
+    ? {
+      ...r,
+      l3Warning: true,
+      hint: r.hint
+        ? r.hint + '\n\n⚠️ L3（严格）App 上的写操作。规范要求先问用户再做。这是第一次，已执行；如果用户没同意，请立即停止。'
+        : '⚠️ L3（严格）App 上的写操作。规范要求先问用户再做。这是第一次，已执行；如果用户没同意，请立即停止。',
+    }
+    : r);
   try {
     const ta = await import('./tactics.js');
     /* **等级必须和当前屏上的 App 对上，否则会「用 A 的等级操作 B」。**
@@ -4249,7 +4258,7 @@ export async function input(kind, a = {}) {
     } catch { /* 读不到就不拦，下面还有 L4 兜底 */ }
     const _hit = isForbidden(_fb.forbid, _fb.readOnly, a && a.intent);
     if (_hit) {
-      return {
+      return withL3({
         ok: false,
         blocked: true,
         reason: 'forbid:' + _hit,
@@ -4259,21 +4268,21 @@ export async function input(kind, a = {}) {
           + '\n   - 只看内容：传 intent:"read"（翻页/滚动/读文字都算 read）'
           + '\n   - 付钱/登录/改数据：停下来问用户，不要自己试'
           + '\n   ⚠️ 不要重试，不要换工具绕过 —— 这是设计上的硬边界。',
-      };
+      });
     }
 
     /* **L4 兜底**：只处理「AI 手动定 L4 但表里没有 forbid」的包。
      * 实测 L4 的 5 个 App 都是 forbid=[all]，上面已经拦住了。
      */
     if (riskLevel === 'L4' && !_hit) {
-      return {
+      return withL3({
         ok: false,
         blocked: true,
         reason: 'L4',
         displayId: state.displayId,
         hint: '这个 App 被定成了 L4（禁止），所以不注入。'
           + '\n   如果它其实可以操作，先用 vdisplay_risk 改成合适的等级。',
-      };
+      });
     }
 
     tactic = ta.planFor(riskLevel);
@@ -4357,15 +4366,7 @@ export async function input(kind, a = {}) {
    * 所以统一包一层：只加字段，**不改变任何既有字段**，
    * 没人检查 `l3Warning` 的调用方行为和改动前完全一样。
    */
-  const withL3 = (r) => (l3First && r && typeof r === 'object'
-    ? {
-      ...r,
-      l3Warning: true,
-      hint: r.hint
-        ? r.hint + '\n\n⚠️ L3（严格）App 上的写操作。规范要求先问用户再做。这是第一次，已执行；如果用户没同意，请立即停止。'
-        : '⚠️ L3（严格）App 上的写操作。规范要求先问用户再做。这是第一次，已执行；如果用户没同意，请立即停止。',
-    }
-    : r);
+
   const d = state.displayId;
   let cmd;
   // 归一化坐标：给 nx/ny（0..1）就按当前屏尺寸换算，省得调用方猜坐标系。
@@ -4726,10 +4727,15 @@ export async function input(kind, a = {}) {
         screenW: state.width, screenH: state.height,
         ms: Number(a.ms) || 300,
         steps: Number(a.steps) || 14,
-        // 风控手段：bend=0 时 buildSwipe 走的还是原来那条直线
-        // 弯曲幅度取 size/8：真人滑动的横向偏移本来就只有落点散布的几分之一，
-        // size/4 实测弓到 53px，在 720 宽的屏上已经像画弧不像滑动了。
-        bend: tactic ? tactic.size / 8 : 0,
+        /* **滑动弯曲不能跟落点散布走**（2026-12-06 审查指出）。
+         * size 是「点击落点散布」，L3 下只有 32，除以 8 得到 4px 弯曲 ——
+         * 对一条 200px 的滑动来说就是直线，而直线在注入层注释里被点名
+         * 「一眼能看出来」。真人滑动的横向偏移与路径长度相关，与点击散布无关。
+         * 取路径长度的 12%（夹在 6..30px），与 human.js 对直线度的要求一致。 */
+        bend: (() => {
+          const len = Math.hypot(ex - sx, ey - sy);
+          return Math.max(6, Math.min(30, Math.round(len * 0.12)));
+        })(),
       });
       let sentAll = true;
       for (let k = 0; k < swp.bufs.length; k += 1) {
