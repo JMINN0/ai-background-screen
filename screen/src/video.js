@@ -368,6 +368,11 @@ export async function burstJpeg(st, o = {}) {
     const sw = Number(isRawH265 ? o.width : st.width) || 720;
     const sh = Number(isRawH265 ? o.height : st.height) || 1592;
     const cellH = Math.max(60, Math.round(cellW * sh / sw));
+    /* **画面下方留一条信息区**（2026-12-06 用户要求）：
+     * 时间、阶段这些标注原来压在 App 画面上，挡住了内容。
+     * 现在每格多出一条 stripH，标注写在里面，画面本身保持完整。 */
+    const stripH = Math.max(16, Math.round(cellH * 0.055));
+    const frameH = cellH + stripH;
 
     const { spawn, execFile } = await import('node:child_process');
     const { writeFileSync, unlinkSync } = await import('node:fs');
@@ -535,7 +540,7 @@ export async function burstJpeg(st, o = {}) {
        * 现在用绝对值和符号分开：点击前显示「3050ms 前」，点击后显示「+550ms」。
        */
       + `:text='%{eif\\:abs(n-${M})*1000/${fpsNow}\\:d}ms'`
-      + `:x=${thin * 2}:y=${thin * 2}:fontsize=${Math.max(12, fs - 5)}:fontcolor=0x00FFB0`
+      + `:x=${thin * 2}:y=${cellH + Math.round(stripH * 0.15)}:fontsize=${Math.max(12, fs - 5)}:fontcolor=0x00FFB0`
       + `:borderw=${Math.max(1, thin)}:bordercolor=black`
       + `:box=1:boxcolor=black@0.88:boxborderw=${thin * 3}`);
 
@@ -562,7 +567,7 @@ export async function burstJpeg(st, o = {}) {
     for (const [txt, cond, color] of stages) {
       filters.push(
         `drawtext=fontfile=${FONT}:text='${txt}':enable='${cond}'`
-        + `:x=w-tw-${thin * 3}:y=${thin * 3}:fontsize=${fs}:fontcolor=${color}`
+        + `:x=w-tw-${thin * 3}:y=${cellH + Math.round(stripH * 0.15)}:fontsize=${fs}:fontcolor=${color}`
         + `:box=1:boxcolor=black@0.65:boxborderw=${thin * 2}`);
     }
 
@@ -797,8 +802,13 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
     console.error('[burst-PICK] total=' + total + ' anchor=' + anchor
       + ' before=' + before + ' after=' + after
       + ' picks=' + picks.join(','));
-    /* select 表达式：所有帧号都写进 eq()，命中就留 */
-    const selExpr = picks.map((k) => `eq(n\\,${k})`).join('+');
+    /* **去重后再给 select**（2026-12-06 审查指出）。
+     * 静止画面时可用帧数少于格子数，picks 必然大量重复，
+     * 而 `select` 对重复帧号不会多出一帧 —— 剩下的格子停在 tile 的默认黑底，
+     * 白烧图片 token。去重后配合 tpad 克隆补齐，9 格都是真实画面。 */
+    const uniqPicks = [...new Set(picks)];
+    const selExpr = uniqPicks.map((k) => `eq(n\\,${k})`).join('+');
+    const needClone = uniqPicks.length < picks.length;
 
     /* 最终链：标注 → 抽帧 → 缩放 → 拼接 */
     /* **顺序必须是：缩放 → 标注 → 抽帧 → 拼接**（2026-12-01 修）。
@@ -813,9 +823,11 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
      *   3. select 抽帧 —— 必须在标注之后（select 会重置帧号 n）
      *   4. tile 拼接
      */
-    const vf = `scale=${cellW}:${cellH},`
+    const vf = `scale=${cellW}:${cellH},pad=${cellW}:${frameH}:0:0:black,`
       + filters.join(',')
       + `,select='${selExpr}'`
+      /* 帧不够时把最后一帧克隆补满，而不是留黑格 */
+      + (needClone ? `,tpad=stop_mode=clone:stop_duration=${rows}:1` : '')
       + `,tile=${cols}x${rows}`;
     const vfPath = join(tmpdir(), `vd-burst-${Date.now()}.vf`);
 
@@ -902,12 +914,15 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
       cols, rows, cells: n,
       cellW, cellH,
       canvasW: cellW * cols,
-      canvasH: cellH * rows,
+      canvasH: frameH * rows,
       /* **H.265 裸流没有 packets 数组**（2026-12-02 修，就是这里崩的）。
        * 用估算值：按 fps 和取流时长反推。 */
       frames: isRawH265 ? Math.round((o.width ? (o.srcMs || 4000) : 4000) / 1000 * fpsNow) : st.packets.length,
       fps: fpsNow,
       spanMs: isRawH265 ? (o.srcMs || 4000) : Math.round((st.packets.length / fpsNow) * 1000),
+      /* 真实不同的帧数：远小于格子数说明画面几乎是静止的，
+       * 模型据此知道「这 9 格其实只有 N 个不同画面」，不必逐格细看。 */
+      uniqueFrames: uniqPicks.length,
     };
   }
 

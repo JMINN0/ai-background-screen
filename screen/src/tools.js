@@ -15,7 +15,7 @@ export async function modes() {
       '| shell | adb_shell 那套 | 装包、看日志、查状态、改设置 | 零打扰，最快 |',
       '| browser | web_* 那套（CDP） | 网页交互、填表、读页面 | 需要浏览器在跑 |',
       '| vdisplay | vdisplay_* | 需要"看界面再点"的 App | 多占约 0.28 核 |',
-      '| watch | vdisplay_shot | 用户想看你操作时的证据 | 一次截图 |',
+      '| watch | vdisplay_burst | 用户想看你操作时的证据 | 9 格连拍 |',
       '',
       '选择顺序：能用 shell 就别开屏；能读文本就别截图；必须操作 App 界面时才用 vdisplay。',
     ].join('\n'),
@@ -361,7 +361,7 @@ async function _start(args) {
          * 只要它用工具，就不会错。所以这句必须出现在建屏成功的输出里，
          * 因为这是每个 agent 都会读到的第一段话。
          */
-        parts.push('操作这块屏请用 vdisplay_input / vdisplay_shot / vdisplay_text；'
+        parts.push('操作这块屏请用 vdisplay_input；看画面优先 vdisplay_burst，不可用时才 vdisplay_shot；找文字用 vdisplay_text；'
           + '**不要用 `adb shell input -d` 自己敲** —— 它按设备像素，'
           + '和截图宽度不是一个体系，坐标会偏（猜错倍率就整块点歪）。');
       } else {

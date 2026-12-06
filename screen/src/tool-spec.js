@@ -291,7 +291,7 @@ export function shotSpec() {
   return {
     name: 'vdisplay_shot',
     description: [
-      '**看虚拟屏 —— 这是默认的观察方式，优先用它。**',
+      '**看虚拟屏的静态画面用这个；要看「点之前→点之后」的变化，优先 vdisplay_burst。**',
       '',
       '为什么优先：实测同一块屏，截图 1.3 秒、OCR 4.3 秒（慢 3 倍），',
       '而 OCR 只读到 15/20 个按键，认不出 ÷ × − . = 这些符号，',
@@ -1045,6 +1045,8 @@ export function burstSpec() {
       '和 `vdisplay_shot` 的区别：',
       '· `vdisplay_shot` = 一张静态图，只有「现在」',
       '· `vdisplay_burst` = 9 帧，能看「操作前 → 操作瞬间 → 操作后」的过程',
+      '',
+      '**观察顺序：vdisplay_burst → 不可用时才 vdisplay_shot。**',
       '',
       '**你点了却不知道点对没点对时，用这个最省事**：',
       '一张图里能看到页面怎么变的，比来回截好几次图快。',
