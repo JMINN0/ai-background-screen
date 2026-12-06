@@ -1197,7 +1197,40 @@ export async function ui(args = {}) {
   return { text: head + r.text };
 }
 
+/* 同一位置的点击记录：key = displayId|nx|ny → 最近的时间戳。
+ * 为什么需要：点偏之后模型会「换坐标重试」，而插件原来对重试毫无约束，
+ * 文案还在鼓励「点错了就重试」—— 对风控 App 这才是真正加风险的动作。
+ * 放模块作用域，不能放函数里（这个项目踩过 3 次）。 */
+const _tapGuard = new Map();
+const TAP_GUARD_MS = 10 * 1000;
+const TAP_GUARD_MAX = 2;
+
 export async function input(args) {
+  /* **同一位置 10 秒内最多点 2 次。** 超过就拦住并提示换定位方式。 */
+  try {
+    if (String(args?.kind || 'tap') === 'tap') {
+      const nx = Number(args?.nx), ny = Number(args?.ny);
+      if (Number.isFinite(nx) && Number.isFinite(ny)) {
+        const disp = vd.getActive()?.displayId ?? 0;
+        const key = `${disp}|${nx.toFixed(2)}|${ny.toFixed(2)}`;
+        const now = Date.now();
+        const arr = (_tapGuard.get(key) || []).filter((t) => now - t < TAP_GUARD_MS);
+        if (arr.length >= TAP_GUARD_MAX) {
+          return {
+            ok: false,
+            blocked: true,
+            reason: 'same-spot',
+            text: `⚠️ 10 秒内已在同一位置（nx=${nx.toFixed(2)} ny=${ny.toFixed(2)}）点了 ${arr.length} 次，已拦住。\n`
+              + '重复点同一坐标不会让结果变好，只会加重风控。请先截图确认为什么没生效，'
+              + '或者换定位方式（vdisplay_tap_id / 模板匹配 / 重新量坐标）。',
+          };
+        }
+        arr.push(now);
+        _tapGuard.set(key, arr);
+      }
+    }
+  } catch { /* 护栏失败不能挡住正常操作 */ }
+
   // **告诉推流「在操作」**：胶囊显示「AI 点按」，用户才知道 AI 在干活
   try { stream.setState('acting'); stream.touch(); } catch { /* 推流没开就算了 */ }
   /* **自动边缘光效：AI 在操作 → 青色环绕。**
