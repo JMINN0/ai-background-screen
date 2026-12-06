@@ -142,12 +142,12 @@ let opHolder = { clientId: null, since: 0, lastAt: 0 };
 /** 纯读操作：不改变屏上任何东西，**不参与**操作权竞争。
  *  为什么必须放行：第二个会话要能截图看到现场，才判断得出该不该等。 */
 const READ_ONLY_ACTIONS = new Set([
-  'status', 'shot', 'mainShot', 'burst', 'poolList', 'leasesList',
+  'status', 'shot', 'mainShot', 'poolList', 'leasesList',
   'checkApp', 'poolInfo', 'apps', 'focusedApp', 'mainFocus', 'setInterval',
 ]);
 const READ_ONLY_TOOLS = new Set([
   'vdisplay_shot', 'vdisplay_text', 'vdisplay_status', 'vdisplay_window',
-  'vdisplay_apps', 'vdisplay_burst', 'vdisplay_leases', 'vdisplay_pool',
+  'vdisplay_apps', 'vdisplay_leases', 'vdisplay_pool',
 ]);
 
 function isReadOnlyAction(action, args) {
@@ -752,18 +752,18 @@ const ACTIONS = {
   /** **抓「点击前后」的帧序列拼成一张图**（2026-12-01 加）。 */
   /** **抓「点击前后」的帧序列拼成一张带标注的图**（2026-12-01 加）。 */
   async burst(args) {
-    const vdMod = await import('../src/vd.js');
-    const videoMod = await import('../src/video.js');
-    const st = vdMod.videoReader();
-    if (!st) return { ok: false, hint: '视频流没接上 —— 先调 vdisplay_live({action:"start"})' };
-    return videoMod.burstJpeg(st, {
-      cols: Number(args?.cols) || 3,
-      rows: Number(args?.rows) || 3,
-      cellWidth: Number(args?.cellWidth) || 138,
-      /* 动作信息：让图上能标出「点了哪儿、做了什么」 */
-      action: args?.action || null,
-      atFrame: args?.atFrame === undefined ? 0 : Number(args.atFrame),
-    });
+    /* **委托给 burstCapture**（2026-12-06 审查后改）。
+     *
+     * 原来这里自己拼一套低层调用：不传宽高（硬编码 720x1592）、不传锚点时刻、
+     * 不等点击后的帧，真机实测直接失败「ffmpeg 没有输出」。
+     * 同一条逻辑写两遍迟早漂移，而 burstCapture 是已经被真机验证过的那份。
+     */
+    const Tmod = await import('../src/tools.js');
+    const a = { ...(args || {}) };
+    delete a.__clientId;
+    /* 老接口默认 138（220 token），burstCapture 默认 198，保持对外行为不变 */
+    if (a.cellWidth == null && a.width == null) a.cellWidth = 138;
+    return Tmod.burstCapture(a);
   },
 
 
@@ -884,7 +884,7 @@ async function handle(req, res) {
    *
    * 只读命令（status/focusedApp/mainFocus）不加锁，保持并发。
    */
-  const MUTATING = new Set(['start', 'stop', 'launch', 'input', 'shot', 'mainShot', 'text',
+  const MUTATING = new Set(['start', 'stop', 'launch', 'input', 'shot', 'mainShot', 'text', 'burst',
   // 池操作会切换全局活动上下文，必须串行，否则两个请求会互相切走
   'poolCreate', 'poolUse', 'poolDestroy',
   // 租约也改全局状态（可能撤销别人的），必须串行
