@@ -2916,7 +2916,16 @@ export async function findText(args) {
     const hint = near.length
       ? '相近的有：' + near.map((x) => `「${x.l.text}」`).join('、')
       : '屏幕上没找到相近文字';
-    return { text: `没找到「${need}」。${hint}`, found: 0 };
+    /* **失败也要给出路**（2026-12-06）：符号（× ÷ = −）是图形，OCR 经常完全认不出。
+     * 把刚截的图带上，模型可以看图自己算 nx/ny，再用 vdisplay_input 点，
+     * 不必在这一步卡死。 */
+    return {
+      text: `没找到「${need}」。${hint}\n`
+        + `可以改用坐标：看图 ${shot.path} ，按图里位置算 nx/ny（nx=图内x/图宽，ny=图内y/图高），`
+        + '再调 vdisplay_input {kind:"tap", nx, ny}。',
+      found: 0,
+      shotPath: shot.path,
+    };
   }
 
   /* 同 text()：按交付图尺寸归一化（2026-12-04 审查） */
