@@ -4793,6 +4793,9 @@ export async function burstCapture(args) {
       canvasH: r.canvasH,
       spanMs: ms,
       fps: Math.round(r.fps),
+      /* 真实不同的帧数：远小于格子数说明画面几乎是静止的，
+       * 模型据此不必逐格细看（2026-12-06）。 */
+      uniqueFrames: r.uniqueFrames,
     };
   } catch (e) {
     return { text: '抓帧出错：' + String(e?.message || e).slice(0, 150), ok: false };
