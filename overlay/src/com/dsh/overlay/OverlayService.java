@@ -1032,6 +1032,36 @@ public class OverlayService extends Service {
     // 单个窗口
     // ═══════════════════════════════════════════════════════════════
 
+    /* ── 只在 AI 操作期间保持亮屏 ──
+     *
+     * 普通 App 也能给窗口加 FLAG_KEEP_SCREEN_ON（视频播放就是这么不熄屏的），
+     * 不需要任何特殊权限。但不能「窗口存在就亮屏」：窗口在端口不通时会无限期
+     * 保留（pollStatus 永不自动关窗），那样手机几乎永不熄灭。
+     * 插件每次操作前 touch 信号文件，这里按文件 mtime 判断新鲜度，
+     * 过期即清 flag；插件崩溃也不会一直亮着。
+     */
+    static final String KEEPAWAKE_FILE = "/data/local/tmp/dshframe/keepawake";
+    static final long KEEPAWAKE_TTL_MS = 120_000;
+    private boolean keepAwakeApplied = false;
+
+    /** 按信号文件的新鲜度，给所有窗口加/去 FLAG_KEEP_SCREEN_ON。 */
+    private void applyKeepAwakeIfNeeded() {
+        boolean want = false;
+        try {
+            java.io.File f = new java.io.File(KEEPAWAKE_FILE);
+            long mtime = f.lastModified();
+            want = mtime > 0 && System.currentTimeMillis() - mtime < KEEPAWAKE_TTL_MS;
+        } catch (Throwable t) { want = false; }
+        if (want == keepAwakeApplied) return;
+        keepAwakeApplied = want;
+        for (Win w : wins.values()) {
+            if (w == null || w.lp == null || w.root == null) continue;
+            if (want) w.lp.flags |= android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+            else w.lp.flags &= ~android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+            try { wm.updateViewLayout(w.root, w.lp); } catch (Throwable t) { }
+        }
+    }
+
     private class Win {
         final int port;
         /** 这块窗口对应的虚拟屏 id；0 = 未知（旧版 JS 不发）。 */
@@ -1978,6 +2008,7 @@ int dx = (int)(e.getRawX() - downX);
                     } catch (Throwable t) { /* 重加失败就等下一轮 */ }
 
                     refreshLabel();
+                    try { applyKeepAwakeIfNeeded(); } catch (Throwable t) { /* 不影响窗口 */ }
                     /* **主动比对屏幕尺寸 —— 这是转屏检测的主路径。**
                      *
                      * onConfigurationChanged 在进程被判不可见时不一定送达，

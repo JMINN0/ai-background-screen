@@ -1206,6 +1206,8 @@ const TAP_GUARD_MS = 10 * 1000;
 const TAP_GUARD_MAX = 2;
 
 export async function input(args) {
+  /* 操作期间保持亮屏（悬浮窗读信号文件），避免 10 分钟锁屏打断。 */
+  try { vd.touchKeepAwake(); } catch { /* ignore */ }
   /* **同一位置 10 秒内最多点 2 次。** 超过就拦住并提示换定位方式。 */
   try {
     if (String(args?.kind || 'tap') === 'tap') {
@@ -1967,7 +1969,17 @@ async function ensureOverlayInstalled(run, target) {
       if (existsSync(p)) { apk = p; break; }
     }
   } catch { /* ignore */ }
-  if (!apk) return { ok: false, why: '找不到内置 APK（assets/overlay/ai-overlay.apk）' };
+  if (!apk) {
+    /* 带上实际找过的路径：只说「找不到」时无法判断是路径错还是文件真没了。 */
+    let tried = '';
+    try {
+      const { fileURLToPath } = await import('node:url');
+      const { dirname, join } = await import('node:path');
+      const here = dirname(fileURLToPath(import.meta.url));
+      tried = '（找过 ' + here + '/../assets/overlay/ai-overlay.apk）';
+    } catch { /* ignore */ }
+    return { ok: false, why: '找不到内置 APK（assets/overlay/ai-overlay.apk）' + tried };
+  }
 
   // **直接用本地路径装，不要 push 后再装。**
   // 实测：`adb install <设备路径>` 会走 Incremental Install，报

@@ -122,6 +122,23 @@ export async function watchFrames(ms = 2000, intervalMs = 40) {
   };
 }
 
+/* 节流：20 秒内只 touch 一次，避免每次点击都多一次 adb 往返。 */
+let _lastKeepAwakeAt = 0;
+
+/**
+ * 告诉悬浮窗「AI 还在操作」，让它给自己的窗口挂 FLAG_KEEP_SCREEN_ON。
+ *
+ * 原理和视频播放不熄屏一样：窗口持有 keep-screen-on 时系统不因超时熄屏，
+ * 不需要任何特殊权限，也不改用户的系统设置。
+ * 悬浮窗读的是文件 mtime，所以这里只要 touch 一下，不涉及时钟对齐。
+ */
+export function touchKeepAwake() {
+  const now = Date.now();
+  if (now - _lastKeepAwakeAt < 20000) return;
+  _lastKeepAwakeAt = now;
+  try { adb(['shell', 'touch /data/local/tmp/dshframe/keepawake'], 5000).catch(() => {}); } catch { /* ignore */ }
+}
+
 export async function adb(args, timeout = 30000) {
   try {
     // 目标地址每次现取：adb 插件会把 adbd 迁到别的端口并写在 state.json 里。
