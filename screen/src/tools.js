@@ -859,7 +859,10 @@ export async function selfCheck(args = {}) {
      * （title、mAttrs、mFrame 等多处引用），按字符串计数会把 1 个窗口数成 5 个。
      * 证据数字错了比没有证据更糟 —— 它看起来精确，实际是假的。
      */
-    const winMatches = txt.match(/Window\{[a-f0-9]+ u0 dsh-overlay:\d+\}/g) || [];
+    /* 标题格式：`dsh-overlay:<port>` 或 `dsh-overlay:<port>@<displayId>`（2026-12-06 起带屏号）。
+     * 不容纳 @ 后缀时窗口数恒为 0：自检会给出「0 个窗口却可见」的矛盾证据，
+     * vdisplay_window 会误报 no-window。 */
+    const winMatches = txt.match(/Window\{[a-f0-9]+ u0 dsh-overlay:\d+(?:@\d+)?\}/g) || [];
     const mine = winMatches.length;
     const legacy = !/dsh-overlay:/.test(txt);
     winCount = legacy ? (txt.match(/Window\{/g) || []).length : mine;
@@ -887,6 +890,11 @@ export async function selfCheck(args = {}) {
       break;
     }
     if (!winEvidence) winEvidence = '窗口数=' + winCount + '，但没解析到可见的窗口位置';
+    /* 窗口数为 0 时不允许判可见：mAttrs 可能来自上下文里的别的窗口。 */
+    if (winCount === 0) {
+      winVisible = false;
+      winEvidence = '没找到 dsh-overlay 窗口（' + (winEvidence || '无证据') + '）';
+    }
   } catch { winEvidence = '查询失败'; }
   push('悬浮窗可见', winVisible, winEvidence);
 
@@ -2002,7 +2010,10 @@ export async function verifyOverlayVisible(port) {
       "dumpsys window windows 2>/dev/null | grep -A4 'dsh-overlay:" + p2 + "'"],
       { timeout: 8000 }).catch(() => ({ stdout: '' }));
     const txt = String(r.stdout || '');
-    const winMatches = txt.match(/Window\{[a-f0-9]+ u0 dsh-overlay:\d+\}/g) || [];
+    /* 标题格式：`dsh-overlay:<port>` 或 `dsh-overlay:<port>@<displayId>`（2026-12-06 起带屏号）。
+     * 不容纳 @ 后缀时窗口数恒为 0：自检会给出「0 个窗口却可见」的矛盾证据，
+     * vdisplay_window 会误报 no-window。 */
+    const winMatches = txt.match(/Window\{[a-f0-9]+ u0 dsh-overlay:\d+(?:@\d+)?\}/g) || [];
     if (!winMatches.length) {
       return {
         ok: false, state: 'no-window',
