@@ -94,7 +94,22 @@ export function wantsOverlay(displayId) {
 export async function deleteMode(displayId) {
   const id = Number(displayId);
   if (!id) return { ok: false };
+  /* 和 setMode 走同一把目录锁：不加锁的读-改-写会和并发的 setMode 互相覆盖
+   *（2026-12-06 审查指出）。 */
+  let locked = false;
   try {
+    mkdirSync(dirname(FILE), { recursive: true });
+    const deadline = Date.now() + 3000;
+    while (true) {
+      try { mkdirSync(LOCK); locked = true; break; } catch (e) {
+        if (e?.code !== 'EEXIST') throw e;
+        try {
+          if (Date.now() - statSync(LOCK).mtimeMs > 10000) { rmdirSync(LOCK); continue; }
+        } catch { /* 刚被删 */ }
+        if (Date.now() > deadline) return { ok: false, hint: '锁被占用' };
+        await new Promise((r) => setTimeout(r, 25));
+      }
+    }
     const doc = readDoc();
     if (doc.screens[String(id)]) {
       delete doc.screens[String(id)];
@@ -104,4 +119,5 @@ export async function deleteMode(displayId) {
     }
     return { ok: true };
   } catch { return { ok: false }; }
+  finally { if (locked) { try { rmdirSync(LOCK); } catch { /* ignore */ } } }
 }

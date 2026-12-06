@@ -20,6 +20,7 @@ import { createServer } from 'node:http';
 import { readFile, writeFile, mkdir, unlink, rename } from 'node:fs/promises';
 import { openSync, writeSync, closeSync, readFileSync, unlinkSync } from 'node:fs';
 import { diag } from '../src/diaglog.mjs';
+import { planWindowReconcile } from '../src/window-plan.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -1089,6 +1090,9 @@ function startIdleWatch() {
    * 也就是说「改了没效果」，而且没有任何日志 —— 因为异常被空 catch 吃了。
    */
   let streamFailStreak = 0;   // 推流连续几次没在听
+  /* 窗口对账的连续计数：port → 连续几轮看到「屏不在了」。
+   * 必须连续两轮才关，dumpsys 偶尔短暂缺一块屏。 */
+  let windowStreak = new Map();
   let tickNo = 0;
   /** **tick 防重入。**
    * 一次重建要 60 秒，而 setInterval 每 10 秒触发 —— 期间会叠加 5-6 个 tick，
@@ -1105,6 +1109,28 @@ function startIdleWatch() {
     try {
       const st = await vd.status().catch(() => null);
       if (!st) return;
+
+      /* ④ 窗口对账：只关「屏真的没了」的窗口，绝不自动开窗。
+       * 判据与连续两轮的规则见 src/window-plan.js 的注释。 */
+      if (!opBusy) {
+        try {
+          const Tmod = await import('../src/tools.js');
+          const all = Array.isArray(st.allDisplays) ? st.allDisplays : null;
+          const wins = await Tmod.listOverlayPortsWithDisplay();
+          const plan = planWindowReconcile({
+            ownedDisplayIds: all,
+            windows: wins,
+            prevStreak: windowStreak,
+            roundStartedAt: Date.now() - 1000,
+          });
+          windowStreak = plan.closePending;
+          for (const wp of plan.closeNow) {
+            diag('overlay', 'reconcile-close', { port: wp });
+            await Tmod.overlayStop(wp, 'reconcile').catch(() => {});
+            windowStreak.delete(wp);
+          }
+        } catch { /* 对账失败不影响守护进程 */ }
+      }
 
       // ① 空闲退出：屏没在跑且确实没人用的时间够长
       if (!st.running) {
