@@ -1910,12 +1910,26 @@ async function findOverlayApk() {
     const { existsSync } = await import('node:fs');
     const { fileURLToPath } = await import('node:url');
     const { dirname, join: j } = await import('node:path');
+    const { homedir } = await import('node:os');
     const here = dirname(fileURLToPath(import.meta.url));
-    for (const rel of ['../assets/overlay/ai-overlay.apk', './assets/overlay/ai-overlay.apk']) {
-      const p = j(here, rel);
-      if (existsSync(p)) return p;
+    /* 多给几个候选：插件可能从 workspace 加载，也可能从 profile 的
+     * node_modules 加载，两种路径下 assets 的位置不同（2026-12-06）。 */
+    const roots = [
+      here,
+      j(here, '..'),
+      j(process.env.DSH_HOME || j(homedir(), '.dsh'), 'profiles', 'web', 'node_modules', 'dsh-go-plugin-screen', 'src'),
+    ];
+    for (const root of roots) {
+      for (const rel of ['../assets/overlay/ai-overlay.apk', './assets/overlay/ai-overlay.apk']) {
+        const p = j(root, rel);
+        if (existsSync(p)) return p;
+      }
     }
-  } catch { /* ignore */ }
+    /* 找不到要把找过的路径说出来，不能静默返回 null。 */
+    console.error('[overlay] 找不到内置 APK，找过：' + roots.map((r) => j(r, '../assets/overlay/ai-overlay.apk')).join(' | '));
+  } catch (e) {
+    console.error('[overlay] 查找内置 APK 时异常：' + String(e?.message || e).slice(0, 120));
+  }
   return null;
 }
 
