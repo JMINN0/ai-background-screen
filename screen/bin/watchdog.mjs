@@ -39,6 +39,7 @@
 
 import { spawn, execFile } from 'node:child_process';
 import { readFileSync, existsSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
+import { diag } from '../src/diaglog.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
@@ -330,6 +331,7 @@ async function tick() {
       const _cool = lastRepairOk ? HOST_REPAIR_COOLDOWN_MS : _backoff;
       if (Date.now() - lastHostRepairAt < _cool) { log('刚修过，等冷却'); return; }
       lastHostRepairAt = Date.now();
+      diag('watchdog', 'repair-request', { screenId: st.recoveryKey || null });
       lastRepairOk = await repairHost({ force: true, screenId: st.recoveryKey });
       if (lastRepairOk) { hostFailStreak = 0; repairFailCount = 0; log('重建完成'); }
       else repairFailCount += 1;

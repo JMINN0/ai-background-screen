@@ -112,7 +112,7 @@ export async function apply(ctx) {
           console.error("[dsh-screen] 收到停止请求 port=" + reqPort
             + " displayId=" + (targetDisp ?? "?"));
           if (targetDisp) {
-            try { await T.overlayStop(reqPort); } catch { /* 窗口可能已经没了 */ }
+            try { await T.overlayStop(reqPort, 'plugin-stop-request'); } catch { /* 窗口可能已经没了 */ }
             try {
               const f = await import("./framesrv.js");
               await f.stop(targetDisp);

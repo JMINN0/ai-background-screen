@@ -238,6 +238,7 @@ function sanity(w, h) {
  * @returns {Promise<{ok:boolean, port?:number, reused?:boolean, why?:string, fps?:number}>}
  */
 export async function start({ displayId, width, height, port, mirror } = {}) {
+  diag('framesrv', 'start', { displayId: Number(displayId) || 0, port: Number(port) || 0 });
   if (!displayId) return { ok: false, why: '缺 displayId' };
 
   // 已经在跑这块屏 → 复用（探活确认）

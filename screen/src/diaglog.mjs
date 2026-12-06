@@ -34,7 +34,12 @@ export const CATEGORIES = [
   'error',     // 明确的失败
 ];
 
+/* 硬上限：单文件 1MB，最多留两份（当前 + 1 份轮转）= 2MB 封顶。
+ * 为什么这么小：曾经有过一个日志忘了关，半个多月涨到 200GB 的事故。
+ * 所有屏共用这一份日志（按类别区分），不按屏分文件，否则开 10 块屏就是 10 倍。 */
 const MAX_BYTES = 1024 * 1024;
+/* 单条附带数据的上限：日志是给 AI 读线索的，不是存全文的。 */
+const MAX_DATA_CHARS = 300;
 
 export function diagDir() {
   return join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen');
@@ -66,7 +71,15 @@ export function diag(cat, msg, data) {
       }
     } catch { /* 轮转失败就不轮转，继续写 */ }
     const entry = { t: Date.now(), pid: process.pid, cat, msg };
-    if (data && typeof data === 'object') entry.d = data;
+    if (data && typeof data === 'object') {
+      /* 截断：防止一次把整段 dumpsys / 大对象写进去撑爆上限。 */
+      let d = data;
+      try {
+        const str = JSON.stringify(data);
+        if (str && str.length > MAX_DATA_CHARS) d = { truncated: str.slice(0, MAX_DATA_CHARS) };
+      } catch { d = { note: 'unserializable' }; }
+      entry.d = d;
+    }
     appendFileSync(file, JSON.stringify(entry) + '\n');
   } catch { /* 诊断日志永不抛 */ }
 }

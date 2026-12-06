@@ -354,7 +354,7 @@ const ACTIONS = {
       // 只关这块屏的窗口，不要全关 —— 用户可能同时开着别的屏
       const disp = vd.getActive?.()?.displayId;
       const stopPort = disp != null ? (T.screenPorts?.get?.(Number(disp)) || 0) : 0;
-      try { await T.overlayStop(stopPort || undefined); } catch { /* 窗口可能本来就不在 */ }
+      try { await T.overlayStop(stopPort || undefined, 'daemon-stop'); } catch { /* 窗口可能本来就不在 */ }
       const fsrv = await import('../src/framesrv.js');
       /* **必须传 displayId，否则是全停。**
        * 2026-11-22 对抗审查抓到：`fsrv.stop()` 不传参 = 停掉所有 framesrv
@@ -993,7 +993,7 @@ async function shutdown(reason, { keepScreens = false } = {}) {
   try {
     const T = await import('../src/tools.js');
     if (!keepScreens) {
-      await T.overlayStop('all');
+      await T.overlayStop('all', 'daemon-shutdown');
     } else {
       /* **保留屏退出时不要关窗口**（2026-12-06）。
        * 屏还在，窗口就该在；关掉窗口才是用户看到的「用着就消失」。
@@ -1008,7 +1008,7 @@ async function shutdown(reason, { keepScreens = false } = {}) {
             dead = !r.ok;
           } catch { dead = true; }
         }
-        if (dead) await T.overlayStop(wp).catch?.(() => {});
+        if (dead) await T.overlayStop(wp, 'daemon-shutdown-dead').catch?.(() => {});
         else keptWindows += 1;
       }
       if (keptWindows) console.error(`[vdisplayd] 保留 ${keptWindows} 个窗口（屏还在）`);
@@ -1199,7 +1199,7 @@ function startIdleWatch() {
           } catch { /* ignore */ }
           console.error('[vdisplayd] 收到停止请求 port=' + reqPort + ' displayId=' + (targetDisp ?? '?'));
           if (targetDisp) {
-            try { await T.overlayStop(reqPort); } catch { /* 窗口可能已经没了 */ }
+            try { await T.overlayStop(reqPort, 'daemon-stop-request'); } catch { /* 窗口可能已经没了 */ }
             try { const f = await import('../src/framesrv.js'); await f.stop(targetDisp); } catch { /* ignore */ }
             try {
               const fsMod = await import('../src/framesrv.js');

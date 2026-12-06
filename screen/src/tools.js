@@ -454,7 +454,7 @@ export async function autoRepair(checks, ctx = {}) {
           const oldId = ctx.displayId;
           const oldPort = oldId != null ? (screenPorts.get(Number(oldId)) || 0) : 0;
           if (oldPort) {
-            await overlayStop(oldPort).catch(() => {});
+            await overlayStop(oldPort, 'autoRepair-oldPort').catch(() => {});
           } else {
             /* **账本为空时也要关。**（2026-12-05 实测）
              * 账本是进程内的，别的进程建的窗口在这里查不到端口，
@@ -466,7 +466,7 @@ export async function autoRepair(checks, ctx = {}) {
              * displayId 相同 → 关；端口根本不应答 → 是孤儿，关。 */
             for (const { port: wp, displayId: wd } of await listOverlayPortsWithDisplay()) {
               if (wd == null || oldId == null || wd === Number(oldId)) {
-                await overlayStop(wp).catch(() => {});
+                await overlayStop(wp, 'autoRepair-byDisplay').catch(() => {});
               }
             }
           }
@@ -1817,7 +1817,7 @@ export async function stop(args) {
   // 两块的悬浮窗都会被关掉（对抗审查 S「Node 侧必须同步改」）。
   const stopDisp = vd.getActive()?.displayId;
   const stopPort = stopDisp != null ? (screenPorts.get(Number(stopDisp)) || 0) : 0;
-  await overlayStop(stopPort || undefined).catch(() => {});
+  await overlayStop(stopPort || undefined, 'vdisplay-stop').catch(() => {});
 
   // **屏关了就停 framesrv** —— 用户的要求：「关闭就跟着自动关闭推流屏」
   /* **只停这一块屏的推流，不要全停。**
@@ -2263,7 +2263,7 @@ export async function closeOrphanWindows(validPorts) {
     }
     const orphans = dead;
     for (const p of orphans) {
-      try { await overlayStop(p); } catch { /* 单个失败不影响其它 */ }
+      try { await overlayStop(p, 'closeOrphan'); } catch { /* 单个失败不影响其它 */ }
     }
     return { ok: true, closed: orphans, kept: [...keep].filter((p) => alive.includes(p)) };
   } catch (e) {
@@ -2512,7 +2512,7 @@ export async function windowState(port) {
   return out;
 }
 
-export async function overlayStop(port) {
+export async function overlayStop(port, by = '') {
   /* **服务没在跑就别发停止指令。**
    *
    * 2026-11-21 用户报：浮窗早关了，过一会又弹一个「已关闭」。
@@ -2565,7 +2565,7 @@ export async function overlayStop(port) {
     }
     await run('adb', ['-s', target, 'shell',
       `am start -n ${OVERLAY_PKG}/.MainActivity ${arg}`], { timeout: 8000 });
-    diag('overlay', 'stop', { port: port === 'all' ? 'all' : port });
+    diag('overlay', 'stop', { port: port === 'all' ? 'all' : port, by: by || 'unknown' });
     return { ok: true };
   } catch (e) {
     diag('overlay', 'stop-failed', { port: String(port), err: String(e?.message || e).slice(0, 60) });
@@ -2707,7 +2707,7 @@ export async function streamStart(args) {
     let closed = 0;
     for (const { port: wp, displayId: wd } of await listOverlayPortsWithDisplay()) {
       if (wd != null && Number(wd) === Number(s.displayId)) {
-        if ((await overlayStop(wp).catch(() => ({})))?.ok) closed += 1;
+        if ((await overlayStop(wp, 'headless-switch').catch(() => ({})))?.ok) closed += 1;
       }
     }
     ov = { ok: true, skipped: 'overlay:false（这块屏按无窗口模式运行）', closedWindows: closed };
@@ -2740,7 +2740,7 @@ export async function streamStop(args) {
   if (oneId != null) {
     // **只停这一块**：关它的悬浮窗 + 停它的 framesrv，别的不动
     const p = screenPorts.get(oneId) || 0;
-    if (p) await overlayStop(p);
+    if (p) await overlayStop(p, 'stream-stop-one');
     try { const fsrv = await import('./framesrv.js'); await fsrv.stop(oneId); } catch { /* ignore */ }
     screenPorts.delete(oneId);
     // **从 stream.json 的 screens 里摘掉它**，否则胶囊/诊断会看到已经不存在的屏
@@ -2763,7 +2763,7 @@ export async function streamStop(args) {
   /* 这里是「全停」语义（调用方没指定 displayId），所以显式传 'all'。
    * 2026-11-22：overlayStop 的约定改了 —— 不传参不再等于全关，
    * 因为「查不到端口」和「要求全关」是两种完全不同的意图，不能共用一个默认值。 */
-  await overlayStop('all');  // 先关悬浮窗，否则它会自己发现推流没了才关（多留一会儿）
+  await overlayStop('all', 'stream-stop-all');  // 先关悬浮窗，否则它会自己发现推流没了才关（多留一会儿）
   // **真的把 framesrv 停掉。**
   // 审计发现：原来全库没有任何 framesrv.stop() 调用点 ——
   // app_process 起来了就一直在，一直编码，直到手机重启或 OOM。

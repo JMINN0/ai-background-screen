@@ -1939,6 +1939,7 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
   state.videoReader = null;
   state.child = null;
   const closedDisplayId = state.displayId;   // 返回给调用方，别让它只能从文本里解析
+  diag('screen', 'stop', { displayId: closedDisplayId });
   /* 这块屏关掉了：删掉它的窗口意图记录。放在这里而不是 tools.stop()，
    * 因为 daemon/CLI 的 stop 走的是自己的路径，不经过 tools.stop()
    *（2026-12-05 实测：daemon 停屏后 screens.json 里的旧条目还在）。 */
@@ -2456,7 +2457,8 @@ export async function markLost() {
     state.lastScreenPkgsAt = Date.now();
   }
   state.launchedPkgs = [];
-  state.needsRecovery = true; state.needsRecoveryAt = Date.now();
+  state.needsRecovery = true;
+  diag('state', 'mark-lost', { displayId: lost }); state.needsRecoveryAt = Date.now();
   try { savePersistedState(); } catch { /* 落盘失败不影响内存状态修正 */ }
   return { ok: true, lost };
 }

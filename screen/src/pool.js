@@ -325,7 +325,7 @@ export async function destroy(a = {}, oo = {}) {
     const T = await import('./tools.js');
     const dispId = s.ctx?.displayId;
     const p = dispId != null ? (T.screenPorts?.get?.(Number(dispId)) || 0) : 0;
-    try { await T.overlayStop(p || undefined); } catch { /* 窗口本来就不在 */ }
+    try { await T.overlayStop(p || undefined, 'pool-destroy'); } catch { /* 窗口本来就不在 */ }
   } catch { /* tools 加载失败不阻塞销毁 */ }
 
   /* **停 framesrv 也要按 displayId，否则是全停。**
