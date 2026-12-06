@@ -921,7 +921,11 @@ async function handle(req, res) {
     }
   };
 
-  if (!MUTATING.has(payload.action)) return run();
+  /* runTool 转发的大多是写操作（tap/find/wait/burst 都走它），
+   * 原来它不在锁里：同一个 clientId 并发两次 input 会同时注入
+   *（2026-12-07 审查指出，SCREEN-AFFINITY-DESIGN.md:118 早有记录）。
+   * 只读的 runTool（如 vdisplay_ui）多等一会儿不值得为它再开一条特例。 */
+  if (!MUTATING.has(payload.action) && payload.action !== 'runTool') return run();
 
     /* single-flight：一把全局锁，后来的排队。
      *

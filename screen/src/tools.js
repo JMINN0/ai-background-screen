@@ -1925,8 +1925,12 @@ async function findOverlayApk() {
         if (existsSync(p)) return p;
       }
     }
-    /* 找不到要把找过的路径说出来，不能静默返回 null。 */
-    console.error('[overlay] 找不到内置 APK，找过：' + roots.map((r) => j(r, '../assets/overlay/ai-overlay.apk')).join(' | '));
+    /* 找不到要把**实际找过的每个路径**说出来，不能静默返回 null。 */
+    const triedAll = [];
+    for (const root of roots) {
+      for (const rel of ['../assets/overlay/ai-overlay.apk', './assets/overlay/ai-overlay.apk']) triedAll.push(j(root, rel));
+    }
+    console.error('[overlay] 找不到内置 APK，找过：' + triedAll.join(' | '));
   } catch (e) {
     console.error('[overlay] 查找内置 APK 时异常：' + String(e?.message || e).slice(0, 120));
   }
@@ -1962,7 +1966,14 @@ async function ensureOverlayInstalled(run, target) {
         const { readFileSync } = await import('node:fs');
         installedHash = readFileSync(await overlayMarkerPath(), 'utf8').trim();
       } catch { /* 没标记 = 旧版 */ }
-      if (curHash && installedHash === curHash) {
+      if (!curHash) {
+        /* 算不出哈希（读文件失败）就不要判「不是最新」：
+         * 否则每次都会走安装路径，日志一直说「不是最新」。
+         * 真读不到文件时安装也会失败，交给安装那步去报错。 */
+        _overlayInstalled = true;
+        return { ok: true, already: true, note: '无法计算 APK 哈希，跳过版本比对' };
+      }
+      if (installedHash === curHash) {
         _overlayInstalled = true;
         return { ok: true, already: true, hash: curHash.slice(0, 12) };
       }
@@ -1971,29 +1982,9 @@ async function ensureOverlayInstalled(run, target) {
     }
   } catch { /* 查不到就当没装，继续试装 */ }
 
-  // 找内置 APK
-  const { existsSync } = await import('node:fs');
-  const { fileURLToPath } = await import('node:url');
-  const { dirname, join } = await import('node:path');
-  let apk = null;
-  try {
-    const here = dirname(fileURLToPath(import.meta.url));
-    for (const rel of ['../assets/overlay/ai-overlay.apk', './assets/overlay/ai-overlay.apk']) {
-      const p = join(here, rel);
-      if (existsSync(p)) { apk = p; break; }
-    }
-  } catch { /* ignore */ }
-  if (!apk) {
-    /* 带上实际找过的路径：只说「找不到」时无法判断是路径错还是文件真没了。 */
-    let tried = '';
-    try {
-      const { fileURLToPath } = await import('node:url');
-      const { dirname, join } = await import('node:path');
-      const here = dirname(fileURLToPath(import.meta.url));
-      tried = '（找过 ' + here + '/../assets/overlay/ai-overlay.apk）';
-    } catch { /* ignore */ }
-    return { ok: false, why: '找不到内置 APK（assets/overlay/ai-overlay.apk）' + tried };
-  }
+  // 找内置 APK：只保留一处实现（findOverlayApk），避免两份查找逻辑分叉
+  const apk = await findOverlayApk();
+  if (!apk) return { ok: false, why: '找不到内置 APK（assets/overlay/ai-overlay.apk）' };
 
   // **直接用本地路径装，不要 push 后再装。**
   // 实测：`adb install <设备路径>` 会走 Incremental Install，报
@@ -3528,7 +3519,10 @@ export async function tapImage(args) {
   const g1 = await grabFullPng();
   const before = g1.ok ? (await V.dhash(g1.path)).hash : null;
 
-  const t = await input({ kind: 'tap', nx: r.nx, ny: r.ny, verify: false });
+  /* shotAfter:false 必须传：input() 默认会在返回前跑一次 9 格连拍（约 700ms），
+   * 而下面的“点前基准”截图是在它返回之后才拍的 —— 基准就成了点后画面，
+   * pageChanged 恒为 false，AI 会以为没反应而再点一次（2026-12-07 审查指出）。 */
+  const t = await input({ kind: 'tap', nx: r.nx, ny: r.ny, verify: false, shotAfter: false });
   // **tools.input() 从不返回 ok 字段** —— 它所有返回路径都只有 {text}。
   // 所以 `t.ok !== false` 恒为 true（undefined !== false），注入失败也报 ✅。
   // 改成和 tapText 一致的文本判据。
@@ -3755,7 +3749,8 @@ export async function tapColor(args) {
   const g1 = await grabFullPng();
   const before = g1.ok ? (await V.dhash(g1.path)).hash : null;
 
-  const t = await input({ kind: 'tap', nx: b.cx, ny: b.cy, verify: false });
+  /* 同 tapImage：不传 shotAfter:false 的话，“点前基准”会变成点后画面。 */
+  const t = await input({ kind: 'tap', nx: b.cx, ny: b.cy, verify: false, shotAfter: false });
   const injected = !((/失败|不允许|不可用|拒绝|⛔/.test(String(t.text || '')) || t.blocked === true || t.ok === false ));
   await new Promise((res) => setTimeout(res, 900));
 
