@@ -164,6 +164,10 @@ export async function apply(ctx) {
             // 感知层（2026-11-16）：常驻解码、实时帧、等稳定、自动 ROI、黑屏探针
             [liveSpec, (a) => T.live(a)],
             [liveShotSpec, (a) => T.liveShot(a)],
+            /* 9 格拼图（2026-12-06 补）：burstSpec 早就 import 了，
+             * 但一直没进这个列表 —— 工具从来没注册过，
+             * 所以「用 burst 看过程」的引导全是空话。 */
+            [burstSpec, (a) => T.burstCapture(a)],
             [waitStableSpec, (a) => T.waitStable(a)],
             [roiSpec, (a) => T.roi(a)],
             [probeSecureSpec, (a) => T.probeSecure(a)],
