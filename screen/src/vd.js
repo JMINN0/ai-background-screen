@@ -462,6 +462,8 @@ function savePersistedStateUnlocked() {
     doc.screens[key] = {
 
       displayId: state.displayId, sfId: state.sfId, scid: state.scid,
+      /* byHost 一起落盘：它决定 stop() 时要不要销毁 DisplayHost 的屏，
+       * 弄错就会留下无人认领的孤儿屏（2026-12-07 现场：宿主 551、文件 553）。 */
       /* **port 必须持久化**（2026-12-01 修）。
        *
        * 原来漏了它，导致一个连锁故障：
@@ -517,6 +519,14 @@ function savePersistedStateUnlocked() {
       } catch { /* fsync 失败不丢原子性：内容已完整，照常 rename */ }
       renameSync(tmp, VD_STATE_FILE);
       try { const dfd = openSync(dirname(VD_STATE_FILE), 'r'); try { fsyncSync(dfd); } finally { closeSync(dfd); } } catch { /* 目录 fsync 尽力而为 */ }
+      /* **落盘留痕**：只有「决定窗口生死」的字段变化时才记，避免每次落盘都写。 */
+      {
+        const _sig = String(state.displayId) + '|' + (state.byHost ? '1' : '0');
+        if (globalThis.__vdLastSavedSig !== _sig) {
+          globalThis.__vdLastSavedSig = _sig;
+          diag('state', 'persist', { displayId: state.displayId, byHost: Boolean(state.byHost) });
+        }
+      }
     } catch (e) {
       // 原子写失败退回直接写 —— 宁可有一个极小概率的窗口，也不能完全不落盘
       writeFileSync(VD_STATE_FILE, data);
@@ -1046,6 +1056,30 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     const reuseFresh = lastReuseResult && (nowReuse - lastReuseCheckAt) < REUSE_TTL_MS;
     const isAlive = reuseFresh ? lastReuseResult.alive : await alive();
     if (!reuseFresh) { lastReuseCheckAt = nowReuse; lastReuseResult = { alive: isAlive }; }
+    /* **归属校验：屏号存在不等于这块屏是我们的**（2026-12-07 对抗审查指出）。
+     *
+     * 实测过的现场：DisplayHost 持 551、状态文件却指向已死的 553，
+     * 而 alive() 只查「553 在不在」，查不到就放行到别处去。
+     * 更危险的是反过来：槽位里存着别的会话的屏号时，alive() 一样返回 true，
+     * 之后 input/launch/shot 全打在别人的屏上。
+     *
+     * 这里只做**非破坏性**核对：DisplayHost 自己报了它持有的屏号，
+     * 与槽位不一致时就认领（用宿主的号，它才是真的），
+     * **绝不销毁任何屏** —— 多会话下销毁会杀掉别人的屏。
+     */
+    if (isAlive && state.byHost) {
+      try {
+        const dh = await import('./disphost.js');
+        const hs = await dh.status();
+        if (hs && hs.ok && hs.ready && Number(hs.displayId) > 0
+            && Number(hs.displayId) !== Number(state.displayId)) {
+          const was = state.displayId;
+          state.displayId = Number(hs.displayId);
+          try { savePersistedState(); } catch { /* 落盘失败不影响本次复用 */ }
+          diag('state', 'adopt-host-display', { from: was, to: state.displayId });
+        }
+      } catch { /* 查不到宿主就按原样走，不因此拆屏 */ }
+    }
     if (isAlive) {
       const fl = reuseFresh && lastReuseResult.fl
         ? lastReuseResult.fl
@@ -1247,18 +1281,52 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
    *
    * 现在：DisplayHost 成功后**直接赋值**，跳过差集轮询。
    */
+  /* **建屏前先收养宿主的孤儿屏**（2026-12-07 对抗审查指出）。
+   *
+   * 现场：DisplayHost 持 551，状态文件却指向已死的 553；代码会去建一块新的
+   * scrcpy 屏（553/554…），而 551 无人认领，一直占着内存和显示资源。
+   * 这里在建屏**之前**问一次宿主：你手上是不是已经有一块尺寸合适的屏？
+   * 有就直接认领，不走新建；没有才继续往下建。
+   * 只认领，不销毁 —— 多会话下销毁会杀掉别人的屏。
+   */
   let _hostDisplayId = 0;
+  try {
+    const dh0 = await import('./disphost.js');
+    const hs0 = await dh0.status();
+    /* 诊断：收养判断依赖的三个值必须能看到，否则条件为假时无从判断原因。 */
+    console.error('[vd-TRACE] 收养检查: host=' + JSON.stringify(
+      hs0 ? { ok: hs0.ok, ready: hs0.ready, id: hs0.displayId, w: hs0.width, h: hs0.height } : null
+    ) + ' 请求=' + finalWidth + 'x' + finalHeight + ' 槽位=' + state.displayId);
+    if (hs0 && hs0.ok && hs0.ready && Number(hs0.displayId) > 0
+        && Number(hs0.width) === Number(finalWidth) && Number(hs0.height) === Number(finalHeight)
+        && Number(hs0.displayId) !== Number(state.displayId)) {
+      _hostDisplayId = Number(hs0.displayId);
+      diag('state', 'adopt-orphan-host', { was: state.displayId || null, adopted: _hostDisplayId });
+      console.error('[vd] 收养宿主已有的孤儿屏 displayId=' + _hostDisplayId);
+    }
+  } catch { /* 查不到就当没有，走正常建屏 */ }
+
   try {
     const dh = await import('./disphost.js');
     const hr = await dh.ensure({ width: finalWidth, height: finalHeight });
     if (hr.ok && hr.displayId > 0) {
       _hostDisplayId = Number(hr.displayId);
+      diag('screen', 'create-by-host', {
+        displayId: _hostDisplayId, reused: Boolean(hr.reused),
+        size: finalWidth + 'x' + finalHeight,
+      });
       console.error('[vd] DisplayHost 建的屏: displayId=' + _hostDisplayId
         + (hr.reused ? '（复用）' : '（新建）'));
     } else {
+      /* **降级必须留痕**：这是「宿主屏和 scrcpy 屏并存」的唯一入口，
+       * 没有这条记录，551/553 那种错位事后完全无法归因。 */
+      diag('screen', 'fallback-scrcpy', {
+        why: String(hr.why || '未知').slice(0, 120), sizeMismatch: Boolean(hr.sizeMismatch),
+      });
       console.error('[vd] DisplayHost 不可用，退回 new_display: ' + (hr.why || '未知'));
     }
   } catch (e) {
+    diag('screen', 'fallback-scrcpy', { why: 'exception: ' + String(e?.message || e).slice(0, 100) });
     console.error('[vd] DisplayHost 异常，退回 new_display: ' + (e?.message || e));
   }
 
@@ -1271,6 +1339,7 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     state.hwc = hwc;
     state.systemDecorations = systemDecorations;
     state.byHost = true;
+    diag('state', 'byhost-set', { displayId: state.displayId, how: 'host-create' });
   }
 
 /* 有 DisplayHost 屏就用 display_id，否则老路 new_display */
@@ -1921,8 +1990,11 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
     try {
       const dh = await import('./disphost.js');
       await dh.destroy();
+      diag('state', 'byhost-clear', { displayId: state.displayId, how: 'stop-destroy' });
       console.error('[vd] 已让 DisplayHost 销毁屏');
     } catch (e) {
+      /* 销毁失败最危险：屏留着但状态已清，下次就会「宿主有屏、文件没记」。 */
+      diag('error', 'host-destroy-failed', { why: String(e?.message || e).slice(0, 120) });
       console.error('[vd] DisplayHost 销毁失败: ' + (e?.message || e));
     }
     state.byHost = false;
