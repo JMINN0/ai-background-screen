@@ -1229,6 +1229,15 @@ export async function input(args) {
         }
         arr.push(now);
         _tapGuard.set(key, arr);
+        /* 上限：key 是「屏+坐标」，二维场景几乎不重复，不清理会一直涨
+         *（2026-12-07 复核指出）。超过 200 条就清一遍过期的。 */
+        if (_tapGuard.size > 200) {
+          for (const [k, v] of _tapGuard) {
+            const fresh = v.filter((t) => now - t < TAP_GUARD_MS);
+            if (fresh.length) _tapGuard.set(k, fresh); else _tapGuard.delete(k);
+            if (_tapGuard.size <= 100) break;
+          }
+        }
       }
     }
   } catch { /* 护栏失败不能挡住正常操作 */ }

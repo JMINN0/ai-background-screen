@@ -887,7 +887,7 @@ export function riskSetSpec() {
       '',
       '你可以在下列方式里选，注意风险：',
       '  · 上网查这个 App 有没有实名/支付/风控机制',
-      '  · 按 App 类型推理（银行/支付/政务 → L4；社交电商 → L3；工具类 → L0-L1）',
+      '  · 按 App 类型推理（银行/支付/政务 → L3 只读；社交电商 → L2-L3；工具类 → L0-L1）',
       '  · 小规模试一次看有没有验证码（**有风险**，可能触发风控，自己权衡）',
       '',
       '结论通过本工具告诉插件，浮窗会显示你给的等级。判断不了就传 level:"?"。',
@@ -898,7 +898,8 @@ export function riskSetSpec() {
         type: 'string',
         required: true,
         description: 'L0..L5 或 0..5，或 ?（判断不了）。'
-          + ' L0 无风控 / L1 轻微 / L2 中等 / L3 严格（只读）/ L4 禁止（银行支付）/ L5 硬边界。',
+          + ' L0 无风控 / L1 轻微 / L2 中等 / L3 严格（只读，写操作先问）/ L4 禁止（抢购/游戏等高危）/ L5 硬边界。'
+          + ' 注意：银行、支付类在 risk.json 里是 L3（只读），不是 L4。',
       },
       mode: {
         type: 'string',
@@ -926,7 +927,7 @@ export function riskCheckSpec() {
       '查某个 App 的风控等级，决定能用什么操作方式。',
       '',
       'L0 无风控 → 随便操作；L1 控制频率；L2 拟人化；',
-      'L3 严格 → 只读，写操作必须问用户；L4 银行/支付 → 只能交给人；L5 技术做不到。',
+      'L3 严格 → 只读，写操作必须问用户（银行/支付也在这档）；L4 禁止 → 只能交给人（抢购/游戏等）；L5 技术做不到。',
       '',
       '**操作微信/支付宝/银行/游戏之前先查这个。** 未知 App 按 L3 处理。',
     ].join('\n'),
@@ -1151,7 +1152,6 @@ export function tapTextSpec() {
       text: { type: 'string', required: true, description: '要点的文字，比如「立即购买」「确定」' },
       mode: { type: 'string', description: 'contains（默认）| exact | regex' },
       nth: { type: 'integer', description: '多个命中时点第几个，从 0 开始' },
-      verify: { type: 'boolean', description: '点击后校验画面有没有变化，默认 true' },
     },
     output: out('点到了什么、坐标、校验结果。'),
   };

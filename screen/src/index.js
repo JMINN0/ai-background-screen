@@ -282,6 +282,13 @@ export async function apply(ctx) {
             await T.streamStop({});
           } catch { /* ignore */ }
         }
+        /* **状态文件也要收尾**：只停推流不删 stream.json 的话，
+         * 引擎退出后文件和胶囊仍显示「在跑」，要等下次启动才自愈
+         *（2026-12-07 复核指出）。 */
+        try {
+          const streamMod = await import('./stream.js');
+          await streamMod.shutdown();
+        } catch { /* ignore */ }
       } catch { /* 清理失败不阻塞卸载 */ }
     } catch { /* 清理失败不阻塞卸载 */ }
   };
