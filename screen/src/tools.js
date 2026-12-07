@@ -1504,7 +1504,7 @@ export async function input(args) {
     };
   }
   const _l3Warn = (r.l3Warning === true)
-    ? '\n\n⚠️ L3（严格）App 上的写操作。规范要求先问用户再做。这是第一次，已执行；如果用户没同意，请立即停止。'
+    ? '\n\n⚠️ L3（严格）App 上的写操作。规范要求先问用户再做 —— 注意：无论用户是否同意，工具都会拦住，改数据要交给人。这是第一次，已执行；如果用户没同意，请立即停止。'
     : '';
   // changed 必须透传：false 表示"动作发出去了但画面没变"，这是有效信息，
   // 不是"注入失败"。早期把它包成"注入失败"会让调用方以为工具坏了。
@@ -2755,7 +2755,14 @@ export async function streamStop(args) {
     // **只停这一块**：关它的悬浮窗 + 停它的 framesrv，别的不动
     const p = screenPorts.get(oneId) || 0;
     if (p) await overlayStop(p, 'stream-stop-one');
-    try { const fsrv = await import('./framesrv.js'); await fsrv.stop(oneId); } catch { /* ignore */ }
+    /* 停止是否真的成功要带出去：调用方（卸载钩子）靠它决定能不能删共享状态文件。
+     * 原来这里把失败吞掉，外面分不清「真停了」和「以为停了」。 */
+    let stopped = false;
+    try {
+      const fsrv = await import('./framesrv.js');
+      const r = await fsrv.stop(oneId);
+      stopped = !(r && r.ok === false);
+    } catch { stopped = false; }
     screenPorts.delete(oneId);
     // **从 stream.json 的 screens 里摘掉它**，否则胶囊/诊断会看到已经不存在的屏
     try {
@@ -2772,7 +2779,11 @@ export async function streamStop(args) {
       await aw2(f, JSON.stringify(j));
       }
     } catch { /* 写不进去不影响停推流 */ }
-    return { text: `已停掉 displayId=${oneId} 的推流` + (p ? `（端口 ${p}）` : '') };
+    return {
+      text: `已停掉 displayId=${oneId} 的推流` + (p ? `（端口 ${p}）` : '')
+        + (stopped ? '' : '\n（注意：framesrv 未能确认停止，状态文件保持不变）'),
+      stopped,
+    };
   }
   /* 这里是「全停」语义（调用方没指定 displayId），所以显式传 'all'。
    * 2026-11-22：overlayStop 的约定改了 —— 不传参不再等于全关，
@@ -4316,7 +4327,7 @@ export async function riskSet(args = {}) {
     'L0': '无风控 —— 随便操作',
     'L1': '轻微 —— 控制频率',
     'L2': '中等 —— 操作拟人化',
-    'L3': '严格 —— 只读，写操作先问用户',
+    'L3': '严格 —— 只读；写操作会被直接拦下（不是问一句就放行）',
     'L4': '禁止 —— 抢购/游戏等高危，只能交给人',
     'L5': '硬边界 —— 技术上做不到',
     '?': '判断不了 —— 按最保守的方式做，或者先问用户',

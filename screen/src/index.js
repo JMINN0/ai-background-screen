@@ -280,8 +280,11 @@ export async function apply(ctx) {
            */
           try {
             const T = await import('./tools.js');
-            await T.streamStop({});
-            stoppedHere = true;
+            /* **以 streamStop 的回报为准，不只看有没有抛异常**：
+             * framesrv 停不掉时它内部会吞掉错误，这里若仍当成功，
+             * 下面就会把别的进程还在用的 stream.json 删掉（2026-12-07 审查指出）。 */
+            const r = await T.streamStop({});
+            stoppedHere = r == null ? false : r.stopped !== false;
           } catch { /* ignore */ }
         }
         /* **状态文件也要收尾**：只停推流不删 stream.json 的话，
