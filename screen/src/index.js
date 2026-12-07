@@ -272,6 +272,7 @@ export async function apply(ctx) {
       try {
         const vd = await import('./vd.js');
         const st = await vd.status().catch(() => null);
+        let stoppedHere = false;
         if (st?.running) {
           /* **只停推流和浮窗，不动屏。**
            * streamStop 在 tools.js，不在 vd.js —— 写 vd.streamStop 是个不存在的函数，
@@ -280,15 +281,22 @@ export async function apply(ctx) {
           try {
             const T = await import('./tools.js');
             await T.streamStop({});
+            stoppedHere = true;
           } catch { /* ignore */ }
         }
         /* **状态文件也要收尾**：只停推流不删 stream.json 的话，
-         * 引擎退出后文件和胶囊仍显示「在跑」，要等下次启动才自愈
-         *（2026-12-07 复核指出）。 */
-        try {
-          const streamMod = await import('./stream.js');
-          await streamMod.shutdown();
-        } catch { /* ignore */ }
+         * 引擎退出后文件和胶囊仍显示「在跑」，要等下次启动才自愈。
+         *
+         * **但只在「确实由我停掉了推流」时才删**（2026-12-07 审查指出）：
+         * shutdown() 会删掉 $DSH_HOME 下共享的 stream.json 并关掉进程级
+         * server。多屏或 status 查询失败时，framesrv 可能还在推流，
+         * 无条件删会把别的进程仍在用的状态抹掉。 */
+        if (stoppedHere) {
+          try {
+            const streamMod = await import('./stream.js');
+            await streamMod.shutdown();
+          } catch { /* ignore */ }
+        }
       } catch { /* 清理失败不阻塞卸载 */ }
     } catch { /* 清理失败不阻塞卸载 */ }
   };

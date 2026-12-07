@@ -1495,9 +1495,9 @@ export async function input(args) {
 
   if (r.blocked === true && r.reason === 'L4') {
     return {
-      text: '⛔ 已阻断：这个 App 是 L4（银行/支付类），只允许人工操作，这次一次点击都没发出去。\n'
+      text: '⛔ 已阻断：这个 App 是 L4（禁止档，如抢购/游戏），只允许人工操作，这次一次点击都没发出去。\n'
         + '不要再换参数、换坐标、换 kind 重试 —— 重试同样会被阻断，而且徒增风控痕迹。\n'
-        + '正确做法：vdisplay_edge { state: "critical", reason: "L4 银行/支付类，交给用户" }，'
+        + '正确做法：vdisplay_edge { state: "critical", reason: "L4 禁止档，交给用户" }，'
         + '然后 handoff 给用户，由他本人在主屏操作。',
       blocked: true,
       reason: 'L4',
@@ -4317,7 +4317,7 @@ export async function riskSet(args = {}) {
     'L1': '轻微 —— 控制频率',
     'L2': '中等 —— 操作拟人化',
     'L3': '严格 —— 只读，写操作先问用户',
-    'L4': '禁止 —— 银行/支付，只能交给人',
+    'L4': '禁止 —— 抢购/游戏等高危，只能交给人',
     'L5': '硬边界 —— 技术上做不到',
     '?': '判断不了 —— 按最保守的方式做，或者先问用户',
   };
@@ -4382,7 +4382,7 @@ export async function riskCheck(pkg) {
     1: 'L1 轻微 —— 控制频率即可',
     2: 'L2 中等 —— 操作要拟人化',
     3: 'L3 严格 —— 只读，写操作必须问用户',
-    4: 'L4 禁止 —— 银行/支付，只能交给人',
+    4: 'L4 禁止 —— 抢购/游戏等高危，只能交给人',
     5: 'L5 硬边界 —— 技术上也做不到',
   };
   const lines = [
