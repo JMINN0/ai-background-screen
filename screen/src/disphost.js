@@ -278,9 +278,11 @@ async function _ensureInner(o = {}) {
  *
  * @param {number} [ms=5000] 取多少毫秒
  * @param {string} [outPath] 写到哪个文件（不传就返回 Buffer）
+ * @param {number} [displayId] **必须传**：要取哪块屏的流。宿主会把参数和它当前
+ *   编码的屏号比对，对不上直接 409，绝不返回别的屏（2026-12-09 隐私泄漏修复）。
  * @returns {Promise<{ok:boolean, bytes?:number, path?:string, buf?:Buffer, packets?:number, spanMs?:number, why?:string}>}
  */
-export async function streamH265(ms = 5000, outPath = null) {
+export async function streamH265(ms = 5000, outPath = null, displayId = 0) {
   /* **必须走 adb 取二进制**：DisplayHost 在设备的回环地址上，
    * proot 里的 Node 连不到。用 `adb shell curl` 输出到设备文件，
    * 再 adb pull 回来。
@@ -288,7 +290,9 @@ export async function streamH265(ms = 5000, outPath = null) {
   const devPath = `/data/local/tmp/dshhost/last.h265`;
   try {
     const r = await adb(['shell',
-      `curl -s --noproxy '*' -m 20 "http://127.0.0.1:${HOST_PORT}/stream.h265?ms=${Number(ms) || 5000}" -o ${devPath} -w "\nHTTPCODE:%{http_code}\nPACKETS:%{size_download}"`], 30000);
+      /* **必须声明要哪块屏**（2026-12-09）：不带 display 时宿主会返回 400，
+       * 带了但和宿主当前编的不是同一块会返回 409 —— 绝不再把主屏当虚拟屏返回。 */
+      `curl -s --noproxy '*' -m 20 "http://127.0.0.1:${HOST_PORT}/stream.h265?ms=${Number(ms) || 5000}&display=${Number(displayId) || 0}" -o ${devPath} -w "\nHTTPCODE:%{http_code}\nPACKETS:%{size_download}"`], 30000);
     const out = String(r?.stdout || '') + String(r?.stderr || '');
     if (!out.includes('HTTPCODE:200')) {
       return { ok: false, why: '取流失败：' + out.slice(-120) };

@@ -500,6 +500,22 @@ public final class Main {
                  * 参数 ?ms=3000 → 取最近 3 秒
                  */
                 int ms = intParam(path, "ms", 3000);
+                /* **必须校验请求的是哪块屏**（2026-12-09 真机测试抓到的隐私泄漏）。
+                 *
+                 * 实测：stop→start 之后，burst 每 9 格拍到的都是用户**主屏**。
+                 * 原因就是这个接口不带 displayId、也不校验，只要宿主还活着就返回
+                 * 它当前编码的那块 —— 调用方以为拿到的是虚拟屏，其实是别人/主屏。
+                 * 现在要求调用方声明 ?display=N，对不上就明确报错，绝不给错画面。
+                 */
+                int wantDisplay = intParam(path, "display", -1);
+                if (wantDisplay > 0 && wantDisplay != displayId) {
+                    body = "{\"ok\":false,\"error\":\"display mismatch\",\"want\":" + wantDisplay
+                        + ",\"have\":" + displayId + "}";
+                    code = 409;
+                } else if (wantDisplay <= 0) {
+                    body = "{\"ok\":false,\"error\":\"missing display param\"}";
+                    code = 400;
+                } else {
                 Encoder e = encRef;
                 if (e == null) {
                     body = "{\"ok\":false,\"error\":\"编码器没在跑\"}";
@@ -532,6 +548,7 @@ public final class Main {
                     s.close();
                     return;   // 已经手写响应，不走下面统一逻辑
                 }
+                }   // end else (display 校验通过)
             } else if (path.startsWith("/destroy")) {
                 doDestroy();
                 body = "{\"ok\":true,\"destroyed\":true}";

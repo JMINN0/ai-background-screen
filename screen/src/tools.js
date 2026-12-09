@@ -4754,7 +4754,10 @@ export async function burstCapture(args) {
          */
         const _waitMs = Number(o.settleMs) || 700;
         if (_waitMs > 0) await new Promise((r2) => setTimeout(r2, _waitMs));
-        const r = await dh.streamH265(4000, null);   // 取最近 4 秒
+        /* **必须把当前屏号传下去**（2026-12-09）：不传时宿主会拒绝，
+         * 传错时返回 409 —— 这是防止把用户主屏当虚拟屏返回给 AI 的关键。 */
+        const _curDisplay = Number((await vd.status().catch(() => null))?.displayId) || 0;
+        const r = await dh.streamH265(4000, null, _curDisplay);   // 取最近 4 秒
         if (r.ok && r.buf && r.buf.length > 100) {
           st = r.buf;
           _srcKind = 'h265';
