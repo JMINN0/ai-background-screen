@@ -355,6 +355,10 @@ function loadPersistedState() {
       state.lastScreenPkgsBase = JSON.stringify(state.lastScreenPkgs);
     }
     if (j && j.displayId) {
+      /* 陈旧 byHost 从这里进来，必须留痕：事后才知道「这个标志是哪次读盘带来的」。 */
+      diag('state', 'slot-load', {
+        key: screenKey(), displayId: j.displayId, byHost: Boolean(j.byHost),
+      });
       state.displayId = j.displayId;
       state.sfId = j.sfId || null;
       state.scid = j.scid || null;
@@ -1281,30 +1285,62 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
    *
    * 现在：DisplayHost 成功后**直接赋值**，跳过差集轮询。
    */
-  /* **建屏前先收养宿主的孤儿屏**（2026-12-07 对抗审查指出）。
+  /* **建屏前必查宿主：宿主只要持有任何屏，就不许再建 scrcpy 屏**
+   *（2026-12-07 对抗审查给出的根因）。
    *
-   * 现场：DisplayHost 持 551，状态文件却指向已死的 553；代码会去建一块新的
-   * scrcpy 屏（553/554…），而 551 无人认领，一直占着内存和显示资源。
-   * 这里在建屏**之前**问一次宿主：你手上是不是已经有一块尺寸合适的屏？
-   * 有就直接认领，不走新建；没有才继续往下建。
-   * 只认领，不销毁 —— 多会话下销毁会杀掉别人的屏。
+   * 现场：宿主持 551，某次 start 因尺寸/异常降级，scrcpy 另建 553，
+   * 槽位记成 553；进程没走 stop 就退出（空闲保留或崩溃）后 553 死掉，
+   * 551 变成无人认领的孤儿，悬浮窗也就取不到画面。
+   *
+   * 所以这里不是「顺手收养」而是**硬门禁**：
+   *   · 宿主有屏且尺寸一致、且不被其它槽位占用 → 认领
+   *   · 宿主有屏但尺寸不一致 → 明确报错，让调用方先停屏
+   *   · 宿主没屏 → 正常往下建
+   * 只认领，绝不销毁（销毁会杀掉别的会话正在用的屏）。
    */
   let _hostDisplayId = 0;
+  let _hostGate = null;      // 非空 = 必须中止建屏
   try {
     const dh0 = await import('./disphost.js');
     const hs0 = await dh0.status();
-    /* 诊断：收养判断依赖的三个值必须能看到，否则条件为假时无从判断原因。 */
-    console.error('[vd-TRACE] 收养检查: host=' + JSON.stringify(
+    const hostId = Number(hs0?.displayId) > 0 ? Number(hs0.displayId) : 0;
+    const hostReady = Boolean(hs0?.ok && hs0?.ready && hostId > 0);
+    console.error('[vd-TRACE] 宿主门禁: host=' + JSON.stringify(
       hs0 ? { ok: hs0.ok, ready: hs0.ready, id: hs0.displayId, w: hs0.width, h: hs0.height } : null
     ) + ' 请求=' + finalWidth + 'x' + finalHeight + ' 槽位=' + state.displayId);
-    if (hs0 && hs0.ok && hs0.ready && Number(hs0.displayId) > 0
-        && Number(hs0.width) === Number(finalWidth) && Number(hs0.height) === Number(finalHeight)
-        && Number(hs0.displayId) !== Number(state.displayId)) {
-      _hostDisplayId = Number(hs0.displayId);
-      diag('state', 'adopt-orphan-host', { was: state.displayId || null, adopted: _hostDisplayId });
-      console.error('[vd] 收养宿主已有的孤儿屏 displayId=' + _hostDisplayId);
+    if (hostReady) {
+      /* 归属检查：这块屏是不是已经被别的槽位认领了。 */
+      let claimedElsewhere = null;
+      try {
+        const { readFileSync } = await import('node:fs');
+        const doc = JSON.parse(readFileSync(VD_STATE_FILE, 'utf8'));
+        for (const [k, v] of Object.entries(doc?.screens || {})) {
+          if (k === screenKey()) continue;
+          if (Number(v?.displayId) === hostId) claimedElsewhere = k;
+        }
+      } catch { /* 读不到就当没冲突 */ }
+      const sizeOk = Number(hs0.width) === Number(finalWidth) && Number(hs0.height) === Number(finalHeight);
+      if (claimedElsewhere) {
+        _hostGate = `DisplayHost 手上的屏 ${hostId} 已被槽位「${claimedElsewhere}」占用`;
+      } else if (sizeOk) {
+        _hostDisplayId = hostId;
+        diag('screen', 'adopt-host', { displayId: hostId, was: state.displayId || null });
+        console.error('[vd] 认领宿主已有的屏 displayId=' + hostId);
+      } else {
+        _hostGate = `DisplayHost 已持有 ${hs0.width}x${hs0.height} 的屏（id=${hostId}），`
+          + `本次请求 ${finalWidth}x${finalHeight}。`
+          + 'DisplayHost 单实例，不能为一个请求再建一块 scrcpy 屏 —— 否则宿主屏会变孤儿。'
+          + '需要换尺寸请先 vdisplay_stop。';
+        diag('error', 'host-size-gate', {
+          hostId, hostSize: hs0.width + 'x' + hs0.height, want: finalWidth + 'x' + finalHeight,
+        });
+      }
     }
-  } catch { /* 查不到就当没有，走正常建屏 */ }
+  } catch { /* 查不到宿主就当没有，走正常建屏 */ }
+
+  if (_hostGate) {
+    return { ok: false, why: _hostGate, hostGate: true };
+  }
 
   try {
     const dh = await import('./disphost.js');
@@ -1318,10 +1354,10 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
       console.error('[vd] DisplayHost 建的屏: displayId=' + _hostDisplayId
         + (hr.reused ? '（复用）' : '（新建）'));
     } else {
-      /* **降级必须留痕**：这是「宿主屏和 scrcpy 屏并存」的唯一入口，
-       * 没有这条记录，551/553 那种错位事后完全无法归因。 */
       diag('screen', 'fallback-scrcpy', {
         why: String(hr.why || '未知').slice(0, 120), sizeMismatch: Boolean(hr.sizeMismatch),
+        hostId: _hostDisplayId || null, slotDisplayId: state.displayId || null,
+        byHostBefore: Boolean(state.byHost),
       });
       console.error('[vd] DisplayHost 不可用，退回 new_display: ' + (hr.why || '未知'));
     }
@@ -1612,6 +1648,17 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
           state.systemDecorations = systemDecorations;
           state.byHost = true;    // 标记：这块屏是 DisplayHost 持有的
           break;
+        }
+        /* **降级就必须把 byHost 归零**（2026-12-07 对抗审查指出根因）。
+         *
+         * byHost 只在「宿主建屏成功」时置 true，但降级到 scrcpy 时从来不清，
+         * 于是它跨进程存活：stop() 看到 byHost=true 就去销毁宿主屏，
+         * 而当前这块屏其实是 scrcpy 的 —— 两边对不上，
+         * 宿主屏既没被销毁也没人认领，成了孤儿。
+         */
+        if (state.byHost) {
+          diag('state', 'byhost-clear', { displayId: state.displayId, how: 'fallback-scrcpy' });
+          state.byHost = false;
         }
         state.displayId = _cand[0];
       state.width = finalWidth; state.height = finalHeight;

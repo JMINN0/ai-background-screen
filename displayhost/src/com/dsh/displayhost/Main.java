@@ -98,8 +98,15 @@ public final class Main {
         }
 
         startSelfWatch();
-        startHttp(port);
+        /* **绑定成功才算在监听**：失败就明确退出，不要让 HOST_EXIT 空置超时
+         * 把真实原因盖掉（2026-12-08 对抗审查指出）。 */
+        ServerSocket bound = bindHttp(port);
+        if (bound == null) {
+            System.out.println("HOST_EXIT 端口 " + port + " 绑定失败，退出");
+            return;
+        }
         System.out.println("HOST_LISTEN " + port);
+        serveHttp(bound);
         Looper.loop();
     }
 
@@ -143,6 +150,17 @@ public final class Main {
             System.out.println("HOST_REBUILD 编码器不健康（encOk=" + encOk
                 + " frames=" + (encRef == null ? -1 : encRef.frames()) + "），重建整块屏");
             doDestroy();
+        }
+        /* **孤儿屏自检**（2026-12-08 加）。
+         *
+         * listDisplayIds() 以前定义了从来没人调用，所以宿主从不和系统对账。
+         * vdRef2 非空但 displayId<=0 的脱节状态（见上面 vdRef2 赋值处的注释）
+         * 会让旧屏留在系统里没人认领。这里至少把它报出来，别让它静默堆积。
+         */
+        if (vdRef2 != null && displayId <= 0) {
+            Set<String> ids = listDisplayIds();
+            System.out.println("HOST_ORPHAN_SUSPECT vdRef2非空但displayId=" + displayId
+                + " 系统屏列表=" + ids);
         }
         /* **必须跑到有 Looper 的线程上**（2026-12-02 踩到）。
          * HTTP 请求处理在普通 Thread 里，没有 Looper，
@@ -226,6 +244,14 @@ public final class Main {
 
             vdRef2 = nvd;
             encRef = enc;
+            /* **displayId 必须和 vdRef2 同时赋值**（2026-12-08 对抗审查指出）。
+             *
+             * 原来 displayId = newId 在下面第 296 行，中间隔着解码器初始化。
+             * 那段一旦抛异常，catch 会返回错误串，但 vdRef2 已经是非空、displayId 还是 -1。
+             * 下一次 doCreate 的清理守卫是 `if (displayId > 0)` → 不销毁旧屏，
+             * 直接再建一块 —— 屏幕上就多出一块没人认领的 dsh-host。
+             */
+            displayId = newId;
 
             /* **不能等编码器出帧**（2026-12-02 修正）。
              *
@@ -293,7 +319,6 @@ public final class Main {
             encRef = enc;
             width = w;
             height = h;
-            displayId = newId;
             frameCount = 0;
             return null;
         } catch (Throwable t) {
@@ -404,12 +429,30 @@ public final class Main {
         t.start();
     }
 
-    private static void startHttp(final int port) {
+    /** 同步绑定端口，成功返回 ServerSocket，失败返回 null。
+     *
+     * **必须是同步的**（2026-12-08 对抗审查指出）：原来是先起线程再无条件打印
+     * "HOST_LISTEN"，绑定失败只在子线程里打 HOST_FAIL。调用方先看到 LISTEN
+     * 就以为成功了，实际端口没开 —— 这个假信号骗过排查很久。
+     */
+    private static ServerSocket bindHttp(int port) {
+        try {
+            ServerSocket ss = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
+            /* 把实际绑定到的地址打出来：日志说成功但外部看不到时，
+             * 要靠这一行区分「绑到别的地址」和「外部查询方式不对」。 */
+            System.out.println("HOST_BOUND " + ss.getLocalSocketAddress()
+                + " port=" + ss.getLocalPort() + " isBound=" + ss.isBound());
+            return ss;
+        } catch (Throwable t) {
+            System.out.println("HOST_BIND_FAIL " + port + " " + t);
+            return null;
+        }
+    }
+
+    private static void serveHttp(final ServerSocket ss) {
         new Thread(new Runnable() {
             @Override public void run() {
                 try {
-                    ServerSocket ss = new ServerSocket(port, 8,
-                            InetAddress.getByName("127.0.0.1"));
                     while (true) {
                         final Socket s = ss.accept();
                         new Thread(new Runnable() {
@@ -438,6 +481,10 @@ public final class Main {
                 int w = intParam(path, "w", 720);
                 int h = intParam(path, "h", 1592);
                 String err = doCreate(w, h);
+                /* **失败要进日志**：原来只写进 HTTP 响应体，宿主自己的日志里
+                 * 什么都没有，事后只剩「HOST_EXIT 空置超时」看不出原因
+                 *（2026-12-08 对抗审查指出）。 */
+                if (err != null) System.out.println("HOST_CREATE_FAIL http w=" + w + " h=" + h + " " + err);
                 if (err != null) { body = "{\"ok\":false,\"error\":\"" + esc(err) + "\"}"; code = 500; }
                 else body = statusJson();
             } else if (path.startsWith("/stream.h265")) {
