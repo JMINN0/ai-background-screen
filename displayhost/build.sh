@@ -26,6 +26,11 @@ java -cp "$SDK/r8.jar" com.android.tools.r8.D8 \
 [ -f build/classes.dex ] || { echo "❌ 没生成 dex"; exit 1; }
 echo "✅ build/classes.dex $(stat -c%s build/classes.dex) 字节"
 
+# **同步到 assets**：插件的 localDex() 第一个候选就是 screen/assets/displayhost.dex，
+# 不更新它，build 出来的东西永远不会被用到（2026-12-09 对抗审查抓到的真问题）。
+cp build/classes.dex ../screen/assets/displayhost.dex
+echo "✅ 已同步 screen/assets/displayhost.dex $(stat -c%s ../screen/assets/displayhost.dex) 字节"
+
 echo "推到设备"
 "$ADB" shell "mkdir -p /data/local/tmp/dshhost" 2>/dev/null
 "$ADB" push build/classes.dex /data/local/tmp/dshhost/displayhost.dex 2>&1 | tail -1

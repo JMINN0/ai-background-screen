@@ -244,14 +244,13 @@ public final class Main {
 
             vdRef2 = nvd;
             encRef = enc;
-            /* **displayId 必须和 vdRef2 同时赋值**（2026-12-08 对抗审查指出）。
+            /* **displayId 留到最后写，它是「提交点」**（2026-12-09 对抗审查修正）。
              *
-             * 原来 displayId = newId 在下面第 296 行，中间隔着解码器初始化。
-             * 那段一旦抛异常，catch 会返回错误串，但 vdRef2 已经是非空、displayId 还是 -1。
-             * 下一次 doCreate 的清理守卫是 `if (displayId > 0)` → 不销毁旧屏，
-             * 直接再建一块 —— 屏幕上就多出一块没人认领的 dsh-host。
+             * 我曾把它提到 vdRef2 旁边，想消灭「vdRef2 有值、displayId 还是 -1」的
+             * 脱节窗口。但那样 /status 会在解码器就绪前就报 ready:true 且 width=0，
+             * 别的会话据此判尺寸不符 → 降级 scrcpy → 反而又造出两块屏。
+             * 正确做法：保持最后写；异常时由 catch 清理半成品。
              */
-            displayId = newId;
 
             /* **不能等编码器出帧**（2026-12-02 修正）。
              *
@@ -319,9 +318,14 @@ public final class Main {
             encRef = enc;
             width = w;
             height = h;
+            displayId = newId;   // **提交点**：写下去就代表这块屏可用了
             frameCount = 0;
             return null;
         } catch (Throwable t) {
+            /* **异常时清理半成品**：vdRef2/encRef 可能已赋值但 displayId 还没写，
+             * 不清理会留下一块「在系统里、宿主不认」的屏，下次建屏再多一块。
+             * doDestroy 是 synchronized、同线程可重入（2026-12-09 对抗审查）。 */
+            try { if (vdRef2 != null) doDestroy(); } catch (Throwable ignore) { }
             Throwable r = t;
             while (r.getCause() != null && r.getCause() != r) r = r.getCause();
             return r.getClass().getSimpleName() + ": " + String.valueOf(r.getMessage()).split("\n")[0];

@@ -1339,7 +1339,9 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
   } catch { /* 查不到宿主就当没有，走正常建屏 */ }
 
   if (_hostGate) {
-    return { ok: false, why: _hostGate, hostGate: true };
+    /* **hint 必须一起给**：调用方（tools.js:113、2604）读的是 `.hint`，
+     * 只给 why 会显示成「建屏失败：undefined」（2026-12-09 对抗审查指出）。 */
+    return { ok: false, why: _hostGate, hint: _hostGate, hostGate: true };
   }
 
   try {
