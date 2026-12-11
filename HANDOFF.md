@@ -154,7 +154,14 @@ daemon 有 watchdog（`bin/watchdog.mjs`），但**DisplayHost 进程死了没�
 
 实测（子代理 2026-12-04）：`input -d <id> keyevent KEYCODE_HOME` 不会把
 虚拟屏上的 App 切到后台 —— HOME 是系统级的，会打到主屏。
-要把虚拟屏上的 App 移后台，得往那块屏投一个桌面（launcher）或者投另一个 App。
+**绝对不要投 launcher**（2026-12-11 事故：`am start --display N -n <launcher>` 会把
+**主屏的桌面任务搬走**，Quickstep 的手势服务跟着走，主屏上滑和多任务当场失灵）。
+
+正确做法（按推荐顺序）：
+1. `vdisplay_input { kind: "key", key: "KEYCODE_HOME" }` —— 插件会打开 overlay 包里的
+   `DesktopActivity`（虚拟屏专属桌面替身，普通 Activity，不碰主屏 home 任务）
+2. 投另一个**普通 App**（先确认它在主屏没有任务，否则也会 reparent）
+3. 什么都不做，保持当前 App
 
 ### 坑 7：`changed=false` 会误报
 

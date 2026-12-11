@@ -2718,7 +2718,50 @@ export async function reconnectControl() {
  *   · fresh —— 强制重开：先 force-stop 再启动。旧行为，会杀掉主屏实例。
  *     只有确实需要"干净启动"时才用（比如 App 状态坏了）。
  */
+/* **home/launcher 类包的黑名单查询**（2026-12-11 事故后加）。
+ *
+ * 系统桌面是 type=home 的全局单例：`am start --display N` 会把主屏那个
+ * task 直接 reparent 到虚拟屏，连带把 Quickstep 的手势服务搬走 ——
+ * 主屏上滑/多任务当场失灵，用户以为手机坏了。
+ *
+ * 这条护栏是硬拒绝，不做「尽力而为」。缓存 60 秒，避免每次 launch 都查。
+ */
+let _homePkgsCache = null;
+let _homePkgsAt = 0;
+async function homePackages() {
+  if (_homePkgsCache && Date.now() - _homePkgsAt < 60000) return _homePkgsCache;
+  const set = new Set();
+  try {
+    const out = await shell('cmd package query-activities -a android.intent.action.MAIN '
+      + '-c android.intent.category.HOME 2>/dev/null');
+    for (const line of String(out || '').split('\n')) {
+      const m = line.match(/packageName=([a-zA-Z0-9._]+)/);
+      if (m) set.add(m[1]);
+    }
+  } catch { /* 查不到就返回空集合，不让查询本身阻塞启动 */ }
+  _homePkgsCache = set;
+  _homePkgsAt = Date.now();
+  return set;
+}
+
 export async function launch(pkg, activity, mode = 'move') {
+  /* **硬拒绝把 home/launcher 投到虚拟屏**（2026-12-11 真实事故）。
+   * 这不是性能或体验问题，是会把用户主屏搞坏的操作。 */
+  try {
+    const homes = await homePackages();
+    if (homes.has(String(pkg || ''))) {
+      return {
+        ok: false, blocked: true, reason: 'home-package',
+        hint: `⛔ 拒绝：${pkg} 是系统桌面（type=home 的全局单例）。`
+          + '\n   把它投到虚拟屏会把**主屏那个任务搬走**，主屏的上滑手势和'
+          + '多任务随之失灵（2026-12-11 已发生过一次）。'
+          + '\n   要「回到桌面」请用 vdisplay_input { kind:"key", key:"KEYCODE_HOME" }，'
+          + '那会打开虚拟屏专属的桌面替身，不动主屏。'
+          + '\n   要离开当前 App，也可以直接 launch 另一个普通 App。',
+      };
+    }
+  } catch { /* 查询失败不阻塞正常启动 */ }
+
   // 投完 App 立刻把它的风控等级同步给浮窗（不等下一次 input）
   setTimeout(() => { try { syncRiskLevel(); } catch { /* ignore */ } }, 2500);
   const s = await start();
@@ -4907,8 +4950,39 @@ export async function input(kind, a = {}) {
     }
     if (!/^[\w\s.,:/@#%&*()\-+=?!']{0,400}$/.test(txt)) return withL3({ ok: false, hint: 'text 含不支持的字符' });
     cmd = `input -d ${d} text "${txt.replace(/["\\$`]/g, '')}"`;
-  } else if (kind === 'key') cmd = `input -d ${d} keyevent ${String(a.key || '').replace(/[^A-Z0-9_]/gi, '')}`;
-  else if (kind === 'paste') {
+  } else if (kind === 'key') {
+    const rawKey = String(a.key || '').replace(/[^A-Z0-9_]/g, '').toUpperCase();
+    /* **虚拟屏上的 HOME 要特殊处理**（2026-12-11 真机验证 + 事故复盘）。
+     *
+     * `input -d N keyevent KEYCODE_HOME` 对虚拟屏无效：HOME 由
+     * PhoneWindowManager 全局处理，只会作用于默认屏；虚拟屏没有绑定 home 活动。
+     *
+     * 而**不能**用系统 launcher 顶替：它是 type=home 的全局单例，
+     * `am start --display N` 会把主屏那个 task 直接搬走，连带把 Quickstep 的
+     * 手势服务一起搬走 —— 主屏上滑就此失灵（2026-12-11 真实事故）。
+     *
+     * 所以改用 overlay 包里那个普通 Activity（DesktopActivity）：
+     * 不声明 HOME、launchMode standard、主屏没有它的 task，投过去只会新建 task。
+     */
+    if ((rawKey === 'KEYCODE_HOME' || rawKey === 'KEYCODE_HOMEPAGE') && Number(d) !== 0) {
+      const r = await shell(`am start --display ${d} -n com.dsh.overlay/.DesktopActivity 2>&1`);
+      const out = String(r || '').trim();
+      if (/Starting:|Warning: Activity not started/.test(out)) {
+        return withL3({
+          ok: true, displayId: d,
+          text: `已在 display=${d} 回到桌面替身（不是系统桌面，系统桌面会搬走主屏任务）`
+            + `\n  ${out.split('\n')[0]}`,
+        });
+      }
+      /* 兜底：桌面替身没装（旧版 overlay APK）→ 如实说，别假装成功 */
+      return withL3({
+        ok: false, displayId: d,
+        hint: '虚拟屏上没有 HOME 可回：桌面替身启动失败（' + out.slice(0, 80) + '）。'
+          + '可以用 vdisplay_launch 投另一个 App 把当前 App 顶到后台。',
+      });
+    }
+    cmd = `input -d ${d} keyevent ${rawKey}`;
+  } else if (kind === 'paste') {
     // 两种用法，行为不同：
     //  带 text  → 发 SET_CLIPBOARD(paste=1)，**server 自己会粘一次**，不能再补 keyevent，
     //             否则内容会粘两遍（复核实测：ZQ中文 → ZQ中文ZQ中文）。
