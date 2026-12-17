@@ -1052,12 +1052,15 @@ public class OverlayService extends Service {
             long mtime = f.lastModified();
             want = mtime > 0 && System.currentTimeMillis() - mtime < KEEPAWAKE_TTL_MS;
         } catch (Throwable t) { want = false; }
-        if (want == keepAwakeApplied) return;
         keepAwakeApplied = want;
         for (Win w : wins.values()) {
             if (w == null || w.lp == null || w.root == null) continue;
-            if (want) w.lp.flags |= android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
-            else w.lp.flags &= ~android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+            int flags = w.lp.flags;
+            int nextFlags = want
+                    ? (flags | android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    : (flags & ~android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+            if (nextFlags == flags) continue;
+            w.lp.flags = nextFlags;
             try { wm.updateViewLayout(w.root, w.lp); } catch (Throwable t) { }
         }
     }
@@ -1361,9 +1364,10 @@ public class OverlayService extends Service {
              * 只做其中一条都还会漏：单加 flag，窗口盖住边缘时照样抢；
              * 单挪位置，用户一拖动又回到边缘。
              */
-            lp = new WindowManager.LayoutParams(w0, h0, type,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
-                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            int lpFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                    | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL;
+            if (keepAwakeApplied) lpFlags |= WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON;
+            lp = new WindowManager.LayoutParams(w0, h0, type, lpFlags,
                     android.graphics.PixelFormat.TRANSLUCENT);
             lp.gravity = Gravity.TOP | Gravity.START;
 

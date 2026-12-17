@@ -43,7 +43,7 @@
 
 | 模块 | 行数 | 职责 | 关键约束 |
 |---|---:|---|---|
-| `screen/src/` | 11,161 | 虚拟屏核心 + 40 个工具 | 跑在 proot，**读设备文件必须走 adb** |
+| `screen/src/` | 11,161 | 虚拟屏核心 + 49 个工具 | 跑在 proot，**读设备文件必须走 adb** |
 | `screen/bin/` | 2,435 | CLI / daemon / MCP server | 三种入口，共用同一套工具 |
 | `overlay/src/` | 3,079 | 浮窗 APK（Java） | 独立进程，只能通过 HTTP 说话 |
 | `framesrv/src/` | 1,058 | 取帧服务（Java） | 由 app_process 跑，随屏生死 |
@@ -325,8 +325,8 @@ adb shell "getprop debug.sf.enable_hwc_vds"   # 应该是 0
 screen/
 ├── src/
 │   ├── vd.js          虚拟屏核心（建屏/复用/输入/截图/边缘状态）
-│   ├── tools.js       40 个工具的实现
-│   ├── tool-spec.js   40 个工具的契约（描述/参数）
+│   ├── tools.js       49 个工具的实现
+│   ├── tool-spec.js   49 个工具的契约（描述/参数）
 │   ├── index.js       插件入口（注册工具）
 │   ├── stream.js      推流生命周期
 │   ├── framesrv.js    取帧进程管理

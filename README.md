@@ -91,7 +91,7 @@
 | 在同一台手机上跑第二个 App 实例 | 用户主屏继续用，AI 在后台操作 |
 | 点击 / 滑动 / 长按 / 双指 | 支持 60Hz 连续按住（游戏摇杆）、多指手势 |
 | 中文输入 | 走「写剪贴板 + KEYCODE_PASTE」，不弹输入法 |
-| 截图 / OCR / 模板匹配 / 颜色检测 | 40 个工具，见工具清单 |
+| 截图 / OCR / 模板匹配 / 颜色检测 | 49 个工具，见工具清单 |
 | 3D 游戏渲染 | 依赖设备 `vendor.display.vds_allow_hwc=1` |
 | 多块屏 | 最多受设备内存限制（每块约 75-185MB） |
 | 实时看画面 | MJPEG 推流到浮窗，变化即出帧 |
@@ -419,7 +419,7 @@ node screen/bin/vdisplay.mjs stop --forceStopApps
 
 **症状**：自检全绿或者部分绿，但 `shot` 截出一张纯黑的图，OCR 读到 0 行，浮窗里也是黑的。
 
-**先分清三种黑屏，处理办法完全不同：**
+**先看 `status` 怎么说，再判断黑屏属于哪一种：**
 
 ```bash
 node screen/bin/vdisplay.mjs status
@@ -427,10 +427,9 @@ node screen/bin/vdisplay.mjs status
 
 | `status` 说 | 含义 | 怎么办 |
 |---|---|---|
-| `⚠️ 这块屏处于僵尸态（任务还在但没焦点、渲染纯黑）` | 手机锁过屏，虚拟屏醒了没恢复 | `stop` → `start` **重建**。重拉 App 没用 |
 | `⚠️ 这块屏上已经没有 App 了` | App 被划掉或者崩了 | 重新 `launch`。这是黑屏，不是「加载中」 |
 | `虚拟屏没有在运行` | 屏没了 | `start` |
-| 屏在跑、App 也在，但图就是黑的 | 见下面的 state OFF | 继续看 |
+| 屏在跑、`屏上 App：…` 也在，但图就是黑的 | 可能是手机锁屏后虚拟屏没恢复（旧文档叫僵尸态），也可能是 `FLAG_SECURE`（银行/DRM）或黑屏加载页。`status` 只按任务数报有没有 App，不再单列僵尸态，也不会自动重建 | 先用 `vdisplay_probe_secure` 排除安全窗口、确认不是加载页；确认是锁屏后状态就 `stop` → `start` **重建**（重拉 App 没用）；再不行看下面的 state OFF |
 
 **state OFF 是什么**：虚拟屏在系统里建成功了，但系统**没给它上电**。
 App 渲染不出来，画面自然全黑。`start` 会直接拦下来并告诉你是谁：
@@ -481,7 +480,7 @@ adb -s 127.0.0.1:5555 shell dumpsys SurfaceFlinger --display-id | grep "Virtual 
 ┌─────────────────────────────────────────────────────────────┐
 │ Node 侧（插件 / CLI / MCP，三种入口共用一套工具）              │
 │                                                             │
-│  tools.js ── 40 个工具 ──┐                                  │
+│  tools.js ── 49 个工具 ──┐                                  │
 │  vd.js   ── 虚拟屏核心 ──┤                                  │
 │  pool.js ── 多屏管理    ──┤                                  │
 │  stream.js ─ 推流       ──┘                                  │
@@ -498,7 +497,7 @@ adb -s 127.0.0.1:5555 shell dumpsys SurfaceFlinger --display-id | grep "Virtual 
 
 | 组件 | 语言 | 干什么 | 关键约束 |
 |---|---|---|---|
-| `screen/` | JS | 插件入口、40 个工具、虚拟屏生命周期 | 跑在 proot，读设备文件必须走 adb |
+| `screen/` | JS | 插件入口、49 个工具、虚拟屏生命周期 | 跑在 proot，读设备文件必须走 adb |
 | `overlay/` | Java | 浮窗、画面显示、边缘灯效 | 独立 APK，跟插件进程隔离 |
 | `framesrv/` | Java | ImageReader 取帧 + HTTP 服务 | 必须由PID 存活绑定的虚拟屏驱动 |
 | `web/` | JS | 浏览器控制（CDP） | 同一套思路的另一个应用 |

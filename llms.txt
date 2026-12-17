@@ -1,7 +1,7 @@
 # AI 虚拟屏 — 让 AI 在另一块屏上操作手机，你的手机还是你的
 
 > 仓库：https://github.com/JMINN0/ai-background-screen
-> npm 包名与 bundle id 都是 `ai-background-screen`（当前 `0.2.2`，`latest`）。
+> npm 包名与 bundle id 都是 `ai-background-screen`（当前 `0.9.2`，`latest`）。
 > 旧包名 `offscreen-android`（`0.1.2`）已 deprecate，提示「已改名为 ai-background-screen」。
 > 配套的 adb 插件：`android-adb-direct`（`0.2.0`）。
 
@@ -43,7 +43,7 @@ SurfaceFlinger 图层、独立的窗口栈、独立的输入焦点。物理屏�
 - 截屏、找文字（OCR）、模板匹配、点击、滑动、输入、长按
 - 浏览器通过 CDP 直接操控（不点屏幕，零打扰）
 - 不依赖 DSH Go：`screen/bin/mcp-server.mjs` 是独立 MCP server（stdio），
-  暴露 38 个工具（40 个减掉 2 个只给 DSH Go 胶囊用的推流工具），可直接接 Claude Desktop / Cursor 这类宿主
+  暴露 47 个工具（49 个减掉 2 个只给 DSH Go 胶囊用的推流工具），可直接接 Claude Desktop / Cursor 这类宿主
 
 ## 不能做什么（重要）
 
@@ -121,6 +121,6 @@ bash framesrv/build.sh     # 重编取帧服务 dex → screen/assets/framesrv.d
 
 ## 许可证与状态
 
-- 状态：**实验性（v0.2.2）**，核心链路已跑通，但有多项功能是半成品
+- 状态：**实验性（v0.9.2）**，核心链路已跑通，但有多项功能是半成品
 - 平台：Android 12+（实测 Android 16 / 红魔 NX809J）
 - 许可证：见 [LICENSE](LICENSE)

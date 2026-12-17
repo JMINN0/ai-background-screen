@@ -321,10 +321,11 @@ export async function destroy(a = {}, oo = {}) {
    * 一直去连一个没人监听的端口 —— 多建几块屏再关就攒一堆僵尸窗口。
    * 只关这一块的（按 displayId 查端口），不要全关。
    */
+  const dispId = s.ctx?.displayId;
+  let p = 0;
   try {
     const T = await import('./tools.js');
-    const dispId = s.ctx?.displayId;
-    const p = dispId != null ? (T.screenPorts?.get?.(Number(dispId)) || 0) : 0;
+    p = dispId != null ? (T.screenPorts?.get?.(Number(dispId)) || 0) : 0;
     try { await T.overlayStop(p || undefined, 'pool-destroy'); } catch { /* 窗口本来就不在 */ }
   } catch { /* tools 加载失败不阻塞销毁 */ }
 
@@ -333,7 +334,6 @@ export async function destroy(a = {}, oo = {}) {
    * 会把其它池屏的推流一起停掉。 */
   try {
     const fsrv = await import('./framesrv.js');
-    const dispId = s.ctx?.displayId;
     await fsrv.stop(dispId != null ? Number(dispId) : undefined);
   } catch { /* 推流本来就没起 */ }
 
@@ -343,6 +343,16 @@ export async function destroy(a = {}, oo = {}) {
   } catch { /* 尽力而为 */ }
   screens.delete(screenId);
   savePool();   // 池的身份要能跨进程重启（原来这函数没人调）
+  try {
+    if (dispId != null) {
+      const stream = await import('./stream.js');
+      const fr = await stream.forgetDisplay(Number(dispId), p);
+      if (fr?.remaining === 0) {
+        await stream.stop().catch(() => {});
+        await stream.forgetDisplay(null, 0).catch(() => {});
+      }
+    }
+  } catch { /* stream 状态清理失败不影响销毁 */ }
 
   // 活动上下文被销毁了，切到剩下的任意一块（或重置）
   const rest = [...screens.values()];

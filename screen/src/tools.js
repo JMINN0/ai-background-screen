@@ -37,6 +37,27 @@ function _flushProf(tag) {
   _prof.marks = []; _prof.t0 = 0;
 }
 
+/**
+ * 建屏/投屏后检查主屏焦点：轮询到焦点不再落在本屏（最多 6s），避免把
+ * 转场期间 1.5s 的瞬时抢焦点误报成"被虚拟屏抢走"。
+ */
+async function topFocusCheck(ourDisplayId, maxWaitMs = 6000) {
+  const our = Number(ourDisplayId) || 0;
+  if (!our) return { id: -1, own: false };
+  const t0 = Date.now();
+  let id = -1;
+  do {
+    try {
+      const raw = await vd.shell('dumpsys window 2>/dev/null | grep -m1 "mTopFocusedDisplayId"');
+      const m = String(raw || '').match(/mTopFocusedDisplayId=(\d+)/);
+      id = m ? Number(m[1]) : -1;
+    } catch { return { id: -1, own: false }; }
+    if (id !== our) return { id, own: false };
+    await vd.sleep(250);
+  } while (Date.now() - t0 < maxWaitMs);
+  return { id, own: id === our };
+}
+
 export async function start(args) {
   _mark('entry');
   try {
@@ -59,7 +80,7 @@ async function _start(args) {
       try { console.error('[dsh-screen] 后台屏空闲超时设为 ' + r.minutes + ' 分钟'); } catch { /* ignore */ }
     }
   }
-  const r = await vd.start({
+  const startArgs = {
     width: Number(args?.width) || 0,       // 0 = 自动按物理屏比例
     height: Number(args?.height) || 0,
     dpi: Number(args?.dpi) || 320,
@@ -82,7 +103,8 @@ async function _start(args) {
      * 所以默认仍是 hide（不打扰用户优先），需要输入中文时显式传 ime:"local"。
      */
     imePolicy: args?.ime === 'local' ? 'local' : 'hide',
-  });
+  };
+  const r = await vd.start(startArgs);
   /* **state OFF 要自动重试，不要直接甩给调用方**（2026-12-02 修）。
    *
    * 实测踩到：子代理拿到「建屏失败：state OFF」后反复重试，
@@ -93,14 +115,15 @@ async function _start(args) {
    * 重试仍失败才如实报错。
    */
   let _r = r;
-  if (!_r.ok && String(_r.displayState || _r.hint || '').includes('OFF')) {
+  const _wasOff = !_r.ok && String(_r.displayState || _r.hint || '').includes('OFF');
+  if (_wasOff) {
     for (let attempt = 1; attempt <= 2; attempt += 1) {
       console.error('[tools] 屏 state OFF，自动重试 ' + attempt + '/2');
       /* 先清掉僵尸屏再建，否则大概率还是 OFF */
       try { await vd.stop({ forceStopApps: false }); } catch { /* ignore */ }
       await new Promise((res) => setTimeout(res, 2500));
       try {
-        _r = await vd.start({ width, height, dpi, systemDecorations, hwc });
+        _r = await vd.start(startArgs);
       } catch (e) { _r = { ok: false, hint: String(e?.message || e) }; }
       if (_r.ok) {
         console.error('[tools] 重试成功（第 ' + attempt + ' 次）');
@@ -110,8 +133,9 @@ async function _start(args) {
   }
   if (!_r.ok) {
     return {
+      ok: false,
       text: `建屏失败：${_r.hint}`
-        + (String(_r.displayState || '').includes('OFF')
+        + (_wasOff || String(_r.displayState || _r.hint || '').includes('OFF')
           ? '\n\n⚠️ 已自动重试 2 次仍然 state OFF。这是系统资源问题，'
             + '不是操作错误。建议：① 稍等 30 秒再试；② 如果反复出现，重启手机。'
           : ''),
@@ -226,7 +250,7 @@ async function _start(args) {
      * 调用方显式传了 pkg 的仍然优先（那是明确的意图）。
      */
     const _restoredPkgs = Array.isArray(r.restoredApps?.restored) ? r.restoredApps.restored : [];
-    const _skipAutoCast = !args?.pkg && _restoredPkgs.length > 0;
+    const _skipAutoCast = args?.noAutoCast === true || (!args?.pkg && _restoredPkgs.length > 0);
     let castPkg = args?.pkg || null;
     const _tried = [];
     if (!castPkg && !_skipAutoCast) {
@@ -301,6 +325,7 @@ async function _start(args) {
          * 于是复检用新屏的 running 判旧 id「存在」（假通过），
          * 又按旧 id 的端口查推流（真失败），结果自相矛盾。 */
         const recheckId = repairCtx.newDisplayId || r.displayId;
+        r.displayId = recheckId;   // 自动修复可能重建了屏，后续焦点检查和返回值都用新屏
         parts.push('复检（displayId=' + recheckId + '）…');
         sc = await selfCheck({ displayId: recheckId, expectPkg: castPkg || undefined });
         for (const c of sc.checks) {
@@ -386,16 +411,10 @@ async function _start(args) {
    * 那样会把虚拟屏的 App 投到用户主屏上（用户当场发现）。
    */
   try {
-    /* **等 1.5 秒再判**：转场期间焦点会短暂落在虚拟屏上，之后自己回主屏。
-     * 2026-11-27 实测：刚投完查到 display=1335，但 3 秒后变回 0。
-     * 立即判断会造成误报。 */
-    await vd.sleep(1500);
-    const _top = await vd.shell('dumpsys window 2>/dev/null | grep -m1 "mTopFocusedDisplayId"');
-    const _tm = String(_top || "").match(/mTopFocusedDisplayId=(\d+)/);
-    const _td = _tm ? Number(_tm[1]) : -1;
-    if (_td > 0) {
+    const _fw = await topFocusCheck(Number(r.displayId));
+    if (_fw.own) {
       parts.push("");
-      parts.push("⚠️ 主屏输入焦点被虚拟屏抢走了（顶层焦点屏 = display " + _td + "）。");
+      parts.push("⚠️ 主屏输入焦点被虚拟屏抢走了（顶层焦点屏 = display " + _fw.id + "）。");
       parts.push("   影响：用户按返回键/菜单键/方向键时，事件会落到虚拟屏的 App 上。");
       parts.push("   这是 Android 的焦点仲裁机制，不是插件坏了 —— 已知限制。");
       parts.push("   恢复：告诉用户「点一下主屏任意界面就好」。**不要自己 am start**（会把 App 投到主屏）。");
@@ -403,7 +422,7 @@ async function _start(args) {
   } catch { /* 查不到不影响建屏结果 */ }
 
   /* 结构化字段：调用方不该只能从文本里正则解析 displayId（2026-12-05）。 */
-  return { text: parts.join('\n'), displayId: r.displayId, port: sc?.port || 0 };
+  return { ok: true, text: parts.join('\n'), displayId: r.displayId, port: sc?.port || 0 };
 }
 
 /**
@@ -989,49 +1008,33 @@ function safeActivity(a) {
   return /^[A-Za-z_$][\w.$]*$/.test(t) ? t : '';
 }
 
-export async function launch(args) {
-  try { stream.setState('acting'); } catch { /* ignore */ }
-  try { vd.touchWorking(); void vd.flushAutoEdge('working')?.catch?.(() => {}); } catch { /* ignore */ }
-  const pkg = String(args?.pkg || '').trim();
-  if (!/^[a-z][\w.]*$/i.test(pkg)) return { text: 'pkg 看起来不是合法包名。' };
-  const act = safeActivity(args?.activity);
-  if (args?.activity && !act) {
-    return { text: 'activity 名不合法（只允许字母数字下划线和点，不能有分号空格等）。' };
-  }
-  const mode = (args?.mode === 'fresh') ? 'fresh' : 'move';
-  /* ═══ 投屏时就定级（2026-11-28 合并）═══════════════════════
-   *
-   * 用户要求：「启用 app 的同时就已经输入了风控等级」。
-   *
-   * **为什么必须在 vd.launch() 之前**：
-   * 投屏要 60-120 秒（建屏+启动），这期间 input 照样能调，
-   * 而它读的是 _riskAssessment（全局单值）。
-   * 如果等 launch 返回再写等级，整个投屏过程都在用**上一个 App 的等级**
-   * 或者「未评估」的 L3 保守档 —— 那几十秒的点击可能已经出事了。
-   *
-   * setRiskAssessment 是同步纯内存操作（毫秒级），放前面没有代价。
-   */
-  let _launchLevel = null;
-  let _launchLevelSource = "";
+/**
+ * 投屏/打开 App 前定风控等级（写 vd 的全局 _riskAssessment）。
+ *
+ * 用户要求「启用 app 的同时就已经输入了风控等级」。必须在 vd.launch() 之前
+ * 调用：投屏要 60-120 秒，期间 input 照样能调，而它读的是全局单值；等返回
+ * 再写等级会让整个投屏过程都在用上一个 App 的等级或未评估 L3。
+ * 返回 { level, source }，没定级时为空。
+ */
+async function assessLaunchRisk(pkg, args) {
+  let level = null;
+  let source = '';
   try {
     const wantRaw = args?.level;
-    if (wantRaw != null && String(wantRaw).trim() !== "") {
+    if (wantRaw != null && String(wantRaw).trim() !== '') {
       const norm = String(wantRaw).trim().toUpperCase();
       const lv = norm === '?' ? '?' : ('L' + norm.replace(/^L/, ''));
       if (lv === '?' || /^L[0-5]$/.test(lv)) {
         const res = vd.setRiskAssessment({ pkg, level: lv, reason: args?.reason });
         if (res && res.ok) {
-          _launchLevel = lv;
-          _launchLevelSource = "AI 指定";
+          level = lv;
+          source = 'AI 指定';
         }
       }
     }
-    /* **没传 level：查表给建议值**（不假装是 AI 判断的，标来源）。
-     * 表里也没有 → 保持未评估，input 会按 L3 保守档走。
-     */
-    if (!_launchLevel) {
-      /* **用 riskCheck 查表**（同文件函数，直接调）。
-       * 表里没有这个包 → 它返回 unknown_level。 */
+    /* 没传 level：查表给建议值（不假装是 AI 判断的，标来源）。
+     * 表里也没有 → 保持未评估，input 会按 L3 保守档走。 */
+    if (!level) {
       let refLv = null;
       try {
         const ref = await riskCheck(pkg);
@@ -1041,15 +1044,32 @@ export async function launch(args) {
         const lv = 'L' + refLv;
         const res = vd.setRiskAssessment({ pkg, level: lv });
         if (res && res.ok) {
-          _launchLevel = lv;
-          _launchLevelSource = "查表建议";
+          level = lv;
+          source = '查表建议';
         }
       }
     }
   } catch { /* 定级失败不阻塞投屏，但要如实说 */ }
-  
+  return { level, source };
+}
+
+export async function launch(args) {
+  try { stream.setState('acting'); } catch { /* ignore */ }
+  try { vd.touchWorking(); void vd.flushAutoEdge('working')?.catch?.(() => {}); } catch { /* ignore */ }
+  const pkg = String(args?.pkg || '').trim();
+  if (!/^[a-z][\w.]*$/i.test(pkg)) return { ok: false, text: 'pkg 看起来不是合法包名。' };
+  const act = safeActivity(args?.activity);
+  if (args?.activity && !act) {
+    return { ok: false, text: 'activity 名不合法（只允许字母数字下划线和点，不能有分号空格等）。' };
+  }
+  const mode = (args?.mode === 'fresh') ? 'fresh' : 'move';
+  /* 投屏时就定级（2026-11-28 合并，2026-12-17 抽成 assessLaunchRisk 供 open 复用）。 */
+  const _risk = await assessLaunchRisk(pkg, args);
+  const _launchLevel = _risk.level;
+  const _launchLevelSource = _risk.source;
+
   const r = await vd.launch(pkg, act, mode);
-  if (!r.displayId) return { text: `投屏失败：${r.hint}` };
+  if (!r.displayId) return { ok: false, text: `投屏失败：${r.hint}` };
   const lines = [
     `投到虚拟屏 display=${r.displayId}`,
     mode === 'move'
@@ -1115,13 +1135,10 @@ export async function launch(args) {
    * **不要自动 am start 恢复** —— 2026-11-27 踩过：会把虚拟屏的 App 投到主屏。
    */
   try {
-    await vd.sleep(1500);   // 同上：避开转场期间的瞬时抢焦点
-    const _t2 = await vd.shell('dumpsys window 2>/dev/null | grep -m1 "mTopFocusedDisplayId"');
-    const _m2 = String(_t2 || "").match(/mTopFocusedDisplayId=(\d+)/);
-    const _d2 = _m2 ? Number(_m2[1]) : -1;
-    if (_d2 > 0) {
+    const _fw = await topFocusCheck(Number(r.displayId));
+    if (_fw.own) {
       lines.push("");
-      lines.push("⚠️ 主屏输入焦点被虚拟屏抢走了（顶层焦点屏 = display " + _d2 + "）。");
+      lines.push("⚠️ 主屏输入焦点被虚拟屏抢走了（顶层焦点屏 = display " + _fw.id + "）。");
       lines.push("   影响：用户按返回键/菜单键/方向键时，事件会落到虚拟屏的 App 上。");
       lines.push("   这是 Android 的焦点仲裁机制，不是插件坏了。");
       lines.push("   恢复：告诉用户「点一下主屏任意界面就好」。**不要自己 am start**（会把 App 投到主屏）。");
@@ -1129,6 +1146,61 @@ export async function launch(args) {
   } catch { /* 查不到不影响投屏结果 */ }
 
   return { text: lines.join('\n') };
+}
+
+/** 在虚拟屏上打开一个 URI / 深链（VIEW Intent）。 */
+export async function open(args) {
+  try { stream.setState('acting'); } catch { /* ignore */ }
+  try { vd.touchWorking(); void vd.flushAutoEdge('working')?.catch?.(() => {}); } catch { /* ignore */ }
+  const uri = String(args?.uri || '').trim();
+  if (!/^(https?|market):\/\//i.test(uri) || uri.length > 2048 || /[\x00-\x1f]/.test(uri)) {
+    return { ok: false, text: 'uri 不合法：只支持 http://、https://、market://，长度不超过 2048，不能含控制字符。' };
+  }
+  let pkg = String(args?.pkg || '').trim();
+  const q = "'" + uri.replace(/'/g, "'\\''") + "'";
+  if (!pkg) {
+    try {
+      const raw = await vd.shell(`cmd package resolve-activity --brief -a android.intent.action.VIEW -d ${q} 2>/dev/null | tail -1`);
+      const m = String(raw || '').trim().match(/^([\w.]+)\/([\w.$]+)$/);
+      /* **ResolverActivity 不是实际处理 URI 的 App**（2026-12-16 真机踩到：
+       * 系统对 market:// 返回 android/com.android.internal.app.ResolverActivityZTE，
+       * 把 android 当 pkg 传给 `am start -p` 会让它必报 unable to resolve）。 */
+      if (m && m[1] !== 'android' && !/ResolverActivity/i.test(m[2])) pkg = m[1];
+    } catch { /* 解析失败就用报错提示 pkg */ }
+  }
+  if (!/^[a-z][\w.]*$/i.test(pkg) || pkg === 'android') {
+    return { ok: false, text: '打开失败：解析不到唯一处理这个 URI 的 App（系统返回了选择器或多个候选）。请传 pkg（例如 com.android.vending 或浏览器包名）。' };
+  }
+  /* 和 launch 一样，在投屏前先定级：open 也会把一个 App 带到前台，
+   * 后续 input 读的是同一份全局风控等级（2026-12-17 审查 P3-4）。 */
+  const _risk = await assessLaunchRisk(pkg, args);
+  const r = await vd.launch(pkg, '', 'move', uri);
+  const outText = String(r.out || '').trim();
+  const startFailed = /(^|\n)\s*(Error|Exception|Bad component|No activities found|Activity not started)/i.test(outText);
+  if (!r.displayId || startFailed) {
+    return { ok: false, text: `打开失败：${r.hint || outText.slice(0, 300) || '未知'}` + (outText ? `\n原始输出：${outText.slice(0, 300)}` : ''),
+      displayId: r.displayId, pkg, uri, landedOnVd: r.landedOnVd };
+  }
+  const lines = [
+    `已在虚拟屏 display=${r.displayId} 发出打开请求：${uri}`,
+    `目标包：${pkg}；${r.landedOnVd ? '已确认目标屏前台包含该 App' : '3 秒内未确认目标屏前台（可能仍在加载，请用 vdisplay_status/vdisplay_ui 复查）'}`,
+  ];
+  if (_risk.level) {
+    lines.push(`风控等级：${_risk.level}（${_risk.source}）→ 后续注入按这一档的参数执行`);
+    if (_risk.source === '查表建议') {
+      lines.push('   这是 risk.json 的建议值，不是你判断的。要改就传 level 参数。');
+    }
+  } else {
+    lines.push('风控等级：未定级 → 注入会按 L3 保守档执行（慢但安全）');
+    lines.push('   建议这次调用就传 level 参数，别再单独调一次。');
+  }
+  if (r.mainChanged) lines.push('⚠️ 主屏前台变了，请按 vdisplay_launch 的提示处理。');
+  const _remind = riskReminder(pkg);
+  if (_remind) lines.push(_remind);
+  return {
+    text: lines.join('\n'),
+    displayId: r.displayId, pkg, uri, landedOnVd: r.landedOnVd, mainChanged: r.mainChanged,
+  };
 }
 
 /**
@@ -1148,7 +1220,7 @@ export async function ui(args = {}) {
   const U = await import('./ui-tree.js');
   const st = await vd.status().catch(() => null);
   const disp = Number(args?.displayId || (st && st.displayId) || 0);
-  if (!disp) return { text: '还没有虚拟屏。先调 vdisplay_start。' };
+  if (!disp) return { ok: false, text: '还没有虚拟屏。先调 vdisplay_start。' };
 
   let raw = '';
   try {
@@ -1409,7 +1481,7 @@ export async function input(args) {
      * 批量连续操作时传 shotAfter:false 可关。
      */
     const _wantShot = args?.shotAfter !== false;   // 默认 true
-    if (r.ok !== false && _wantShot) {
+    if (_wantShot && r.blocked !== true && (r.ok !== false || r.changed === false)) {
     /* **改用 9 格连拍**（2026-12-03 改）。
      *
      * 单张截图只有「现在」，看不出「点之前 → 点之后」；burstCapture 一次给 3x3=9 格，
@@ -1544,7 +1616,7 @@ export async function input(args) {
       displayId: r.displayId,
     };
   }
-  if (!r.ok && r.hint) return { text: `注入失败：${r.hint}` + _riskWarn + _l3Warn + _mainTip };
+  if (!r.ok && r.hint) return { ok: false, hint: r.hint, text: `注入失败：${r.hint}` + shotInfo + _riskWarn + _l3Warn + _mainTip };
   const tail = r.out ? `（${r.out}）` : '';
   /* **每次注入都带一句风控状态。**
    * 2026-11-26：隔壁 AI 操作拼多多 85 次，一次 vdisplay_risk 都没调，
@@ -1683,7 +1755,7 @@ export async function shot(args) {
       cropPx,
       region,
     });
-    if (!r.ok) return { text: `截图失败：${r.hint}` };
+    if (!r.ok) return { ok: false, text: `截图失败：${r.hint}` };
     /* 记下图片尺寸，供 input() 判断 x/y 是不是「图里的像素」 */
     _lastShotImgW = Number(r.imageWidth) || 0;
     _lastShotImgH = Number(r.imageHeight) || 0;
@@ -1741,7 +1813,6 @@ export async function shot(args) {
      * 一条 ffmpeg 解码，还能回溯「操作前」的帧。
      */
     lines.push('想看"刚才发生了什么"用 **vdisplay_burst**（读视频缓冲，能抓到转场，约 350ms）。');
-    lines.push('`frames=9` 这条老路只有 2fps，画面在动也可能采到重复帧 —— 不推荐。');
     return { text: lines.join('\n'), path: r.path, width: r.width, height: r.height };
   }
 
@@ -1753,7 +1824,7 @@ export async function shot(args) {
    * 现在统一用 vdisplay_burst（读视频缓冲 20-60fps，能回溯操作前）。
    * 两个都留会让 AI 选错慢的那个。
    */
-  return { text: '多帧模式已移除。要看「刚才发生了什么」请用 vdisplay_burst。' };
+  return { ok: false, text: '多帧模式已移除。要看「刚才发生了什么」请用 vdisplay_burst。' };
 }
 
 export async function mainShot(args) {
@@ -1762,7 +1833,7 @@ export async function mainShot(args) {
     width: Number(args?.width) || 540,
     format: args?.format === 'png' ? 'png' : 'jpeg',
   });
-  if (!r.ok) return { text: `主屏截图失败：${r.hint}` };
+  if (!r.ok) return { ok: false, text: `主屏截图失败：${r.hint}` };
   return { text: `主屏截图：${r.path}\n主屏当前焦点：${focus || '(未测到)'}` };
 }
 
@@ -1811,7 +1882,7 @@ export async function status() {
           const n = String(d);
           if (n === '0') return '0(主屏)';
           if (n === String(st.displayId)) return n + '(当前)';
-          return n + '(未识别)';
+          return n + '(其它屏：可能是推流镜像/旧屏，来源未确认)';
         });
         return '\n所有屏：' + labeled.join('  ');
       })()
@@ -1846,7 +1917,16 @@ export async function stop(args) {
   try {
     const poolMod = await import('./pool.js');
     const pi = poolMod.info ? poolMod.info() : null;
-    otherAlive = Number(pi?.count ?? pi?.screens?.length ?? 0) || 0;
+    /* 计数必须排除正在停的这块屏（2026-12-17 审查 P2-3）：pool.info().count
+     * 包含当前屏，单屏停屏时 count===1 → otherAlive=1 → 不调 stream.stop()，
+     * 留下继续运行的推流定时器/stream.json。按 displayId 排除后计数。 */
+    const list = Array.isArray(pi?.screens) ? pi.screens : null;
+    if (list) {
+      const cur = Number(stopDisp) || 0;
+      otherAlive = list.filter((s) => Number(s?.displayId) !== cur).length;
+    } else {
+      otherAlive = Number(pi?.count ?? 0) || 0;
+    }
   } catch { /* ignore */ }
   if (otherAlive <= 0) await stream.stop().catch(() => {});
   /* **all=true 时把残留的 framesrv 全清掉。**
@@ -1860,6 +1940,16 @@ export async function stop(args) {
     } catch { /* 清不掉不影响主流程 */ }
   }
   const r = await vd.stop({ forceStopApps: args?.forceStopApps === true });
+  // **停屏后把这页从 stream.json 里摘掉**（按屏过滤；没别的屏了才清空并标 not running）。
+  try {
+    if (stopDisp != null || args?.all === true) {
+      const fr = await stream.forgetDisplay?.(stopDisp ?? null, stopPort || 0);
+      if (fr && fr.ok && fr.changed && fr.remaining === 0 && otherAlive <= 0) {
+        await stream.stop?.().catch(() => {});
+        await stream.forgetDisplay?.(null, 0).catch(() => {});
+      }
+    }
+  } catch { /* 状态清理失败不影响停屏 */ }
   const lines = ['虚拟屏已销毁。'];
   if (r.killed?.length) lines.push(`已清理后台 App：${r.killed.join('、')}`);
   if (r.hint) lines.push(r.hint);
@@ -2472,6 +2562,10 @@ export function invalidateWindowDump() { _winDumpCache = { at: 0, text: '' }; }
 
 export async function windowState(port) {
   const out = { exists: false, shown: false, collapsed: null, x: null, y: null, w: null, h: null, port: null };
+  /* daemon 的 runTool 会把整个参数对象传进来（{port, __clientId}），
+   * 插件入口传的是数字；两种形状都要认，否则 MCP/CLI 的 vdisplay_window
+   * 会拼出 `dsh-overlay:[object Object][^0-9]` 永远返回 exists:false（2026-12-17 审查）。 */
+  const portNum = Number(typeof port === 'object' && port !== null ? port.port : port) || 0;
   try {
     /* **按 `Window #` 切块，只取包含目标端口的那一块。**
      *
@@ -2479,7 +2573,7 @@ export async function windowState(port) {
      * 而一个 window block 有 30~50 行 —— 25 行不够，
      * 会串到**下一个窗口**的 `Surface: shown=`，于是误报「浮窗被藏」。
      */
-    const pat = port ? `dsh-overlay:${port}[^0-9]` : 'dsh-overlay:';
+    const pat = portNum ? `dsh-overlay:${portNum}[^0-9]` : 'dsh-overlay:';
       /* **不要 grep 过滤，直接拿完整 dumpsys。**
        *
        * 2026-11-25 用户报「我最小化了，AI 不知道」。
@@ -2764,21 +2858,15 @@ export async function streamStop(args) {
       stopped = !(r && r.ok === false);
     } catch { stopped = false; }
     screenPorts.delete(oneId);
-    // **从 stream.json 的 screens 里摘掉它**，否则胶囊/诊断会看到已经不存在的屏
-    try {
-      const { readFile, writeFile } = await import('node:fs/promises');
-      const { homedir } = await import('node:os');
-      const { join } = await import('node:path');
-      const f = join(homedir(), '.dsh', 'plugin-screen', 'stream.json');
-      const j = JSON.parse(await readFile(f, 'utf8'));
-      if (Array.isArray(j.screens)) {
-        j.screens = j.screens.filter((x) => Number(x.displayId) !== oneId);
-        // 全没了就标 not running
-        if (!j.screens.length) { j.running = false; j.port = 0; j.displayId = null; }
-        const { atomicWrite: aw2 } = await import('./atomic-write.js');
-      await aw2(f, JSON.stringify(j));
+    // **从 stream.json 里摘掉这块屏**（按屏过滤，保留其它屏；全无才清空）。
+    if (stopped) {
+      let fr = { ok: false, remaining: null };
+      try { fr = (await stream.forgetDisplay?.(oneId, p)) || fr; } catch { /* 写不进去不影响停推流 */ }
+      if (fr.ok && fr.changed && fr.remaining === 0) {
+        try { await stream.stop(); } catch { /* ignore */ }
+        try { await stream.forgetDisplay?.(null, 0); } catch { /* ignore */ }
       }
-    } catch { /* 写不进去不影响停推流 */ }
+    }
     return {
       text: `已停掉 displayId=${oneId} 的推流` + (p ? `（端口 ${p}）` : '')
         + (stopped ? '' : '\n（注意：framesrv 未能确认停止，状态文件保持不变）'),
@@ -2800,6 +2888,7 @@ export async function streamStop(args) {
   } catch { /* 没起来就算了 */ }
   try { stream.clearExternalBackend(); } catch { /* ignore */ }
   await stream.stop();
+  try { await stream.forgetDisplay?.(null, 0); } catch { /* ignore */ }
   return { text: stoppedFast
     ? '推流已停止（framesrv 已退出，胶囊和悬浮窗都不再显示画面）。'
     : '推流已停止（胶囊和悬浮窗都不再显示画面）。' };
@@ -2821,7 +2910,7 @@ export async function closeAll() {
 export async function text(args) {
   try { stream.setState('looking'); } catch { /* ignore */ }
   const st = await vd.status();
-  if (!st.running) return { text: '虚拟屏没在运行。先 vdisplay_start 建屏、vdisplay_launch 投 App。' };
+  if (!st.running) return { ok: false, text: '虚拟屏没在运行。先 vdisplay_start 建屏、vdisplay_launch 投 App。' };
 
   const ocr = await import('./ocr.js');
   const fresh = args?.fresh === true;
@@ -2831,7 +2920,7 @@ export async function text(args) {
     width: Math.min(1080, Math.max(360, st.width || 720)),
     format: 'png',
   });
-  if (!shot.ok) return { text: `截图失败：${shot.hint}` };
+  if (!shot.ok) return { ok: false, text: `截图失败：${shot.hint}` };
 
   const r = await ocr.recognize(shot.path, {
     minConf: args?.minConf === undefined ? 0.45 : Number(args.minConf),
@@ -2839,7 +2928,7 @@ export async function text(args) {
     hash: fresh ? null : shot.hash,
   });
 
-  if (!r.ok) return { text: r.hint };
+  if (!r.ok) return { ok: false, hint: r.hint, text: r.hint };
 
   /* **OCR 坐标是图内像素，必须按图尺寸归一化**（2026-12-04 审查）。
    * 用设备宽（720）去除 540 宽的图，nx 会整体偏小 0.75 倍。 */
@@ -2898,17 +2987,17 @@ export async function text(args) {
  */
 export async function findText(args) {
   const need = String(args?.text || '').trim();
-  if (!need) return { text: '要给要找的文字，比如「蓝牙」' };
+  if (!need) return { ok: false, text: '要给要找的文字，比如「蓝牙」' };
 
   // **不要先调 text()**：那会 OCR 一次，然后下面又 OCR 一次，
   // 实测浪费 2 秒（4.2s vs 2.1s）。直接走下面的单次识别。
   const st = await vd.status();
-  if (!st.running) return { text: '虚拟屏没在运行。先 vdisplay_start。' };
+  if (!st.running) return { ok: false, text: '虚拟屏没在运行。先 vdisplay_start。' };
   const ocr = await import('./ocr.js');
   const shot = await vd.shot(String(args?.dir || '/tmp'), {
     width: Math.min(1080, Math.max(360, st.width || 720)), format: 'png',
   });
-  if (!shot.ok) return { text: `截图失败：${shot.hint}` };
+  if (!shot.ok) return { ok: false, text: `截图失败：${shot.hint}` };
   // **必须传 hash**，否则 cacheKey 为 null、缓存对 find/tap_text 完全不生效 ——
   // 而这两个正是循环里最常用的工具（对抗审查 + OCR 专项审查都指出）。
   const rr = await ocr.recognize(shot.path, {
@@ -3104,8 +3193,15 @@ export async function tapId(args) {
   const nx = hit.cx / (st.width || 720);
   const ny = hit.cy / (st.height || 1592);
   const r = await input({ ...args, kind: 'tap', nx, ny, x: undefined, y: undefined });
-  const head = `点了 #${hit.id}（中心 nx=${nx.toFixed(3)} ny=${ny.toFixed(3)}，像素 ${hit.cx},${hit.cy}）`;
-  return { text: head + '\n' + String(r.text || ''), clicked: true, id: hit.id };
+  /* input() 失败/被拦截/被操作权挡住时会返回 ok:false 或 blocked:true 或失败文案；
+   * 这里曾经恒返回 clicked:true，导致 tapSymbolById 把未执行的点击当成成功
+   *（2026-12-17 审查 P2-4）。判据和 tapText/tapImage/tapColor 保持一致。 */
+  const failed = r?.ok === false || r?.blocked === true
+    || /失败|不允许|不可用|拒绝|⛔|没有执行|未执行/.test(String(r?.text || ''));
+  const head = failed
+    ? `未点击 #${hit.id}（中心 nx=${nx.toFixed(3)} ny=${ny.toFixed(3)}，像素 ${hit.cx},${hit.cy}）`
+    : `点了 #${hit.id}（中心 nx=${nx.toFixed(3)} ny=${ny.toFixed(3)}，像素 ${hit.cx},${hit.cy}）`;
+  return { text: head + '\n' + String(r?.text || ''), clicked: !failed, id: hit.id };
 }
 
 
@@ -3346,6 +3442,11 @@ export function touchActivity() {
   lastToolCallAt = Date.now();
   idleStoppedStream = false;
   idleStoppedDisplay = false;
+  /* **不要在这里 touchKeepAwake**（2026-12-17 审查 P3-3）：
+   * 插件包装器每次调用都会进这里，连 vdisplay_status / screen_modes /
+   * vdisplay_fingerprint 这类只读查询也会把悬浮窗的 FLAG_KEEP_SCREEN_ON
+   * 续期 2 分钟，用户放下手机后自动熄屏被打断。只有 input() 注入前那条
+   * 真正操作路径需要保持亮屏；只读查询不碰。 */
 }
 
 /** 启动看门狗（插件加载时调一次）。 */
@@ -3481,12 +3582,12 @@ async function grabFullPng() {
  */
 export async function findImage(args) {
   const tpl = String(args?.template || '').trim();
-  if (!tpl) return { text: '要给模板图路径（PNG/JPG）。先用 vdisplay_shot 截图，再裁出目标存成文件。' };
+  if (!tpl) return { ok: false, text: '要给模板图路径（PNG/JPG）。先用 vdisplay_shot 截图，再裁出目标存成文件。' };
   const { existsSync } = await import('node:fs');
-  if (!existsSync(tpl)) return { text: `模板文件不存在：${tpl}` };
+  if (!existsSync(tpl)) return { ok: false, text: `模板文件不存在：${tpl}` };
 
   const g = await grabFullPng();
-  if (!g.ok) return { text: g.hint };
+  if (!g.ok) return { ok: false, text: g.hint };
 
   const V = await import('./vision.js');
   // **默认多尺度。**
@@ -4822,7 +4923,7 @@ export async function burstCapture(args) {
       '· 红色十字 = 点了哪里；青色→红色虚线 = 滑动轨迹',
       '· 底部标签 = 这次做了什么',
       '',
-      '用 read_image 打开看。如果太糊，调 cellWidth（168 → 324 token，210 → 510 token）。',
+      '用 read_image 打开看。默认 cellWidth=198（约 594×1386 ≈ 495 token）；要更清楚传 210（约 525 token），更省可传 168。',
     ];
     if (!action) {
       lines.push('', '（这次没有动作信息，所以图上没有轨迹标记。'

@@ -178,7 +178,7 @@ const main = async () => {
   } catch { /* DisplayHost 可能已经不在了 */ }
   await new Promise((r) => setTimeout(r, 1500));
   try { process.kill(-daemon.pid, 'SIGKILL'); } catch { /* ignore */ }
-  for (const f of ['cli-daemon.json', 'vdisplay.json', 'stream.json', 'stopping.json', 'pool.json']) {
+  for (const f of ['cli-daemon.json', 'vdisplay.json', 'stream.json', 'stopping.json', 'pool.json', 'vdisplayd.lock', 'watchdog.lock']) {
     try { rmSync(`${stateDir}/${f}`, { force: true }); } catch { /* ignore */ }
   }
   /* nohup 起来的 app_process 收不到父进程的 SIGHUP，在**设备端**用一条 shell

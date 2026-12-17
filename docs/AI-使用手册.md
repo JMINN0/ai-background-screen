@@ -11,7 +11,7 @@
 2. 读最后一行：`创建完成并自检通过 ✅` 才算成功。有 `❌` 就按报的那项修（§2.1）。
 3. `vdisplay_risk { pkg, level:"L0..L5 或 ?", mode, reason }` —— 定级。不定级浮窗一直显示「未评估」，而且**每一次** `vdisplay_input` 的返回里都会提醒你。
 4. 操作三件套：`vdisplay_tap_id { id }` 按控件 ID 点（**最省事，不用算坐标**，配 `vdisplay_ui` 用）；`vdisplay_tap_text { text }` 点文字（有文字的界面最准）；`vdisplay_input { kind:"paste", text }` 注入文字
-5. 做完看结果：`vdisplay_wait_for { until:"text_appears", text:"..." }` → `vdisplay_shot`；出问题时第一时间调 `vdisplay_status`（它会直接告诉你「僵尸态」还是「没有 App」）。
+5. 做完看结果：`vdisplay_wait_for { until:"text_appears", text:"..." }` → `vdisplay_shot`；出问题时第一时间调 `vdisplay_status`（它按任务数告诉你「屏上 App：…」还是「已经没有 App 了」；锁屏后黑屏需要自己判断）。
 
 **五条铁律**：不碰主屏 · 不用 `screen_new` · 先定风控等级 · 中文只走 `paste` · `nx/ny` 是 0–1。
 
@@ -517,7 +517,7 @@ vd vdisplay_diff '{}'    # 第二次：才给你 mad / maxCell
 | 返回里的关键句 | 含义 | 怎么办 |
 |---|---|---|
 | `屏上 App：com.xxx（N 个任务）` | 正常 | 继续 |
-| `⚠️ 这块屏处于**僵尸态**（任务还在但没焦点、渲染纯黑）` | 多半是手机锁屏过，虚拟屏醒了没恢复 | `vdisplay_stop` → `vdisplay_start` 重建。force-stop 重拉 App **没用** |
+| `屏上 App：com.xxx（N 个任务）` 但截出来全黑 | 可能是锁屏后虚拟屏没恢复（旧文档叫僵尸态）、`FLAG_SECURE` 或黑屏加载页 | 先用 `vdisplay_probe_secure` 排除安全窗口、确认不是加载页；确认是锁屏后状态就 `vdisplay_stop` → `vdisplay_start` 重建（force-stop 重拉 App **没用**）。`vdisplay_status` 只按任务数报 App，不再单列僵尸态，也不会自动重建 |
 | `⚠️ 这块屏上**已经没有 App 了**` | 被用户从后台划掉 / App 崩了 | 重新 `vdisplay_launch`。截图会纯黑、OCR 读到 0 行，这不是「加载中」 |
 | `虚拟屏没有在运行` | 屏没了 | `vdisplay_start` |
 | `（屏上状态没测到 —— dumpsys 可能超时，不代表正常）` | 测不到 | 重试一次；还不行就重建成一次 |
@@ -527,7 +527,7 @@ vd vdisplay_diff '{}'    # 第二次：才给你 mad / maxCell
 
 | 症状 | 先查 | 常见原因 |
 |---|---|---|
-| 截图全黑 | `vdisplay_status` | 僵尸态 / 没有 App / `FLAG_SECURE`（`vdisplay_probe_secure` 确认） |
+| 截图全黑 | `vdisplay_status` | 没有 App / 锁屏后未恢复（状态只按任务数报 App）/ `FLAG_SECURE`（`vdisplay_probe_secure` 确认） |
 | OCR 读到 0 行 | `vdisplay_status` | 同上；或者在图片界面 |
 | `vdisplay_ui` 返回空 | `vdisplay_probe` | 游戏 / Flutter / 自绘 UI → 换 OCR |
 | 点击没反应 | `vdisplay_shot` 核坐标 | `nx/ny` 里填了像素；或列表里第 2 个同名文字（加 `nth`） |
@@ -704,7 +704,7 @@ rm -f /tmp/vd-*.jpg /tmp/vd-*.png                                               
 
 ### 4.1 AI 可以全自动做完
 
-- 建屏、投 App、自检、重建（僵尸态）、销毁
+- 建屏、投 App、自检、销毁
 - 点击 / 滑动 / 长按 / 双指 / 按键
 - ASCII 输入（`text`）和中文输入（`paste`）
 - 截图、OCR、控件树、模板匹配、颜色检测、指纹、差分、条件等待
@@ -806,7 +806,7 @@ vdisplay_risk { pkg:"com.xunmeng.pinduoduo", level:"L2", mode:"拟人点击+限�
 
 ### 6.2 App 被划掉 / 崩了 / 锁过屏 → 先 `vdisplay_status`
 
-- 「僵尸态」（锁屏造成）：`force-stop` 重拉**没用**，必须 `vdisplay_stop` → `vdisplay_start`。
+- 锁屏后任务还在但画面纯黑（旧文档叫僵尸态）：`force-stop` 重拉**没用**，确认不是 `FLAG_SECURE` 后 `vdisplay_stop` → `vdisplay_start` 重建。`vdisplay_status` 只按任务数报「屏上 App：…」，不再单列僵尸态，也不会自动重建。
 - 「没有 App 了」（用户划掉 / 崩了）：重新 `vdisplay_launch`。
 - 这两种情况下 `vdisplay_shot` 给**纯黑图但 `ok:true`**、`vdisplay_text` 给**0 行**、`vdisplay_ui` 说「可能是游戏/自绘 UI」——三个信号都指向错的方向。**先 `vdisplay_status` 再判断。**
 

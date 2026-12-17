@@ -79,6 +79,7 @@ vdisplay stop
 ```
 vdisplay start [--width 720] [--height 1280] [--dpi 320]
                [--orientation landscape|portrait] [--hwc auto|on|off]
+               [--no-overlay] 不创建悬浮窗（只建屏）
 vdisplay stop [--forceStopApps]
 vdisplay status
 vdisplay launch <包名> [Activity]
@@ -89,10 +90,20 @@ vdisplay input swipe --x1 100 --y1 200 --x2 300 --y2 400 [--ms 400]
 vdisplay input text  --text "要输入的字"
 vdisplay input key   --key KEYCODE_BACK
 vdisplay input paste [--text "要粘的内容"]
+vdisplay tool <工具名> ['<参数 JSON>']   调用完整工具集（--args '<json>' 亦可）
 vdisplay daemon stop
 ```
 
-加 `--json` 输出机器可读的完整结果。
+加 `--json` 输出机器可读的完整结果；加 `--client-id ID`（或环境变量 `VDISPLAY_CLIENT_ID`）区分不同 agent 的操作权身份。
+
+`vdisplay tool` 可以直接调用完整工具集，参数用 JSON 对象：
+
+```bash
+vdisplay tool vdisplay_ui '{"limit": 20}'
+vdisplay tool vdisplay_burst '{"cols": 3, "rows": 3}'
+```
+
+没有 daemon 时只有 `vdisplay status` 本地查状态、`screen_modes` 这类无状态只读工具本地执行；`vdisplay shot` / `vdisplay text` / `vdisplay_ui` 等需要屏状态的操作会明确报错，不会自动拉起 daemon 或抢占其它宿主持有的屏。写命令才会自动拉起 daemon。
 
 ### 为什么需要一个守护进程
 
@@ -104,15 +115,15 @@ vdisplay daemon stop
 vdisplay（CLI）──HTTP──> vdisplayd（常驻，持有虚拟屏）
 ```
 
-**CLI 会自动拉起守护进程**，你不用管。它闲置 10 分钟且没有虚拟屏时会自己退出，不留垃圾进程。
+**CLI 会在写操作时自动拉起守护进程**，你不用管。它闲置 60 分钟且没有虚拟屏时会自己退出，不留垃圾进程；`vdisplay daemon stop` 会同时停掉 watchdog 并清理状态/锁文件。
 
 状态文件在 `$DSH_HOME/plugin-screen/cli-daemon.json`，里面是 `{pid, port}`。
 
 查看守护进程：`vdisplay daemon`；让它退出：`vdisplay daemon stop`。
 
-## 工具（44 个）
+## 工具（49 个）
 
-本包注册 **44 个工具**（按 `src/tool-spec.js` 实际导出的 spec 数；MCP 暴露其中 42 个）。
+本包注册 **49 个工具**（按 `src/tool-spec.js` 实际导出的 spec 数；MCP 暴露其中 47 个，隐藏 2 个推流工具）。
 下表是最常用的 8 个，**完整清单和参数**见主仓库
 [README.md](https://github.com/JMINN0/ai-background-screen/blob/main/README.md) 第六节。
 

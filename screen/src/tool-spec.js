@@ -194,7 +194,7 @@ export function inputSpec() {
       'kind:"text" 只要 0.5 秒（快 36 倍），而且不会重复或乱序。',
       '计算器、搜索框、输入框都吃 text 路径。',
       '',
-      '**只有「点按钮」才用 tap。** 找按钮位置用 vdisplay_shot 看图算坐标，',
+      '**只有「点按钮」才用 tap。** 找按钮位置先看画面（默认 vdisplay_burst 连拍；失败或读小字用 vdisplay_shot）再算坐标，',
       '比 vdisplay_text(OCR) 更准 —— OCR 认不出 ÷ × − . = 这些符号。',
       '',
       '往虚拟屏定向注入输入：点击、滑动、输入文字、按键。',
@@ -243,7 +243,7 @@ export function inputSpec() {
       driftY: { type: 'integer', description: 'hold：按住期间缓慢纵向漂移，默认 0。摇杆往前推设负数（屏幕坐标 y 向下）。' },
       verify: { type: 'boolean', description: '默认 true：动作前后各取一次画面哈希，没变就返回"可能没生效"。传 false 跳过校验，实测省约 2 秒（两次 screencap 各约 1 秒），适合连续点同一界面。' },
       settleMs: { type: 'integer', description: '动作后等画面稳定的毫秒数，默认 500。' },
-      shotAfter: { type: 'boolean', description: '动作后顺手截一张并返回路径（省掉单独调 vdisplay_shot 的一轮往返）。默认 false。' },
+      shotAfter: { type: 'boolean', description: '动作后自动返回画面（9 格连拍；默认 true）。批量连续操作时传 false 可关。' },
       width: { type: 'integer', description: 'shotAfter 时的截图宽度，默认 540。' },
         then: {
           type: 'object', additionalProperties: true,
@@ -291,7 +291,7 @@ export function shotSpec() {
   return {
     name: 'vdisplay_shot',
     description: [
-      '**看虚拟屏的静态画面用这个；要看「点之前→点之后」的变化，优先 vdisplay_burst。**',
+      '**看静态画面/读小字用这个；要看「点之前→点之后」的变化，默认先看 vdisplay_burst 连拍。**',
       '',
       '为什么优先：实测同一块屏，截图 1.3 秒、OCR 4.3 秒（慢 3 倍），',
       '而 OCR 只读到 15/20 个按键，认不出 ÷ × − . = 这些符号，',
@@ -302,28 +302,26 @@ export function shotSpec() {
       '看到按钮在图的 (160, 615)，就是 nx=160/418=0.383、ny=615/924=0.666，',
       '直接传给 vdisplay_input。不用 OCR 也能点准。',
       '',
-      'frames=1（默认）：单张截图。看当前界面、找按钮、确认结果都用它。',
-      'frames>1：连拍拼网格，看**滑动/动画过程**。',
-      '  · 单张只看到「现在」，拼图能看到「刚才怎么变的」',
-      '  · 滑动列表时尤其有用：9 格覆盖整个滚动过程，信息比单张多',
-      '  · 每格 198 宽时画布 594×1314 = 480 token，能读清文字',
+      '**单张截图**（多帧模式已移除；frames>1 会返回提示）：',
+      '  · 读小字、连拍不可用、或只需看「现在」时用它',
+      '  · 看过程默认用 vdisplay_burst 连拍',
       '',
       '看不清小字时用 region 只截那一块 —— 同样 token 换更清晰的局部图。',
     ].join('\n'),
     parameters: {
       frames: {
         type: 'integer',
-        description: '抓几帧。1（默认）= 单张截图；2/4/6/9/12/16 = 拼成网格。会被规整成能拼成矩形的数。',
+        description: '已废弃：多帧模式已移除。传 >1 会返回提示，请改用 vdisplay_burst。',
       },
       width: {
         type: 'integer',
-        description: '每帧宽度。frames=1 时默认 540（读字用）；frames>1 时默认 262（看运动用）。范围 240-720。',
+        description: '宽度。默认 540（读字用）。范围 240-720。',
       },
       intervalMs: {
         type: 'integer',
-        description: 'frames>1 时的帧间隔毫秒，默认 300。抓快动作调小（最小 0），抓慢变化调大。',
+        description: '已废弃：多帧模式已移除。',
       },
-      format: { type: 'string', description: 'frames=1 时有效："jpeg"（默认，省 token）或 "png"。' },
+      format: { type: 'string', description: '"jpeg"（默认，省 token）或 "png"。' },
       region: {
         type: 'object',
         // **必须显式声明 additionalProperties**，否则宿主拒绝整个工具的注册：
@@ -421,8 +419,10 @@ export function streamStartSpec() {
 export function streamStopSpec() {
   return {
     name: 'vdisplay_stream_stop',
-    description: '停止推流。',
-    parameters: {},
+    description: '停止推流。传 displayId 只停那一块屏的推流；省略表示全停。',
+    parameters: {
+      displayId: { type: 'number', description: '可选：只停这块 displayId 的推流；省略=全停。' },
+    },
     output: out('结果。'),
   };
 }
@@ -792,7 +792,7 @@ export function returnSpec() {
         type: 'object', additionalProperties: true,
         properties: { text: { type: 'string', required: true } },
       },
-      render: (r) => (r && r.text) || '',
+      render: (_args, value) => [{ type: 'text', text: String((value && value.text) ?? '') }],
     }),
   };
 }
@@ -843,7 +843,7 @@ export function uiSpec() {
         type: 'object', additionalProperties: true,
         properties: { text: { type: 'string', required: true } },
       },
-      render: (r) => (r && r.text) || '',
+      render: (_args, value) => [{ type: 'text', text: String((value && value.text) ?? '') }],
     }),
   };
 }
@@ -871,7 +871,7 @@ export function windowStateSpec() {
         type: 'object', additionalProperties: true,
         properties: { text: { type: 'string', required: true } },
       },
-      render: (r) => (r && r.text) || '',
+      render: (_args, value) => [{ type: 'text', text: String((value && value.text) ?? '') }],
     }),
   };
 }
@@ -915,7 +915,7 @@ export function riskSetSpec() {
         type: 'object', additionalProperties: true,
         properties: { text: { type: 'string', required: true } },
       },
-      render: (r) => (r && r.text) || '',
+      render: (_args, value) => [{ type: 'text', text: String((value && value.text) ?? '') }],
     }),
   };
 }
@@ -1061,15 +1061,15 @@ export function burstSpec() {
       '**前置条件**：会自动启动视频解码器。第一次调用稍慢（1-2 秒）。',
       '如果解码器起不来，改用 `vdisplay_shot`。',
       '',
-      '**成本**：约 220 token（414×915），耗时 200-400ms。',
-      '想更清楚就传 cellWidth:168（324 token）或 210（510 token）。',
+      '**成本**：默认 cellWidth=198、3×3：画布 594×1386，约 495 token（按 42px 网格估算），耗时 200-400ms。',
+      '小字读不清用 vdisplay_shot + region 放大，或传 cellWidth:210（约 525 token）。',
     ].join('\n'),
     parameters: {
       cols: { type: 'number', description: '列数，默认 3' },
       rows: { type: 'number', description: '行数，默认 3' },
       cellWidth: {
         type: 'number',
-        description: '每格宽度。默认 138 = 画布 414×915 = 220 token。168 → 324，210 → 510。',
+        description: '每格宽度。默认 198（3×3 画布约 594×1386 ≈ 495 token）。210 → 约 525 token；更小更省但更糊。',
       },
       action: {
         type: 'object', additionalProperties: true,
@@ -1384,5 +1384,26 @@ export function waitForSpec() {
       region: { type: 'object', additionalProperties: false, properties: { x: { type: 'integer' }, y: { type: 'integer' }, w: { type: 'integer' }, h: { type: 'integer' } }, description: '只在这块里找（主要给 color_present 用）' },
     },
     output: out('等到了没、等了多久、轮询几次、跑了几次 OCR。'),
+  };
+}
+
+/** 在虚拟屏上打开一个 URI / 深链（不经过主屏）。 */
+export function openSpec() {
+  return {
+    name: 'vdisplay_open',
+    description: [
+      '**在虚拟屏上打开一个 URI / 深链**（例如 `market://details?id=...` 或 `https://...`）。',
+      '',
+      '和 `vdisplay_launch` 的区别：launch 只接收包名；这个工具用 Android VIEW Intent 打开链接。',
+      '目标 App 会像 `vdisplay_launch` 一样投到当前虚拟屏；**主屏上正在前台用的同包 App 会被拒绝**（不会把它搬走）。',
+      '可选的 `pkg` 用来限定打开链接的 App；不传时用系统的 `resolve-activity` 自动找，'
+      + '若系统返回选择器（多个 App 可处理），会提示传 `pkg`（例如 `com.android.vending`），不会乱开。',
+      '只允许 `http://`、`https://`、`market://`，URI 会被 shell 安全转义。',
+    ].join('\n'),
+    parameters: {
+      uri: { type: 'string', required: true, description: '要打开的 URI，例如 "market://details?id=com.android.vending" 或 "https://example.com"' },
+      pkg: { type: 'string', description: '可选：限定用哪个包打开（例如浏览器包名或 com.android.vending）' },
+    },
+    output: out('打开结果：是否投到虚拟屏、解析到的包名。'),
   };
 }

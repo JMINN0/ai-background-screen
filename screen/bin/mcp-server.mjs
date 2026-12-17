@@ -322,13 +322,15 @@ async function callTool(name, args) {
      * tools.js 的同名实现），这些视觉/等待类工具不用逐个补 action 就能用了。
      */
     const r2 = await callDaemon('runTool', { tool: name, args });
-    if (!r2.ok || r2.result?.hint) {
+    const res = r2.result?.result ?? r2.result;
+    if (!r2.ok || r2.result?.hint || (res && typeof res === 'object' && (res.ok === false || res.blocked === true))) {
+      const failText = (res && typeof res === 'object' && (res.text || res.hint))
+        || r2.result?.hint || r2.hint || `「${name}」执行失败`;
       return {
-        content: [{ type: 'text', text: r2.result?.hint || r2.hint || `「${name}」执行失败` }],
+        content: [{ type: 'text', text: String(failText).slice(0, 20000) }],
         isError: true,
       };
     }
-    const res = r2.result?.result ?? r2.result;
     const txt = typeof res === 'string' ? res
       : (res?.text != null ? String(res.text) : JSON.stringify(res));
     return { content: [{ type: 'text', text: String(txt).slice(0, 40000) }] };
@@ -362,7 +364,7 @@ async function callTool(name, args) {
         pl.push("  建议下次传 level 参数，例如 level:\"L2\"");
       }
       text = pl.join('\n');
-    } else if (typeof res.ok === 'boolean' && res.ok === false) text = `失败：${res.hint || '未知原因'}`;
+    } else if (typeof res.ok === 'boolean' && res.ok === false) text = res.text || res.hint || '未知原因';
     else if (Array.isArray(res.lines)) {
       const W = res.imageWidth || 720; const H = res.imageHeight || 1600;
       const pl = [`识别到 ${res.count} 行（${res.cached ? '缓存命中' : (res.elapsedMs + 'ms')}）`];
@@ -432,7 +434,7 @@ async function handle(msg) {
             '  · 读文字数字用 vdisplay_text —— 0 图片 token，带 nx/ny 坐标可直接点。',
             '  · 看整体布局用 vdisplay_shot（width=420 约 230 token）。',
             '  · 看不清某块用 region 只截那一块，比调大 width 更清晰也更便宜。',
-            '  · 看「在不在动、往哪动」用 frames=9，单帧结构上做不到。',
+            '  · 看「在不在动、往哪动」用 vdisplay_burst（9 格连拍），单帧结构上做不到。',
             '',
             '注意：九格拼图里的小字读不出来（26px 缩到 5px），不要把数值希望放在那上面。',
           ].join('\n'),

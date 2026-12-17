@@ -386,6 +386,73 @@ async function writeState() {
   } catch { /* 写不进去不影响推帧 */ }
 }
 
+/**
+ * 一块屏停止后，把它从 stream.json 里摘掉，并按剩余屏重算顶层字段。
+ * displayId == null 表示全停。port 是该屏之前登记的 framesrv/screencap 端口。
+ */
+export async function forgetDisplay(displayId, port = 0) {
+  const id = displayId == null ? null : Number(displayId);
+  const p = Number(port) || 0;
+  try {
+    if (id == null || (p && st.extPort === p)) { st.extPort = 0; st.extBackend = ''; }
+    if (id == null || (st.displayId != null && Number(st.displayId) === id)) {
+      st.displayId = null; st.focusedApp = '';
+    }
+  } catch { /* ignore */ }
+  let prev;
+  try { prev = JSON.parse(await readFile(STATE_FILE, 'utf8')); } catch { return { ok: false, remaining: null, skipped: 'no-state' }; }
+  if (!prev || typeof prev !== 'object') return { ok: false, remaining: null, skipped: 'bad-state' };
+  if (Array.isArray(prev.screens)) {
+    const remaining = id == null ? [] : prev.screens.filter((s) => Number(s?.displayId) !== id);
+    const topMatch = id == null || Number(prev.displayId) === id || (p > 0 && Number(prev.port) === p);
+    if (id != null && remaining.length === prev.screens.length && !topMatch) return { ok: true, remaining: remaining.length, changed: false };
+    let next;
+    if (remaining.length === 0) {
+      next = { ...prev, running: false, port: 0, displayId: null, backend: '', focusedApp: '', state: 'idle', aspect: 0, screens: [] };
+      try { st.running = false; } catch { /* ignore */ }
+    } else {
+      const prevTop = Number(prev.displayId);
+      const topGone = !remaining.some((s) => Number(s.displayId) === prevTop);
+      const top = (topMatch || topGone) ? remaining[0] : null;
+      next = { ...prev, running: true, screens: remaining };
+      if (top) {
+        next.displayId = String(top.displayId);
+        next.port = Number(top.port) || 0;
+        next.aspect = Number(top.aspect) || 0;
+        next.focusedApp = '';
+        next.backend = prev.backend || 'imagereader';
+      }
+    }
+    try {
+      const { atomicWrite } = await import('./atomic-write.js');
+      await atomicWrite(STATE_FILE, JSON.stringify(next));
+    } catch { return { ok: false, remaining: remaining.length, error: 'write' }; }
+    return { ok: true, remaining: remaining.length, changed: true };
+  }
+  /* 旧扁平格式（无 screens）：displayId 可能为 null，还要用记录里的 port 匹配。
+   * 只改属于这块屏的顶层状态，不碰别的屏。 */
+  const flatMatch = id == null || Number(prev.displayId) === id || (p > 0 && Number(prev.port) === p);
+  if (!flatMatch) return { ok: true, remaining: null, changed: false };
+  const next = { ...prev, running: false, port: 0, displayId: null, backend: '', focusedApp: '', state: 'idle', aspect: 0 };
+  // 内存里的 st 也要同步复位，否则下一次 writeState 会把它写回 running:true。
+  try {
+    st.running = false;
+    st.port = 0;
+    st.displayId = null;
+    st.focusedApp = '';
+    st.extPort = 0;
+    st.extBackend = '';
+    st.state = 'idle';
+    st.aspect = 0;
+  } catch { /* ignore */ }
+  try {
+    const { atomicWrite } = await import('./atomic-write.js');
+    await atomicWrite(STATE_FILE, JSON.stringify(next));
+  } catch { return { ok: false, remaining: 0, error: 'write' }; }
+  return { ok: true, remaining: 0, changed: true };
+}
+
+
 function startServer() {
   return new Promise((resolve) => {
     const srv = createServer((req, res) => {

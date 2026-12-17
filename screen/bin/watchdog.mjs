@@ -38,7 +38,7 @@
  */
 
 import { spawn, execFile } from 'node:child_process';
-import { readFileSync, existsSync, unlinkSync, writeFileSync, mkdirSync } from 'node:fs';
+import { readFileSync, existsSync, unlinkSync, writeFileSync, mkdirSync, openSync, closeSync } from 'node:fs';
 import { diag } from '../src/diaglog.mjs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -55,6 +55,7 @@ const DIR = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-screen
 const STATE_FILE = join(DIR, 'cli-daemon.json');   // daemon 的 pid/port
 const VD_STATE = join(DIR, 'vdisplay.json');       // 虚拟屏状态（displayId 等）
 const LOCK_FILE = join(DIR, 'watchdog.lock');      // 单例锁
+const DAEMON_LOCK_FILE = join(DIR, 'vdisplayd.lock');
 
 const PING_INTERVAL_MS = 15 * 1000;        // 每 15 秒一轮
 const FAIL_THRESHOLD = 3;                  // daemon 连续 3 次失败才重启（建屏时可能长时间忙）
@@ -77,6 +78,8 @@ let hungStreak = 0;             // daemon 活着但不响应的连续次数
 let busy = false;          // 一轮没跑完不开下一轮（建屏可能要好几分钟）
 let adbTargetCache = null;
 let adbTargetAt = 0;
+let tickTimer = null;
+let exiting = false;
 
 function log(msg) {
   const t = new Date().toISOString().slice(11, 19);
@@ -91,12 +94,53 @@ function readJson(p) {
   } catch { return null; }
 }
 
+function procAlive(pid, marker) {
+  const n = Number(pid) || 0;
+  if (n <= 1) return false;
+  try { process.kill(n, 0); } catch { return false; }
+  try {
+    const cmd = readFileSync(`/proc/${n}/cmdline`, 'utf8').replace(/\0/g, ' ');
+    return cmd.includes(marker);
+  } catch { return true; }
+}
+
+function liveDaemonPid() {
+  const statePid = Number(readJson(STATE_FILE)?.pid) || 0;
+  if (procAlive(statePid, 'vdisplayd.mjs')) return statePid;
+  let lockPid = 0;
+  try { lockPid = Number(String(readFileSync(DAEMON_LOCK_FILE, 'utf8')).trim()) || 0; } catch { /* ignore */ }
+  if (procAlive(lockPid, 'vdisplayd.mjs')) return lockPid;
+  return 0;
+}
+
+function daemonProcessAlive() {
+  return liveDaemonPid() > 1;
+}
+
+function cleanupLock() {
+  try {
+    if (Number(readJson(LOCK_FILE)?.pid) === process.pid) unlinkSync(LOCK_FILE);
+  } catch { /* ignore */ }
+}
+
+function stopWatchdog(reason) {
+  if (exiting) return;
+  exiting = true;
+  try { log(`退出：${reason}`); } catch { /* ignore */ }
+  if (tickTimer) clearInterval(tickTimer);
+  cleanupLock();
+  process.exit(0);
+}
+
 /**
  * 把状态文件里的所有屏聚合成一个整体视图（2026-12-04 状态文件改成按屏分条）。
  * 兼容旧的平铺格式。
  * @returns {{needsRecovery:boolean, displayId:number|null}|null} null = 读不到
  */
 function screenSummary() {
+  if (!existsSync(VD_STATE)) {
+    return { missing: true, needsRecovery: false, recoveryKey: null, displayIds: [], displayId: null, count: 0 };
+  }
   const j = readJson(VD_STATE);
   if (!j) return null;
   const screens = (j.screens && typeof j.screens === 'object') ? j.screens : { default: j };
@@ -104,6 +148,7 @@ function screenSummary() {
   const keys = Object.keys(screens).filter((k) => screens[k]);
   const lostKey = keys.find((k) => screens[k].needsRecovery) || null;
   return {
+    missing: false,
     needsRecovery: Boolean(lostKey),
     /* **丢屏的是哪一块**：修复要打到它身上，否则会修错屏并循环（复核 W2）。 */
     recoveryKey: lostKey,
@@ -198,11 +243,8 @@ function startDaemon() {
      *
      * 现在：**只有确认原进程真的死了（kill -0 失败）才清状态文件**。
      */
-    const oldPid = Number(readJson(STATE_FILE)?.pid) || 0;
-    let oldAlive = false;
-    if (oldPid > 0) {
-      try { process.kill(oldPid, 0); oldAlive = true; } catch { oldAlive = false; }
-    }
+    const oldPid = liveDaemonPid();
+    const oldAlive = oldPid > 0;
     if (oldAlive) {
       /* **hang 住的 daemon 也要能重启**（2026-12-04 复核）：
        * 只判「pid 活着」的话，它死锁了就永远不会被换掉。连续 3 次无响应
@@ -232,7 +274,10 @@ function startDaemon() {
     }
     try { unlinkSync(STATE_FILE); } catch { /* 文件不存在，正常 */ }
     hungStreak = 0;
-    const child = spawn(process.execPath, [DAEMON], { detached: true, stdio: 'ignore' });
+    let outFd = 'ignore';
+    try { mkdirSync(DIR, { recursive: true }); outFd = openSync(join(DIR, 'vdisplayd.log'), 'a'); } catch { outFd = 'ignore'; }
+    const child = spawn(process.execPath, [DAEMON], { detached: true, stdio: ['ignore', outFd, outFd] });
+    if (typeof outFd === 'number') { try { closeSync(outFd); } catch { /* ignore */ } }
     child.unref();
     log(`已拉起 daemon（pid ${child.pid}）`);
     lastRestartAt = Date.now();
@@ -296,9 +341,15 @@ async function tick() {
          * 文件可能被清理或损坏，而屏还在。只有明确读到「没有屏、也没有待恢复」
          * 才放行空闲退出；读不到时保守地继续拉起 daemon。 */
         const st = screenSummary();
-        if (st && !st.displayId && !st.needsRecovery) {
-          log('没有屏需要守护，尊重 daemon 的空闲退出');
-          failStreak = 0;
+        if (st && !st.missing && !st.displayId && !st.needsRecovery) {
+          if (daemonProcessAlive()) {
+            log('daemon 进程还活着但 /health 连续无响应（卡死？），不退出；交给挂起恢复');
+            if (startDaemon()) failStreak = 0;
+          } else {
+            log('没有屏需要守护，daemon 已退出，看门狗退出');
+            stopWatchdog('daemon-idle-or-stopped');
+            return;
+          }
         } else {
           log('判定 daemon 已死，尝试重启');
           if (startDaemon()) failStreak = 0;
@@ -436,15 +487,14 @@ function main() {
   tick().catch((e) => log(`tick 异常: ${e?.message || e}`));
   /* **不能 unref**：unref 的定时器不维持事件循环，进程会在第一轮结束后直接退出
    * （原来的写法就是这样，看门狗其实活不过第一轮）。 */
-  setInterval(() => { tick().catch((e) => log(`tick 异常: ${e?.message || e}`)); }, PING_INTERVAL_MS);
+  tickTimer = setInterval(() => { tick().catch((e) => log(`tick 异常: ${e?.message || e}`)); }, PING_INTERVAL_MS);
 
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP']) {
+    process.on(sig, () => stopWatchdog(sig));
+  }
   process.on('uncaughtException', (e) => log(`uncaught: ${e?.message || e}`));
   process.on('unhandledRejection', (e) => log(`unhandled: ${e?.message || e}`));
-  process.on('exit', () => {
-    try {
-      if (Number(readJson(LOCK_FILE)?.pid) === process.pid) unlinkSync(LOCK_FILE);
-    } catch { /* ignore */ }
-  });
+  process.on('exit', cleanupLock);
 }
 
 if (process.argv.includes('--detach')) {

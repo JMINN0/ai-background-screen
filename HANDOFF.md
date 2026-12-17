@@ -1,19 +1,26 @@
 # 交接文件
 
 > 写给下一个接手的 AI（或者未来的我）。会话历史不可靠，这份文件和 git 才算数。
-> 最后更新：2026-12-04 02:00（+08:00）
+> 最后更新：2026-12-18 00:10（+08:00）
 
 ---
 
 ## 一句话状态
 
-虚拟屏主链路全部跑通并实测过。**「关屏 → 重建 → App 拉回」2026-12-04 修好了并实测通过**（App 能回到前台，界面状态保不住 —— 平台限制）。
+虚拟屏主链路全部跑通并实测过。**0.9.2** 修掉了审查报告的 4 个 P1 阻塞项和一批 P2/P3；`node --test` 8/8（含真机 `full-verify` 21/21）通过。
 
 ```
-git   c69ca73（已推送 origin/main）
-npm   ai-background-screen@0.7.0（已发布）
+git   0.9.2（已推送 origin/main）
+npm   ai-background-screen@0.9.2（已发布）
 设备  干净：0 虚拟屏 / 0 残留进程 / 0 daemon
 ```
+
+### 0.9.2 改了什么（2026-12-18）
+
+- **P1 修复**：移除未验证的僵尸屏自动重建/探测机制（`mHasContent` 对虚拟屏恒 false，真实僵尸态没有真机复现；按 `docs/产品意图.md` 第六节移除，`vdisplay_status` 只按任务数报「屏上 App：…」/「没有 App」，不再单列僵尸态）；修掉 `tools._start` 建屏 state OFF 重试分支引用未定义变量的 `ReferenceError` 并保留 `orientation/maxFps/imePolicy`；改对只读工具集（`vdisplay_shot` / `vdisplay_text` / `vdisplay_find*` 等会触发 `vd.start()` 的不能绕过操作权租约，纯只读集合见 `src/tool-meta.js` 的 `READ_ONLY_TOOLS`）；`vd.launch` 统一校验 `pkg`/`activity` 白名单，堵住 daemon/MCP/CLI 的 activity 命令注入。
+- **P2/P3**：`windowState` 接受对象参数（daemon `runTool` 传 `{port}`）；watchdog 在 `vdisplay.json` 缺失时不再当作无屏退出；`stream.forgetDisplay` 扁平格式复位 `st.running`、daemon stop 清 stream、停屏计数排除当前屏；`tapId` 尊重 `input` 的失败/拦截；`start` 成功返回 `ok:true`；只读工具不再续 keepawake（只在 `input()` 注入前续）；`vdisplay_open` 复用 `launch` 的风控定级和 working 光效；MCP 说明去掉 `frames=9` 老路。
+- **测试**：`cd screen && node --test` 8/8 通过（包含 `test/full-verify.mjs` 真机 21/21）；结束时无 daemon/watchdog/lock/虚拟屏，主屏焦点回到 DSH Go。
+- **版本/文档**：`screen/package.json` 0.9.1 → 0.9.2；工具数 49（MCP 暴露 47）；README、README.en、llms.txt、ARCHITECTURE、AI-使用手册、MCP-配置指南已同步。
 
 ---
 
@@ -70,7 +77,7 @@ curl -s --noproxy '*' -m 85 -X POST "http://127.0.0.1:$P/cmd" \
 | 并发锁（两会话抢同一块屏） | ✅ 实测 | 第二个会话写操作返回 409 `E_SCREEN_BUSY` |
 | 坐标抖动防风控 | ✅ 实测 | 同坐标连点 5 次全中，每次有偏移 |
 | 跨会话接屏 | ✅ 实测过 | 新 daemon 能接管旧屏，不重建 |
-| 屏 state OFF 自动重试 | ⚠️ 代码在 | 逻辑已加，只测到部分分支 |
+| 屏 state OFF 自动重试 | ⚠️ 代码已修 | 已修掉重试分支的 `ReferenceError` 并保留全部建屏参数；真机 state OFF 仍难稳定复现，只测到正常路径 |
 
 ---
 

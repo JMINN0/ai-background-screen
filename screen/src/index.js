@@ -8,7 +8,7 @@
  * 引擎自带的那份在 /opt/dsh/node_modules。只写裸包名会让 apply 直接失败。
  */
 import {
-  inputSpec, launchSpec, mainShotSpec, modesSpec, riskSetSpec, riskCheckSpec, windowStateSpec, returnSpec, uiSpec, shotSpec, startSpec, statusSpec,
+  inputSpec, launchSpec, openSpec, mainShotSpec, modesSpec, riskSetSpec, riskCheckSpec, windowStateSpec, returnSpec, uiSpec, shotSpec, startSpec, statusSpec,
   stopSpec, userStateSpec,
   streamStartSpec, streamStopSpec, textSpec, appsSpec, edgeSpec,
   poolSpec, newScreenSpec, useScreenSpec, closeScreenSpec, checkAppSpec,
@@ -143,6 +143,7 @@ export async function apply(ctx) {
             [modesSpec, () => T.modes()],
             [startSpec, (a) => T.start(a)],
             [launchSpec, (a) => T.launch(a)],
+            [openSpec, (a) => T.open(a)],
             [inputSpec, (a) => T.input(a)],
             [shotSpec, (a) => T.shot(a)],
             [textSpec, (a) => T.text(a)],
@@ -160,7 +161,7 @@ export async function apply(ctx) {
             [stopSpec, (a) => T.stop(a)],   // 以前写成 () => T.stop()，把 args 丢了，forceStopApps 永远无效
             [streamStartSpec, (a) => T.streamStart(a)],
             [edgeSpec, (a) => T.edge(a)],
-            [streamStopSpec, () => T.streamStop()],
+            [streamStopSpec, (a) => T.streamStop(a)],
             // 感知层（2026-11-16）：常驻解码、实时帧、等稳定、自动 ROI、黑屏探针
             [liveSpec, (a) => T.live(a)],
             [liveShotSpec, (a) => T.liveShot(a)],
@@ -222,7 +223,7 @@ export async function apply(ctx) {
             const v = typeof o === 'function' ? o() : o;
             if (!v) return undefined;
             if (v.schema) return v;
-            return { schema: v, render: (r) => (r && r.text) || '' };
+            return { schema: v, render: (_args, r) => [{ type: 'text', text: String((r && r.text) ?? '') }] };
           };
           const regFailures = [];
           for (const [spec, exec] of defs) {

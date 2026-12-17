@@ -25,6 +25,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 import * as vd from '../src/vd.js';
+import { isReadOnlyTool, resolveToolImpl } from '../src/tool-meta.js';
 
 const DSH_HOME = process.env.DSH_HOME || join(homedir(), '.dsh');
 const STATE_DIR = join(DSH_HOME, 'plugin-screen');
@@ -141,20 +142,17 @@ const OP_HOLD_MS = 90_000;           // 无操作多久自动释放
 let opHolder = { clientId: null, since: 0, lastAt: 0 };
 
 /** 纯读操作：不改变屏上任何东西，**不参与**操作权竞争。
- *  为什么必须放行：第二个会话要能截图看到现场，才判断得出该不该等。 */
+ *  第二个会话要能判断该不该等，可以调 status/ui/live_shot 这些纯读接口；
+ *  截图/OCR/CV 工具内部会走 vd.shot()（可能 start 新建/重启屏），不属于纯读，
+ *  要参与下面的操作权竞争。 */
 const READ_ONLY_ACTIONS = new Set([
-  'status', 'shot', 'mainShot', 'poolList', 'leasesList',
-  'checkApp', 'poolInfo', 'apps', 'focusedApp', 'mainFocus', 'setInterval',
-]);
-const READ_ONLY_TOOLS = new Set([
-  'vdisplay_shot', 'vdisplay_text', 'vdisplay_status', 'vdisplay_window',
-  'vdisplay_apps', 'vdisplay_leases', 'vdisplay_pool',
+  'status', 'mainShot', 'poolList', 'leasesList',
+  'checkApp', 'poolInfo', 'apps', 'focusedApp', 'mainFocus',
 ]);
 
 function isReadOnlyAction(action, args) {
   if (READ_ONLY_ACTIONS.has(action)) return true;
-  /* runTool 是万能入口，按里面的 tool 名判断 */
-  if (action === 'runTool') return READ_ONLY_TOOLS.has(String(args?.tool || ''));
+  if (action === 'runTool') return isReadOnlyTool(String(args?.tool || ''));
   return false;
 }
 
@@ -350,11 +348,14 @@ const ACTIONS = {
      * 现在和 tools.js 的清理顺序一致：先关这块屏的浮窗，再停 framesrv，最后销毁屏。
      */
     let streamStopped = false;
+    let stopDisp = null;
+    let stopPort = 0;
     try {
       const T = await import('../src/tools.js');
       // 只关这块屏的窗口，不要全关 —— 用户可能同时开着别的屏
       const disp = vd.getActive?.()?.displayId;
-      const stopPort = disp != null ? (T.screenPorts?.get?.(Number(disp)) || 0) : 0;
+      stopDisp = disp;
+      stopPort = disp != null ? (T.screenPorts?.get?.(Number(disp)) || 0) : 0;
       try { await T.overlayStop(stopPort || undefined, 'daemon-stop'); } catch { /* 窗口可能本来就不在 */ }
       const fsrv = await import('../src/framesrv.js');
       /* **必须传 displayId，否则是全停。**
@@ -365,6 +366,16 @@ const ACTIONS = {
       streamStopped = true;
     } catch { /* 推流本来就没起来就算了 */ }
     const r = await vd.stop({ forceStopApps: args?.forceStopApps === true });
+    // daemon 走的停屏路径也要清 stream.json（以前只清 vdisplay.json）
+    try {
+      if (stopDisp != null) {
+        const stMod = await import('../src/stream.js');
+        const fr = await stMod.forgetDisplay(Number(stopDisp), stopPort);
+        // 最后一块屏停掉后，也要停掉本进程的推流定时器/连接；
+        // 否则后续 writeState 会把 stream.json 重新写成 running:true。
+        if (fr?.ok && fr.remaining === 0) await stMod.stop();
+      }
+    } catch { /* 状态清理失败不影响停屏 */ }
     return { ...r, streamStopped };
   },
   async status() {
@@ -445,19 +456,11 @@ const ACTIONS = {
     const region = args?.region && typeof args.region === 'object' ? args.region : null;
     const frames = Number(args?.frames) || 0;
 
-    // frames > 1 走九格连拍（自适应采样）。以前 daemon 只有单帧，导致命令行用不了这个能力。
     if (frames > 1) {
-      const st = await vd.status();
-      if (!st.running) return { ok: false, hint: '虚拟屏没在运行，先 start。' };
-      const tl = await import('../src/timeline.js');
-      return tl.capture({
-        sfId: st.sfId,
-        frames,
-        intervalMs: Number(args?.intervalMs) || 300,
-        cellWidth: Number(args?.width) || 262,
-        dir: args?.dir || '/tmp',
-        crop: 'none',
-      });
+      return {
+        ok: false,
+        hint: '多帧 shot 模式已废弃，请用 vdisplay_burst 工具（例如 vdisplay tool vdisplay_burst \'{"cols":3,"rows":3}\'）。',
+      };
     }
 
     return vd.shot(args?.dir || '/tmp', {
@@ -582,71 +585,12 @@ const ACTIONS = {
   async runTool(args) {
     const tool = String(args?.tool || '').trim();
     if (!tool) return { hint: '缺 tool 参数（工具名）' };
-
+    const fnName = resolveToolImpl(tool);
+    if (!fnName) return { hint: `不认识的工具「${tool}」（不在 tool-spec 里）` };
     const T = await import('../src/tools.js');
-    const SPEC = await import('../src/tool-spec.js');
-
-    // ① 这个名字必须是 tool-spec 里真实声明过的工具
-    let known = false;
-    for (const k of Object.keys(SPEC)) {
-      if (!k.endsWith('Spec') || typeof SPEC[k] !== 'function') continue;
-      try { if (SPEC[k]()?.name === tool) { known = true; break; } } catch { /* skip */ }
-    }
-    if (!known) return { hint: `不认识的工具「${tool}」（不在 tool-spec 里）` };
-
-    // ② 工具名 → tools.js 导出函数名
-    const MAP = {
-      vdisplay_find: 'findText',
-      screen_keepalive: 'keepAlive',
-      vdisplay_probe: 'probeScreen',
-      screen_risk: 'riskCheck',
-      vdisplay_diff: 'screenDiff',
-      screen_modes: 'modes',
-        /* 2026-11-24 补：三个新工具名和导出函数对不上，自动推导会猜错。 */
-        vdisplay_risk: 'riskSet',
-        vdisplay_window: 'windowState',
-        vdisplay_return: 'returnToMain',
-        vdisplay_ui: 'ui',
-        /* **多屏池的工具名和 pool.js 导出对不上**（2026-11-30 修）。
-         * `screen_pool` 自动推导成 `pool`，但 pool.js 里叫 `info`。
-         * `screen_new` → `create`，`screen_use` → `use`，同理。
-         */
-        screen_pool: 'info',
-        screen_new: 'create',
-        screen_use: 'use',
-        screen_close: 'destroy',
-        screen_pool_list: 'list',
-        vdisplay_burst: 'burstCapture',
-        screen_claim: 'screenClaim',
-        screen_release: 'screenRelease',
-    };
-    const bare = tool.replace(/^vdisplay_|^screen_/, '');
-    const guess = bare.split('_').map((x, i) => (i === 0 ? x : x[0].toUpperCase() + x.slice(1))).join('');
-    const fnName = MAP[tool] || guess;
-    /* **先查 tools.js，再查 pool.js**（2026-11-30 修）。
-     *
-     * `screen_pool` 猜出的函数名是 `pool`，但 tools.js 里没有它 ——
-     * 实现在 pool.js 里。原来只查 T（tools.js），于是这个工具
-     * 永远返回「没有可执行实现」。
-     *
-     * 现在：T 里找不到就试 pool。
-     */
-    const fn = (typeof T[fnName] === 'function')
-      ? T[fnName]
-      : (await (async () => {
-          const P = await import('../src/pool.js');
-          return typeof P[fnName] === 'function' ? P[fnName] : null;
-        })());
+    const fn = T[fnName];
     if (typeof fn !== 'function') return { hint: `工具「${tool}」没有可执行实现（找不到 ${fnName}）` };
-
-    // ③ 执行。tools.js 的函数普遍返回 {text} 或 {ok,text}
     try {
-      /* **把 clientId 一起传进去**（2026-11-30 多 AI 隔离）。
-       *
-       * 原来只传 args.args，`__clientId` 在外面那层，
-       * 于是 pool.use() 拿不到「这次是谁在认领屏」，
-       * clientScreens 映射永远是空的 → 隔离失效。
-       */
       const _toolArgs = { ...(args?.args || {}), __clientId: args?.__clientId };
       const r = await fn(_toolArgs);
       return { ok: true, result: r };
@@ -853,10 +797,11 @@ async function handle(req, res) {
    * 90 秒的由来：一轮 AI 往返 6-9 秒，模型思考经常 20-40 秒。
    * 设短了会误伤「同一会话两次连续操作」，设长了换会话体验差。
    *
-   * ## 只锁写操作
+   * ## 只锁会改屏状态的操作
    *
-   * 截图 / OCR / 状态查询必须允许别人同时做 ——
-   * 不然第二个会话连「现在屏上是什么」都看不到，更没法判断该不该等。
+   * 纯读查询（status / ui / live_shot 等，见 tool-meta.READ_ONLY_TOOLS）允许别人同时做；
+   * 截图 / OCR / CV 工具内部会调用 vd.shot()，可能 start 新建或重启屏，
+   * 因此属于写操作，要参与这里的租约。另一个会话想观察现场用 live_shot/ui/status。
    */
   const _opr = operatorCheck(payload.action, payload.args || {});
   if (!_opr.ok) {
@@ -1032,7 +977,8 @@ async function shutdown(reason, { keepScreens = false } = {}) {
   if (!keptWindows) {
     try {
       const st = await import('../src/stream.js');
-      await st.stop();
+      if (keepScreens) await st.stop();
+      else await st.shutdown();
     } catch { /* ignore */ }
   }
 
@@ -1061,6 +1007,10 @@ async function shutdown(reason, { keepScreens = false } = {}) {
   // 这里同步再兜一次，保证全局属性不留残。
   try { vd.restoreHwcSync(); } catch { /* ignore */ }
   await clearState();
+  try {
+    const st = await import('../src/stream.js');
+    await st.shutdown();
+  } catch { /* ignore */ }
   }
   if (server) { try { server.close(); } catch { /* ignore */ } }
   process.exit(0);

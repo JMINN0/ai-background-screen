@@ -136,7 +136,7 @@ export function touchKeepAwake() {
   const now = Date.now();
   if (now - _lastKeepAwakeAt < 20000) return;
   _lastKeepAwakeAt = now;
-  try { adb(['shell', 'touch /data/local/tmp/dshframe/keepawake'], 5000).catch(() => {}); } catch { /* ignore */ }
+  try { adb(['shell', 'mkdir -p /data/local/tmp/dshframe 2>/dev/null; touch /data/local/tmp/dshframe/keepawake'], 5000).catch(() => {}); } catch { /* ignore */ }
 }
 
 export async function adb(args, timeout = 30000) {
@@ -675,6 +675,8 @@ function makeState() {
    */
   byHost: false,
   dpi: 320,                                    // 建屏时用的 dpi，池用来做身份金丝雀
+  maxFps: 60,
+  imePolicy: 'hide',
   launchedPkgs: [],
   /* 屏是**意外**没的（DisplayHost 被杀 / 被系统回收），不是用户主动关的。
    * 落盘后看门狗据此重建；用户 stop() 时清零。2026-12-04 加。 */
@@ -1376,6 +1378,8 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     state.dpi = dpi;
     state.hwc = hwc;
     state.systemDecorations = systemDecorations;
+    state.maxFps = maxFps;
+    state.imePolicy = imePolicy;
     state.byHost = true;
     diag('state', 'byhost-set', { displayId: state.displayId, how: 'host-create' });
   }
@@ -1605,6 +1609,8 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     state.dpi = dpi;
     state.hwc = hwc;
     state.systemDecorations = systemDecorations;
+    state.maxFps = maxFps;
+    state.imePolicy = imePolicy;
     globalThis.__vdMark && globalThis.__vdMark('display-from-log');
   }
   // 等屏出现（差集）—— 日志没拿到时的兜底
@@ -1648,6 +1654,8 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
           state.dpi = dpi;
           state.hwc = hwc;
           state.systemDecorations = systemDecorations;
+          state.maxFps = maxFps;
+          state.imePolicy = imePolicy;
           state.byHost = true;    // 标记：这块屏是 DisplayHost 持有的
           break;
         }
@@ -1667,6 +1675,8 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
       state.dpi = dpi;                          // 记录给池认身份用
       state.hwc = hwc;                          // 记下请求值，复用分支的差异对比要用
       state.systemDecorations = systemDecorations;
+      state.maxFps = maxFps;
+      state.imePolicy = imePolicy;
       break;
     }
   }
@@ -2335,12 +2345,7 @@ function forget(reason) {
  *   ① dumpsys activity activities 里这块屏还有没有 task（occupancy.js 已经在解析）
  *   ② mCurrentFocus 是不是 null
  *
- * @returns {Promise<{state:'app'|'empty'|'zombie'|'unknown', pkg:string, taskCount:number, focus:string, adbOk:boolean}>}
- *
- * **zombie 是 2026-11-25 新加的**：用户锁屏后，虚拟屏变成「任务还在、
- * 但 mHasContent=false / mCurrentFocus=null、画面纯黑」的僵尸态。
- * force-stop 重拉也没用，必须重建整块屏（实测确认）。
- * 光看任务数会误判成「有 App」，所以要把这种情况单独分出来。
+ * @returns {Promise<{state:'app'|'empty'|'unknown', pkg:string, taskCount:number, focus:string, adbOk:boolean}>}
  */
 export async function screenState() {
   const out = { state: 'unknown', pkg: '', taskCount: 0, focus: '', adbOk: false };
@@ -2372,15 +2377,12 @@ export async function screenState() {
       out.state = focusNull ? 'empty' : 'app';
       const m = out.focus.match(/u\d+ ([\w.]+)\//);
       if (m) out.pkg = m[1];
-    } else if (out.state === 'app' && focusNull) {
-      /* **任务在、但没焦点 = 僵尸屏。**
-       *
-       * 锁屏之后就是这个状态：activity 的任务还挂在屏上，
-       * 但屏 mHasContent=false、mCurrentFocus=null，渲染出来是纯黑。
-       * 实测 force-stop 重拉救不回来，只能重建整块屏。
-       */
-      out.state = 'zombie';
     }
+    /* **不凭 mCurrentFocus=null 判僵尸态**（2026-12-17 复核）：mHasContent
+     * 对虚拟屏恒为 false，而前台转场或 DisplayHost 的 PRIVATE 屏正常时也可能
+     * 短暂拿不到 mCurrentFocus。据此自动拆屏/报错曾在真实设备上缺乏对照实验
+     *（见 docs/产品意图.md 第六节：自动修复的判据必须能验证）。这里只按任务数
+     * 报 app / empty；是否真的渲染纯黑由调用方看图判断。 */
   } catch { /* 保持 unknown */ }
   return out;
 }
@@ -2388,11 +2390,6 @@ export async function screenState() {
 /** 把 screenState 的结果转成一句人能看懂的话。没有 App 时明确说「截图会黑」。 */
 export function describeScreenState(st) {
   if (!st || st.state === 'unknown') return '';
-  if (st.state === 'zombie') {
-    return '⚠️ 这块屏处于**僵尸态**（任务还在但没焦点、渲染纯黑）。\n'
-      + '   常见原因：手机锁屏过 —— 锁屏会让虚拟屏进睡眠，醒来后不自动恢复。\n'
-      + '   force-stop 重拉 App 没用，**必须重建整块虚拟屏**：先 vdisplay_stop 再 vdisplay_start。';
-  }
   if (st.state === 'empty') {
     return '⚠️ 这块屏上**已经没有 App 了**（可能被你从后台划掉、或者它自己崩了）。\n'
       + '   截图会是纯黑、OCR 读到 0 行 —— 这不是「加载中」，是真的没东西。\n'
@@ -2744,7 +2741,19 @@ async function homePackages() {
   return set;
 }
 
-export async function launch(pkg, activity, mode = 'move') {
+export async function launch(pkg, activity, mode = 'move', uri = '') {
+  /* **所有入口都必须在这里校验参数**（2026-12-17 审查）：
+   * 插件的 tools.launch 有白名单，但 daemon/MCP/CLI 曾把 activity 原样拼进
+   * `am start -n pkg/activity`，`;` 能注入任意 shell 命令。vd.launch 是
+   * 所有入口的必经之路，白名单放在这里才堵得住。 */
+  pkg = String(pkg || '').trim();
+  if (!/^[a-z][\w.]*$/i.test(pkg)) {
+    return { ok: false, hint: 'pkg 不合法：只允许字母、数字、下划线和点。' };
+  }
+  activity = String(activity || '').trim();
+  if (activity && !/^[A-Za-z_$][\w.$]*$/.test(activity)) {
+    return { ok: false, hint: 'activity 不合法：只允许字母、数字、下划线、$ 和点，不能有分号空格等。' };
+  }
   /* **硬拒绝把 home/launcher 投到虚拟屏**（2026-12-11 真实事故）。
    * 这不是性能或体验问题，是会把用户主屏搞坏的操作。 */
   try {
@@ -2845,7 +2854,12 @@ export async function launch(pkg, activity, mode = 'move') {
   // 省略 activity 时不能只写 `-n <pkg>`——实测报 Bad component name。
   // 先用 resolve-activity 查出默认入口，查不到再退回 monkey 的 launcher intent。
   let comp;
-  if (activity) {
+  if (uri) {
+    /* **深链用 VIEW Intent**：不能走 `-n pkg/launcherActivity`，那会忽略 data URI。
+     * URI 用单引号包起来并转义单引号，防止 `&`/`?` 和控制字符破坏 shell。 */
+    const _q = "'" + String(uri).replace(/'/g, "'\\''") + "'";
+    comp = `-a android.intent.action.VIEW -d ${_q} -p ${pkg}`;
+  } else if (activity) {
     comp = `-n ${pkg}/${activity}`;
   } else {
     const res = await shell(`cmd package resolve-activity --brief -c android.intent.category.LAUNCHER ${pkg} 2>/dev/null | tail -1`);

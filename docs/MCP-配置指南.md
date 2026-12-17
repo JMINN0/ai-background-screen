@@ -174,15 +174,15 @@ Cline 的 MCP 配置在 VSCode 的设置里（`mcpServers` 对象），也可以
       "command": "node",
       "args": ["/Users/你的用户名/ai-background-screen/screen/bin/mcp-server.mjs"],
       "disabled": false,
-      "autoApprove": ["vdisplay_status", "vdisplay_shot", "vdisplay_text", "vdisplay_apps"]
+      "autoApprove": ["vdisplay_status", "vdisplay_ui", "vdisplay_apps", "vdisplay_window"]
     }
   }
 }
 ```
 
 `autoApprove` 是 Cline 特有的：列进去的工具不会每次弹确认。
-**只往里放只读工具**（status / shot / text / apps），
-`vdisplay_input`、`vdisplay_launch`、`vdisplay_stop` 这种会改设备的不要自动批准。
+**只往里放纯只读工具**（`vdisplay_status` / `vdisplay_ui` / `vdisplay_apps` / `vdisplay_window` / `vdisplay_live_shot` / `vdisplay_roi` / `vdisplay_wait_stable` / `screen_shot_main` 等，完整集合见 `screen/src/tool-meta.js` 的 `READ_ONLY_TOOLS`）。
+`vdisplay_input`、`vdisplay_launch`、`vdisplay_stop` 会改设备；**`vdisplay_shot` / `vdisplay_text` / `vdisplay_find*` / `vdisplay_probe*` 也不是纯只读**（内部会走 `vd.start()` / 重启编码器，需要参与操作权租约），不要自动批准。
 
 ### 3.5 用 npm 全局装的那份（不克隆源码）
 

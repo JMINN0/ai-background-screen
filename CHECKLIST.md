@@ -3,6 +3,17 @@
 > 用户要求：全部搞定 + 交叉验证 + 对抗挑刺，确认了才推送。
 > 压缩上下文后按这份重建。
 
+## 2026-12-18（0.9.2 发布）
+
+- [x] 移除未验证的僵尸屏自动重建/判据（`screenState` 不再按焦点判 zombie；`vdisplay_status` 只按任务数报 App / 没有 App）
+- [x] 修 `tools._start` 建屏 state OFF 重试分支的 `ReferenceError`（保留 orientation/maxFps/imePolicy）
+- [x] 只读工具集改对：`shot/text/find*/probe*` 等触发 `vd.start()` 的工具纳入操作权租约，纯只读集合见 `screen/src/tool-meta.js`
+- [x] `vd.launch` 统一校验 pkg/activity 白名单，堵住 daemon/MCP/CLI 的 activity 命令注入
+- [x] `windowState` 兼容对象参数；watchdog `vdisplay.json` 缺失不误退出；`stream.forgetDisplay` 扁平复位 + daemon stop 清 stream；`tapId` 尊重失败；`start` 返回 `ok:true`；只读调用不续 keepawake；`open` 复用 launch 定级/working；停屏计数排除当前屏
+- [x] 文档同步：工具数 49（MCP 47）、版本 0.9.2、僵尸态/只读语义说明（README、README.en、llms.txt、ARCHITECTURE、AI-使用手册、MCP-配置指南、HANDOFF）
+- [x] 验证：`cd screen && node --check`（38 文件）通过；`node --test` 8/8（含真机 `full-verify` 21/21）通过；结束无 daemon/lock/虚拟屏，主屏焦点回到 DSH Go
+- [x] 发布：提交并推送 GitHub `origin/main`，npm 发布 `ai-background-screen@0.9.2` 并核验（以最终远端为准）
+
 ## 已完成（今天全部改动）
 
 ### 用户报的 bug
