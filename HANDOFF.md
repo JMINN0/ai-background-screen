@@ -10,8 +10,8 @@
 虚拟屏主链路全部跑通并实测过。**0.9.2** 修掉了审查报告的 4 个 P1 阻塞项和一批 P2/P3；`node --test` 8/8（含真机 `full-verify` 21/21）通过。
 
 ```
-git   0.9.2（已推送 origin/main）
-npm   ai-background-screen@0.9.2（已发布）
+git   24be785（release: 0.9.2，已推送 origin/main）
+npm   ai-background-screen@0.9.2（已发布，tarball 52 文件）
 设备  干净：0 虚拟屏 / 0 残留进程 / 0 daemon
 ```
 

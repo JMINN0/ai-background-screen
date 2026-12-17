@@ -12,7 +12,7 @@
 - [x] `windowState` 兼容对象参数；watchdog `vdisplay.json` 缺失不误退出；`stream.forgetDisplay` 扁平复位 + daemon stop 清 stream；`tapId` 尊重失败；`start` 返回 `ok:true`；只读调用不续 keepawake；`open` 复用 launch 定级/working；停屏计数排除当前屏
 - [x] 文档同步：工具数 49（MCP 47）、版本 0.9.2、僵尸态/只读语义说明（README、README.en、llms.txt、ARCHITECTURE、AI-使用手册、MCP-配置指南、HANDOFF）
 - [x] 验证：`cd screen && node --check`（38 文件）通过；`node --test` 8/8（含真机 `full-verify` 21/21）通过；结束无 daemon/lock/虚拟屏，主屏焦点回到 DSH Go
-- [x] 发布：提交并推送 GitHub `origin/main`，npm 发布 `ai-background-screen@0.9.2` 并核验（以最终远端为准）
+- [x] 发布：GitHub `origin/main` 已推送 `24be785`（release: 0.9.2）；npm 已发布 `ai-background-screen@0.9.2` 并核验（`latest=0.9.2`，tarball 52 文件，shasum `2a1be470…`，bin 10 个入口都在）
 
 ## 已完成（今天全部改动）
 
