@@ -11,7 +11,7 @@
 - [x] CLI：`vdisplay input --intent read|write|pay|login|face` 透传
 - [x] 验证：`node --check` 38 文件；`node --test` 8/8（含真机 `full-verify` 21/21）；定向真机 `start` 无 pkg→calculator2 自检全绿含 shown=true、`manageOverlay:false` 后窗仍在且 `screens.json {}`、CLI `--intent read` 正常；结束无残留
 - [x] 文档：README、screen/README、docs/AI-使用手册、README.en、llms.txt、HANDOFF、CHECKLIST 同步（manageOverlay、空屏自检、Surface shown、CLI intent、0.9.2 已知 P0）
-- [x] 发布：release 0.9.3 提交推送 + npm publish 并核验（hash 待记录）
+- [x] 发布：GitHub `origin/main` 已推送 `4298070`（release: 0.9.3）；npm 已发布 `ai-background-screen@0.9.3` 并核验（`latest=0.9.3`，tarball 52 文件，shasum `21d6b659…`，bin 10 个入口都在）
 - [ ] 0.9.2 处置（`npm deprecate` / `npm unpublish` / 不动）等主人决定
 
 ## 2026-12-18（0.9.2 发布）

@@ -10,8 +10,8 @@
 虚拟屏主链路全部跑通并实测过。**0.9.3** 修掉 2026-12-17 报告里的 P0/P1（看门狗 `overlay:false` 误关浮窗、空屏自检误判/Settings 候选、悬浮窗 `Surface: shown` 检查、CLI `--intent`）；`node --test` 8/8（含真机 `full-verify` 21/21）通过。
 
 ```
-git   release: 0.9.3（见 git log，已推送 origin/main）
-npm   ai-background-screen@0.9.3（已发布，待核验记录）
+git   4298070（release: 0.9.3，已推送 origin/main）
+npm   ai-background-screen@0.9.3（已发布并核验：latest=0.9.3，tarball 52 文件，shasum 21d6b659…）
 设备  干净：0 虚拟屏 / 0 残留进程 / 0 daemon
 ```
 
