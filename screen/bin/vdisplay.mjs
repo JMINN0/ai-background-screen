@@ -307,6 +307,7 @@ const USAGE = `vdisplay —— 操作一块用户看不见的虚拟屏
   vdisplay input text  --text "要输入的字"
   vdisplay input key   --key KEYCODE_BACK
   vdisplay input paste [--text "要粘的内容"]
+  vdisplay input ...   [--intent read|write|pay|login|face]   操作意图（默认 write；只读操作传 read）
   vdisplay tool <工具名> ['<参数 JSON>']   调用完整工具集（--args '<json>' 亦可）
   vdisplay daemon stop
 
@@ -366,6 +367,18 @@ function human(action, r) {
       lines.push(`虚拟屏在运行：displayId=${r.displayId}`);
       if (r.focusedApp) lines.push(`上面跑着：${r.focusedApp}`);
       if (r.mainFocus) lines.push(`主屏焦点：${r.mainFocus}`);
+      if (r.overlay) {
+        const o = r.overlay;
+        const modeText = o.mode === 'headless' ? '无窗口模式（headless）' : '有窗口模式';
+        let winText = '无推流端口';
+        if (o.port) {
+          if (!o.window || !o.window.exists) winText = '窗口不存在';
+          else if (o.window.shown === false) winText = '窗口存在但 Surface: shown=false（被隐藏）';
+          else if (o.window.shown === true) winText = '窗口存在且 Surface: shown=true';
+          else winText = '窗口存在，shown 未知';
+        }
+        lines.push(`悬浮窗：${modeText}；${winText}${o.port ? '（port=' + o.port + '）' : ''}`);
+      }
       return lines.join('\n');
 
     case 'stop':
@@ -536,7 +549,7 @@ async function main() {
       kind: sub,
       x: num('x'), y: num('y'), nx: num('nx'), ny: num('ny'),
       x1: num('x1'), y1: num('y1'), x2: num('x2'), y2: num('y2'),
-      ms: num('ms'), text: str('text'), key: str('key'),
+      ms: num('ms'), text: str('text'), key: str('key'), intent: str('intent'),
     };
   } else if (cmd === 'tool') {
     const toolName = sub;

@@ -260,6 +260,13 @@ async function _start(args) {
         _tried.push(cand);
         try {
           const lr = await launch({ pkg: cand });
+          /* vd.launch 会拒绝 type=home 等情况；tools.launch 会返回 ok:false。
+           * 不能把被拒绝的候选当成 castPkg，否则自检会去等一个根本不会出现的 App。 */
+          if (lr?.ok === false) {
+            parts.push('⚠️ 自动投 ' + cand + ' 失败：'
+              + String(lr?.text || '').split('\n')[0].slice(0, 120) + '，换下一个');
+            continue;
+          }
           /* **轮询窗口出现，不盲等 900ms。**
            * 原来每个候选投完要等 900ms 再查浮窗是否被藏 ——
            * 2-3 个候选被拒就是 1.8-2.7 秒纯等待。
@@ -288,9 +295,13 @@ async function _start(args) {
     } else if (castPkg) {
       try {
         const lr = await launch({ pkg: castPkg, activity: args.activity });
-        parts.push('已把 ' + castPkg + ' 投到这块屏：' + String(lr?.text || '').split('\n')[0]);
-        // 给它一点时间渲染出第一帧，自检才有东西可查
-        await new Promise((res) => setTimeout(res, 1200));
+        if (lr?.ok === false) {
+          parts.push('⚠️ 投屏失败：' + String(lr?.text || '').split('\n')[0]);
+        } else {
+          parts.push('已把 ' + castPkg + ' 投到这块屏：' + String(lr?.text || '').split('\n')[0]);
+          // 给它一点时间渲染出第一帧，自检才有东西可查
+          await new Promise((res) => setTimeout(res, 1200));
+        }
       } catch (e) {
         parts.push('⚠️ 投屏失败：' + String(e?.message || e).slice(0, 60));
       }
@@ -305,8 +316,8 @@ async function _start(args) {
     parts.push('正在快速自检…');
     let sc = null;
     try {
-      sc = await selfCheck({ displayId: r.displayId, expectPkg: castPkg || undefined });
-      for (const c of sc.checks) parts.push((c.ok ? '  ✅ ' : '  ❌ ') + c.name + '：' + c.evidence);
+      sc = await selfCheck({ displayId: r.displayId, expectPkg: castPkg || undefined, allowEmpty: !castPkg });
+      for (const c of sc.checks) parts.push((c.skipped ? '  ⏭ ' : (c.ok ? '  ✅ ' : '  ❌ ')) + c.name + '：' + c.evidence);
 
       if (!sc.ok && args?.autoRepair !== false) {
         const bad = sc.checks.filter((c) => !c.ok);
@@ -327,9 +338,9 @@ async function _start(args) {
         const recheckId = repairCtx.newDisplayId || r.displayId;
         r.displayId = recheckId;   // 自动修复可能重建了屏，后续焦点检查和返回值都用新屏
         parts.push('复检（displayId=' + recheckId + '）…');
-        sc = await selfCheck({ displayId: recheckId, expectPkg: castPkg || undefined });
+        sc = await selfCheck({ displayId: recheckId, expectPkg: castPkg || undefined, allowEmpty: !castPkg });
         for (const c of sc.checks) {
-          const mark = c.ok ? '  ✅ ' : (c.unmeasured ? '  ⚠️ ' : '  ❌ ');
+          const mark = c.skipped ? '  ⏭ ' : (c.ok ? '  ✅ ' : (c.unmeasured ? '  ⚠️ ' : '  ❌ '));
           parts.push(mark + c.name + '：' + c.evidence);
         }
       }
@@ -366,6 +377,7 @@ async function _start(args) {
       } catch { /* 清理失败不影响建屏结果 */ }
 
       const unm = sc.unmeasured || 0;
+      const skippedCount = sc.checks.filter((c) => c.skipped).length;
       if (sc.ok) {
       /* **建屏成功 = 一次任务完成 → 自动亮绿色。**
        * 用户要求「任务完成后来个提示完成了」，而且不用 AI 管这个颜色。
@@ -373,8 +385,12 @@ async function _start(args) {
       if (sc.ok) {
         try { void vd.flushAutoEdge('done')?.catch?.(() => {}); } catch { /* 光效失败不影响结果 */ }
       }
-        parts.push(unm ? ('创建完成并自检通过 ✅（但有 ' + unm + ' 项没量到，见 ⚠️）')
-                       : '创建完成并自检通过 ✅');
+        if (skippedCount > 0) {
+          parts.push('创建完成（屏幕还没有 App：' + skippedCount + ' 项画面检查已跳过；需要时用 vdisplay_launch 投一个 App）');
+        } else {
+          parts.push(unm ? ('创建完成并自检通过 ✅（但有 ' + unm + ' 项没量到，见 ⚠️）')
+                         : '创建完成并自检通过 ✅');
+        }
         /* **明令禁止绕开工具自己敲 adb**（2026-12-03 加，子代理实测踩到）。
          *
          * 现场：子代理建屏成功后，用 `adb shell input -d <id> tap x y` 按键，
@@ -593,7 +609,8 @@ export async function pickHomeLike(opts = {}) {
    * 用户报「浮窗突然不见了」的根因就是这个。
    */
   const candidates = [
-    'com.android.settings',            // activity-alias，无 launchMode = standard，一定渲染
+    /* com.android.settings 已移除（2026-12-18）：它可能是 type=home 的全局单例，
+     * vd.launch 会硬拒绝；选它只会让启动流程误以为投上了，自检却拿不到画面。 */
     'com.android.deskclock',           // 时钟
     'com.android.calculator2',         // 计算器
     /* **下面三个是 2026-11-24 实测新增的。**
@@ -661,9 +678,21 @@ export async function pickHomeLike(opts = {}) {
         candInfo.set(parts[0], { installed: Boolean(parts[1]), running: Boolean(parts[2]) });
       }
     } catch { /* 查不到就走原来的逐候选路径 */ }
+  /* **排除系统桌面包。** vd.launch 对 type=home 的包是硬拒绝（会把主屏任务搬走）。
+   * 候选表最后兜底要靠这里的 homePkgs 过滤，避免以后 ROM 把某个候选改成桌面。 */
+  const homePkgs = new Set();
+  try {
+    const homeOut = await vd.shell('cmd package query-activities -a android.intent.action.MAIN '
+      + '-c android.intent.category.HOME 2>/dev/null');
+    for (const line of String(homeOut || '').split('\n')) {
+      const hm = line.match(/packageName=([a-zA-Z0-9._]+)/);
+      if (hm) homePkgs.add(hm[1]);
+    }
+  } catch { /* 查询失败时至少候选表已不含已知桌面 */ }
   let fallback = '';   // 全被跳过时的兜底（2026-11-26）
   for (const pkg of candidates) {
     if (exclude.has(pkg)) continue;         // 上一轮试过会藏浮窗，跳过
+    if (homePkgs.has(pkg)) continue;        // type=home 全局单例，vd.launch 会拒绝
     if (allFocus.includes(pkg)) continue;   // 任何一块屏上正在用，都别 force-stop
     /* **在后台跑着的也别碰。**
      *
@@ -700,6 +729,10 @@ export async function selfCheck(args = {}) {
   /* 「量不了」既不是通过也不是失败，必须单独一类。
    * 混进 ok 里就是假成功，混进 fail 里就是假失败（会触发不必要的自动修复）。 */
   const pushUnmeasured = (name, why) => checks.push({ name, ok: false, unmeasured: true, evidence: String(why || '') });
+  /* 空屏是合法初始状态：还没投 App 时，画面帧/画面内容是「有 App 后才检查的项」。
+   * 标成 skipped（ok:true，不计未测），避免把空屏误判成故障、触发自动修复。 */
+  const allowEmpty = args?.allowEmpty === true;
+  const pushSkipped = (name, why) => checks.push({ name, ok: true, skipped: true, evidence: String(why || '') });
   const displayId = args.displayId != null ? String(args.displayId) : null;
 
   // ① 屏在不在
@@ -791,7 +824,9 @@ export async function selfCheck(args = {}) {
     head = buf.length > 3 ? [buf[0], buf[1], buf[2]] : null;
   } catch { /* 取不到即失败 */ }
   const isJpeg = head && head[0] === 0xFF && head[1] === 0xD8 && head[2] === 0xFF;
-  push('画面帧可取', jpgLen > 1000 && isJpeg, jpgLen + ' 字节' + (isJpeg ? ' JPEG头正确' : ' 不是JPEG'));
+  const frameOk = jpgLen > 1000 && isJpeg;
+  if (allowEmpty && !frameOk) pushSkipped('画面帧可取', '还没有投 App（空屏），不检查画面帧');
+  else push('画面帧可取', frameOk, jpgLen + ' 字节' + (isJpeg ? ' JPEG头正确' : ' 不是JPEG'));
 
   // ④ 画面不是全黑（全黑说明 App 没起来、或还没渲染完）
   let bright = -1;
@@ -841,8 +876,14 @@ export async function selfCheck(args = {}) {
     /* **证据里要带及格线**（2026-12-01 改，子代理反馈「只给数字，我不知道算不算及格」）。
      * 之前只写「平均亮度=24 标准差=22」，读者无法判断 24 是高还是低。
      */
-    push('画面有内容', okBright && okContrast,
-      '平均亮度=' + bright + '(需>8) 标准差=' + (contrast >= 0 ? contrast + '(需>6)' : '未测') + (why ? ' ⚠️' + why : ''));
+    if (allowEmpty && !(okBright && okContrast)) {
+      pushSkipped('画面有内容', '还没有投 App（空屏），不检查画面内容');
+    } else {
+      push('画面有内容', okBright && okContrast,
+        '平均亮度=' + bright + '(需>8) 标准差=' + (contrast >= 0 ? contrast + '(需>6)' : '未测') + (why ? ' ⚠️' + why : ''));
+    }
+  } else if (allowEmpty) {
+    pushSkipped('画面有内容', '还没有投 App（空屏），不检查画面内容');
   } else {
     pushUnmeasured('画面有内容', '无法解码这一帧（PIL/curl 失败或超时）');
   }
@@ -869,51 +910,54 @@ export async function selfCheck(args = {}) {
     /* 注意字符串拼接位置：`'dsh-overlay:' + port` 写成全引号形式会被当成字面量，
      * grep 收到的是 `'dsh-overlay:' + port` 这串字符，永远匹配不到。
      * 2026-11-22 踩到：窗口 title 明明存在（dsh-overlay:38827），自检却报「窗口数=0」。 */
-    const r = await run('adb', ['-s', target, 'shell',
-      "dumpsys window windows 2>/dev/null | grep -B1 -A6 'dsh-overlay:" + port + "'"],
+    /* **必须拿完整 dumpsys，并按 Window # 切块。**
+     * 以前是 `grep -B1 -A6 'dsh-overlay:<port>'`，既数不准窗口，
+     * 也在块尾截断——`Surface: shown=` 往往在后面，根本看不到。
+     * 2026-12-17 核查报告：窗口对象在、Surface 被系统藏了，自检仍报「可见」。 */
+    const r = await run('adb', ['-s', target, 'shell', 'dumpsys window windows 2>/dev/null'],
       { timeout: 8000 }).catch(() => ({ stdout: '' }));
     const txt = String(r.stdout || '');
-    /* **数 Window{ 条目，不数字符串出现次数。**
-     * 2026-11-22 踩到：一个窗口里 `dsh-overlay:38829` 这串会出现 5 次
-     * （title、mAttrs、mFrame 等多处引用），按字符串计数会把 1 个窗口数成 5 个。
-     * 证据数字错了比没有证据更糟 —— 它看起来精确，实际是假的。
-     */
-    /* 标题格式：`dsh-overlay:<port>` 或 `dsh-overlay:<port>@<displayId>`（2026-12-06 起带屏号）。
-     * 不容纳 @ 后缀时窗口数恒为 0：自检会给出「0 个窗口却可见」的矛盾证据，
-     * vdisplay_window 会误报 no-window。 */
-    const winMatches = txt.match(/Window\{[a-f0-9]+ u0 dsh-overlay:\d+(?:@\d+)?\}/g) || [];
-    const mine = winMatches.length;
-    const legacy = !/dsh-overlay:/.test(txt);
-    winCount = legacy ? (txt.match(/Window\{/g) || []).length : mine;
+    const blocks = txt.split(/\n(?=\s*Window #\d+ )/);
+    /* 标题格式：`dsh-overlay:<port>` 或 `dsh-overlay:<port>@<displayId>`（2026-12-06 起带屏号）。 */
+    /* 必须匹配 Window{... u0 dsh-overlay:<port>@<displayId>} 这个标题本身。
+     * 只搜字符串会误数：App 窗口块里也会在别的字段提到浮窗标题，
+     * 实测会把 1 个浮窗数成 2 个（2026-12-18 真机自检）。 */
+    const titleRe = new RegExp('Window\\{[^}\\n]* u0 dsh-overlay:' + port + '(?:@\\d+)?\\}');
+    const mine = blocks.filter((b) => titleRe.test(b));
+    winCount = mine.length;
     // 屏幕尺寸
     const sz = await run('adb', ['-s', target, 'shell', 'wm size'], { timeout: 6000 }).catch(() => ({ stdout: '' }));
     const m = String(sz.stdout || '').match(/(\d+)x(\d+)/);
     const scrW = m ? Number(m[1]) : 0;
     const scrH = m ? Number(m[2]) : 0;
-    /* 实际格式是 `mAttrs={(x,y)(w x h) ...}` —— 位置和尺寸，不是 frame 边界。
-     * 2026-11-22 第一次写成 frame=[l,t][r,b]，永远匹配不到，自检报假警。
-     * 真样例：mAttrs={(20,312)(486x1074) gr=TOP START CENTER ...} */
-    const attrs = [...txt.matchAll(/mAttrs=\{\((-?\d+),(-?\d+)\)\((\d+)x(\d+)\)/g)];
-    for (const f of attrs) {
-      const l = Number(f[1]), t = Number(f[2]), w = Number(f[3]), h = Number(f[4]);
-      if (w < 40 || h < 40) continue;                      // 尺寸不合理（收起成一条也算可见，但别把 0 当可见）
-      const rr = l + w, bb = t + h;
-      if (scrW && scrH) {
-        // 至少要有一部分落在屏幕可见区域内
-        const overlapW = Math.min(scrW, rr) - Math.max(0, l);
-        const overlapH = Math.min(scrH, bb) - Math.max(0, t);
-        if (overlapW < 40 || overlapH < 40) continue;
+    let hiddenOnly = false;
+    for (const block of mine) {
+      /* 窗口存在不等于用户看得见：系统/App 可以用 HIDE_NON_SYSTEM_OVERLAY 隐藏它。 */
+      if (!/Surface: shown=true/.test(block)) { hiddenOnly = true; continue; }
+      /* 实际格式是 `mAttrs={(x,y)(w x h) ...}` —— 位置和尺寸，不是 frame 边界。 */
+      const attrs = [...block.matchAll(/mAttrs=\{\((-?\d+),(-?\d+)\)\((\d+)x(\d+)\)/g)];
+      for (const f of attrs) {
+        const l = Number(f[1]), t = Number(f[2]), w = Number(f[3]), h = Number(f[4]);
+        if (w < 40 || h < 40) continue;                    // 尺寸不合理（收起成一条也算可见，但别把 0 当可见）
+        const rr = l + w, bb = t + h;
+        if (scrW && scrH) {
+          // 至少要有一部分落在屏幕可见区域内
+          const overlapW = Math.min(scrW, rr) - Math.max(0, l);
+          const overlapH = Math.min(scrH, bb) - Math.max(0, t);
+          if (overlapW < 40 || overlapH < 40) continue;
+        }
+        winVisible = true;
+        winEvidence = '窗口数=' + winCount + '，Surface: shown=true，位置(' + l + ',' + t + ') px，尺寸' + w + 'x' + h;
+        break;
       }
-      winVisible = true;
-      winEvidence = '窗口数=' + winCount + '，位置(' + l + ',' + t + ') px，尺寸' + w + 'x' + h;
-      break;
+      if (winVisible) break;
     }
-    if (!winEvidence) winEvidence = '窗口数=' + winCount + '，但没解析到可见的窗口位置';
-    /* 窗口数为 0 时不允许判可见：mAttrs 可能来自上下文里的别的窗口。 */
-    if (winCount === 0) {
-      winVisible = false;
-      winEvidence = '没找到 dsh-overlay 窗口（' + (winEvidence || '无证据') + '）';
+    if (!winEvidence) {
+      if (winCount === 0) winEvidence = '没找到 dsh-overlay:' + port + ' 窗口';
+      else if (hiddenOnly) winEvidence = '窗口数=' + winCount + '，但 Surface: shown=false（被系统或 App 隐藏）';
+      else winEvidence = '窗口数=' + winCount + '，但没解析到可见的窗口位置';
     }
+    if (winCount === 0) winVisible = false;
   } catch { winEvidence = '查询失败'; }
   push('悬浮窗可见', winVisible, winEvidence);
 
@@ -1866,6 +1910,21 @@ export async function status() {
     else if (ss.state === 'app' && ss.pkg) extra = `\n屏上 App：${ss.pkg}（${ss.taskCount} 个任务）`;
     else if (ss.state === 'unknown') extra = '\n（屏上状态没测到 —— dumpsys 可能超时，不代表正常）';
   } catch { /* ignore */ }
+  let overlayExtra = '';
+  try {
+    const _id = Number(st.displayId) || 0;
+    const _mode = wantsOverlay(_id);
+    const _port = screenPorts.get(_id) || 0;
+    let _win = '端口未记录';
+    if (_port) {
+      const w = await windowState(_port);
+      if (!w.exists) _win = '窗口不存在';
+      else if (w.shown === false) _win = '窗口存在但 Surface: shown=false（被系统或 App 隐藏）';
+      else if (w.shown === true) _win = '窗口存在且 Surface: shown=true';
+      else _win = '窗口存在，shown 未知';
+    }
+    overlayExtra = `\n悬浮窗模式：${_mode ? '有窗口（overlay:true）' : '无窗口（headless）'}；${_win}${_port ? '（port=' + _port + '）' : ''}`;
+  } catch { /* 状态查询失败不阻塞 status */ }
   return {
     text: `虚拟屏运行中：displayId=${st.displayId}，SF id=${st.sfId}，已运行 ${st.uptimeSec} 秒，${st.width}x${st.height} @ ${st.dpi}dpi`
       + `\n主屏焦点：${focus || '(未测到)'}`
@@ -1887,6 +1946,7 @@ export async function status() {
         return '\n所有屏：' + labeled.join('  ');
       })()
       + extra
+      + overlayExtra
       + regFailureNote(),
   };
 }
@@ -2792,21 +2852,24 @@ export async function streamStart(args) {
    * **窗口要不要存在由用户和 AI 决定**，不由看门狗决定。
    * 推流端起来但没窗口，下次用户主动开屏/开窗就能直接用。
    */
-  /* **窗口意图按屏记录**（2026-12-05 审查后改）。
+  /* **管理窗口的开关**（2026-12-18 报告后的修复）。
    *
-   * 原来只有本次调用的 `overlay:false` 参数，没有任何地方记住它：
-   * 看门狗、自检修复、下一次 start 都不知道这块屏本来就不该有窗口，
-   * 于是「用户删掉的窗口又回来」和「该有的窗口没人管」都会发生。
+   * 看门狗只需要「把推流补起来」，不该决定窗口开/关，更不能改持久模式。
+   * `manageOverlay:false` 时：不读写 screens-mode，不新建也不关闭已有窗口。
    *
-   * 现在：显式参数优先并落盘；没传就查记录；没记录默认 true（兼容旧行为）。
+   * 显式 overlay:true/false 仍然是「这块屏以后要不要窗口」的持久意图；
+   * 没传就查记录；没记录默认 true（兼容旧行为）。
    */
-  let wantOverlay = wantsOverlay(s.displayId);
-  if (args && typeof args.overlay === 'boolean') {
+  const manageOverlay = args?.manageOverlay !== false;
+  let wantOverlay = manageOverlay ? wantsOverlay(s.displayId) : null;
+  if (manageOverlay && args && typeof args.overlay === 'boolean') {
     wantOverlay = args.overlay;
     await setMode(s.displayId, args.overlay);
   }
   let ov;
-  if (wantOverlay) {
+  if (!manageOverlay) {
+    ov = { ok: true, skipped: 'manageOverlay:false（只补推流，不动悬浮窗）' };
+  } else if (wantOverlay) {
     ov = await overlayStart(viewPort, s.displayId);
   } else {
     /* 无窗口模式：顺手把这块屏已有的窗口关掉。
@@ -2830,10 +2893,12 @@ export async function streamStart(args) {
     lines.push(`ImageReader 没起来：${fast.why || '未知'} —— 先跑 framesrv/build.sh 编译`);
   }
   lines.push(ov.ok
-    ? (wantOverlay
-      ? '悬浮窗已浮起（可拖动，单击收起，浮在任何 App 上）'
-      /* 无窗口模式要说清楚「什么在跑、什么没跑」，否则看起来像没成功 */
-      : `无窗口模式：未创建窗口（推流${fast.ok ? ' ✓' : ' 走 screencap'}；取帧服务仍在跑，AI 照样能看屏）`)
+    ? (wantOverlay === null
+      ? '只补推流：未改变悬浮窗开关，也未开关已有窗口'
+      : (wantOverlay
+        ? '悬浮窗已浮起（可拖动，单击收起，浮在任何 App 上）'
+        /* 无窗口模式要说清楚「什么在跑、什么没跑」，否则看起来像没成功 */
+        : `无窗口模式：未创建窗口（推流${fast.ok ? ' ✓' : ' 走 screencap'}；取帧服务仍在跑，AI 照样能看屏）`))
     : `悬浮窗没起来（${ov.why}）`);
   lines.push('打开 DSH Go 输入框上方的「AI 画面」胶囊也能看。');
   return { text: lines.join('\n') };

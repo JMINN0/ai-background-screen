@@ -158,7 +158,7 @@ dsh plugin --profile web add ./screen
 vdisplay_start
 
 # 往上投一个 App
-vdisplay_launch { pkg: "com.android.settings" }
+vdisplay_launch { pkg: "com.android.calculator2" }
 
 # 点一下
 vdisplay_input { kind: "tap", nx: 0.5, ny: 0.5 }
@@ -280,7 +280,7 @@ node screen/bin/vdisplay.mjs start
   ✅ 推流在监听：port=38836 ...
   ✅ 画面帧可取：27425 字节 JPEG头正确
   ✅ 画面有内容：平均亮度=14 标准差=21
-  ✅ 悬浮窗可见：窗口数=1，位置(59,312) 尺寸117x208
+  ✅ 悬浮窗可见：窗口数=1，Surface: shown=true，位置(59,312) px，尺寸117x208
   ✅ 画面是预期的 App：前台=mCurrentFocus=Window{...com.android.calendar...}
 创建完成并自检通过 ✅
 ```
@@ -406,14 +406,14 @@ node screen/bin/vdisplay.mjs stop --forceStopApps
 |---|---|---|---|
 | `虚拟屏存在` | `running` 为真**且**拿得到 displayId | 屏根本没建起来，或者建完立刻被系统收掉 | 先看 adb 是否还连通（第 0 步重跑）；再检查 `ADD_TRUSTED_DISPLAY` 权限 |
 | `推流在监听` | 取帧服务的端口在听，**且属于这块屏** | 端口被别的屏占着，或者 framesrv 没起来 | 插件会自动修一次；修完还 ❌ 就 `stop` 再 `start` |
-| `画面帧可取` | 真取一帧，且帧头是合法 JPEG | 取到 0 字节，或者根本不是图 | 屏上没 App 时 ImageReader 一帧不出，所以 `start` 会自动投一个 App —— 这一步 ❌ 多半是投放也失败了，看上一项 |
-| `画面有内容` | 算这一帧的平均亮度和标准差 | 纯黑 / 纯白（App 崩了，或者渲染不出来） | 全白通常是崩溃页；全黑见下面的[「虚拟屏全黑」](#虚拟屏全黑state-off) |
-| `悬浮窗可见` | 主屏上那个窗口真的在，且在屏幕范围内 | 窗口没出现，或者被别的 App 藏了 | 插件自己会 `appops set ... SYSTEM_ALERT_WINDOW allow`，一般不用你手点；某些 App 带 `HIDE_NON_SYSTEM_OVERLAY` 会把浮窗强制藏掉，`start` 会自动换一个 App 重试 |
+| `画面帧可取` | 真取一帧，且帧头是合法 JPEG | 取到 0 字节，或者根本不是图 | `start` 没传 `pkg` 时自动投一个普通 App；有 App 时这一步 ❌ 多半是投放失败或取帧挂了，看上一项。一个候选都投不上时空屏也合法，`画面帧可取`/`画面有内容` 会标 ⏭ 跳过，不算失败 |
+| `画面有内容` | 算这一帧的平均亮度和标准差 | 纯黑 / 纯白（App 崩了，或者渲染不出来） | 全白通常是崩溃页；全黑见下面的[「虚拟屏全黑」](#虚拟屏全黑state-off)。空屏时标 ⏭ 跳过 |
+| `悬浮窗可见` | 窗口标题匹配、位置/尺寸在屏内，**且 `Surface: shown=true`** | 窗口没出现、被系统/App 隐藏（`shown=false`），或位置尺寸不在屏内 | 插件自己会 `appops set ... SYSTEM_ALERT_WINDOW allow`，一般不用你手点；某些 App 带 `HIDE_NON_SYSTEM_OVERLAY` 会把浮窗藏掉（窗口在但 shown=false），`start` 会自动换一个 App 重试 |
 | `画面是预期的 App` | 这块屏的前台确实是刚投的那个包 | 投放失败，或者任务跑到了别的屏上 | 常见于 `singleTask` App —— `am start --display` 只会把主屏任务搬过去；也可能这个 App 主屏正开着，被拒绝了 |
 
 自检不过时插件**会自动修一次**（只修失败的那几项），修完再来一遍复检。
 所以输出里可能看到两轮 ✅/❌。**以复检那一轮为准**，而且复检里标 ⚠️ 的是「没量到」——
-它既不算通过也不算失败，不要把 ⚠️ 当 ✅ 用。
+它既不算通过也不算失败，不要把 ⚠️ 当 ✅ 用；标 ⏭ 的是空屏时跳过的画面项（还没有投 App，属合法初始状态）。
 
 ### 虚拟屏全黑（state OFF）
 

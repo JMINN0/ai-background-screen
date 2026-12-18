@@ -90,9 +90,13 @@ vdisplay input swipe --x1 100 --y1 200 --x2 300 --y2 400 [--ms 400]
 vdisplay input text  --text "要输入的字"
 vdisplay input key   --key KEYCODE_BACK
 vdisplay input paste [--text "要粘的内容"]
+vdisplay input ...   [--intent read|write|pay|login|face]   操作意图（L2+ 风控；只读操作传 read）
 vdisplay tool <工具名> ['<参数 JSON>']   调用完整工具集（--args '<json>' 亦可）
 vdisplay daemon stop
 ```
+
+`vdisplay start` 不传包名时会自动挑一个不会打断用户的普通 App 投上（会排除系统桌面/被拒绝的包）；一个候选都投不上时空屏也合法，画面帧/内容两项标 ⏭ 跳过。
+`--no-overlay` 是这块屏的持久无窗口模式；看门狗补推流用 `manageOverlay:false`，不会改这个模式，也不会新建或关闭已有悬浮窗。
 
 加 `--json` 输出机器可读的完整结果；加 `--client-id ID`（或环境变量 `VDISPLAY_CLIENT_ID`）区分不同 agent 的操作权身份。
 

@@ -1,7 +1,7 @@
 # AI 虚拟屏 — 让 AI 在另一块屏上操作手机，你的手机还是你的
 
 > 仓库：https://github.com/JMINN0/ai-background-screen
-> npm 包名与 bundle id 都是 `ai-background-screen`（当前 `0.9.2`，`latest`）。
+> npm 包名与 bundle id 都是 `ai-background-screen`（当前 `0.9.3`，`latest`）。
 > 旧包名 `offscreen-android`（`0.1.2`）已 deprecate，提示「已改名为 ai-background-screen」。
 > 配套的 adb 插件：`android-adb-direct`（`0.2.0`）。
 
@@ -121,6 +121,6 @@ bash framesrv/build.sh     # 重编取帧服务 dex → screen/assets/framesrv.d
 
 ## 许可证与状态
 
-- 状态：**实验性（v0.9.2）**，核心链路已跑通，但有多项功能是半成品
+- 状态：**实验性（v0.9.3）**，核心链路已跑通，但有多项功能是半成品
 - 平台：Android 12+（实测 Android 16 / 红魔 NX809J）
 - 许可证：见 [LICENSE](LICENSE)

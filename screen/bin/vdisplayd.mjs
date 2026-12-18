@@ -386,8 +386,24 @@ const ACTIONS = {
      */
     try {
       const idle = Date.now() - (opHolder.lastAt || 0);
+      let overlay = null;
+      try {
+        const id = Number(r.displayId) || 0;
+        if (id && r.running) {
+          const mode = (await import('../src/screens-mode.js')).wantsOverlay(id);
+          const T = await import('../src/tools.js');
+          const port = T.screenPorts?.get?.(id) || 0;
+          let win = null;
+          if (port) {
+            const w = await T.windowState(port);
+            win = { exists: !!w.exists, shown: w.shown ?? null, collapsed: w.collapsed ?? null };
+          }
+          overlay = { mode: mode ? 'window' : 'headless', port, window: win };
+        }
+      } catch { /* 状态查询失败不阻塞 status */ }
       return {
         ...r,
+        overlay,
         operator: opHolder.clientId
           ? {
               clientId: opHolder.clientId,
@@ -1327,13 +1343,18 @@ function startIdleWatch() {
              * 用户原话：「删掉了过一会又回来了，而且回来了还畸形了」——
              * 两个现象是同一段代码造成的：tick 重建 + 写死 360。
              */
-            /* **只补推流，不建窗口。**
+            /* **只补推流，不建窗口、不关窗口、不改窗口模式。**
              *
              * 用户 2026-11-24：「删掉了过一会又回来了」——
              * 看门狗把「用户主动关窗」当成「推流挂了」，重建了窗口。
              * 窗口该不该存在，由用户和 AI 决定，不该由看门狗决定。
+             *
+             * 2026-12-18 报告：旧写法传 overlay:false，会被 streamStart 当成
+             * 「这块屏以后都不要窗口」的持久模式，并把仍然存在的窗口
+             * 用 headless-switch 关掉。看门狗只能用 manageOverlay:false，
+             * 表示这次只补推流，窗口开/关交给用户和 AI。
              */
-            await T.streamStart({ displayId: st.displayId, fps: 2, overlay: false });
+            await T.streamStart({ displayId: st.displayId, fps: 2, manageOverlay: false });
             /* **必须更新宽限时间戳。**
              * 2026-11-25 审查抓到：lastStreamStartAt 只在 start/poolCreate 里更新，
              * 看门狗这条路从不更新 → 上面那个 60 秒宽限对它从来没生效，

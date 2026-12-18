@@ -247,7 +247,7 @@ vdisplay_apps {}          → 返回 `pm list packages -3` 的第三方包名列
 ```
 
 - `pkg` 是**包名**（`com.tencent.mm`），不是应用名（「微信」）。
-- `vdisplay_apps` 只列第三方应用、不含中文名；系统应用（`com.android.settings`）不在列表里但能直接用。拿不准就问用户，别猜。
+- `vdisplay_apps` 只列第三方应用、不含中文名；系统应用（如 `com.android.calculator2`）不在列表里但能直接指定包名。**系统桌面包（type=home，例如某些 ROM 上的 `com.android.settings`）永远不要投，`vdisplay_launch` 会硬拒绝。** 拿不准就问用户，别猜。
 
 **第 2 步 · 确认这个 App 没被用户占着（可选但推荐，多 AI / 长期任务必做）**
 
@@ -269,7 +269,7 @@ vdisplay_start {
 }
 ```
 
-`vdisplay_start` 一条命令做完：建屏 → 起推流 + 浮窗 → 投 `pkg`（不传就自动挑一个不会打断用户的 App）→ 五项自检 → 失败自动修一次再复检。
+`vdisplay_start` 一条命令做完：建屏 → 起推流 + 浮窗 → 投 `pkg`（不传就自动挑一个不会打断用户的普通 App，跳过系统桌面；一个候选都投不上时空屏也合法）→ 自检（空屏时画面帧/内容标 ⏭ 跳过）→ 失败自动修一次再复检。
 
 **怎么判断成功**：
 
@@ -277,6 +277,7 @@ vdisplay_start {
 |---|---|---|
 | `创建完成并自检通过 ✅` | 屏、推流、浮窗、画面、前台 App 全部验过 | 继续操作 |
 | `创建完成并自检通过 ✅（但有 N 项没量到）` | 有项测不到，不等于失败，但别当全过 | 看一眼标 ⚠️ 的项 |
+| `创建完成（屏幕还没有 App：N 项画面检查已跳过）` | 屏和浮窗已就绪，但没投上任何 App（空屏合法） | 需要时用 `vdisplay_launch` 指定 App |
 | 带 `❌` 的项 | 那一项真的失败 | 见 §2.5 排查 |
 | `⚠️ 推流起来了但悬浮窗没浮起来` | 用户看不到画面，但 AI 仍可操作 | 可继续，别骗用户说「你能看到了」 |
 | `建屏失败：<hint>` | 前置条件没满足（常见：adb 不通、机型缺 `ADD_TRUSTED_DISPLAY`） | 把 hint 原文转给用户，别自己改架构试 |
@@ -512,7 +513,7 @@ vd vdisplay_diff '{}'    # 第二次：才给你 mad / maxCell
 
 ### 2.5 场景五（重要）：出错了怎么排查
 
-**第一件事永远是 `vdisplay_status {}`**。它会把「屏上还有没有 App」写成一句话：
+**第一件事永远是 `vdisplay_status {}`**。它会按任务数报「屏上还有没有 App」，并附上悬浮窗模式/端口/`Surface: shown` 状态：
 
 | 返回里的关键句 | 含义 | 怎么办 |
 |---|---|---|
@@ -647,7 +648,7 @@ rm -f /tmp/vd-*.jpg /tmp/vd-*.png                                               
 ### 3.2 `pkg` —— 是包名，不是应用名
 
 ```
-✅ com.tencent.mm        ✅ com.xunmeng.pinduoduo     ✅ com.android.settings
+✅ com.tencent.mm        ✅ com.xunmeng.pinduoduo     ✅ com.android.calculator2
 ❌ 微信                  ❌ 拼多多                    ❌ com.tencent.weixin
 ```
 

@@ -1,21 +1,32 @@
 # 交接文件
 
 > 写给下一个接手的 AI（或者未来的我）。会话历史不可靠，这份文件和 git 才算数。
-> 最后更新：2026-12-18 00:10（+08:00）
+> 最后更新：2026-12-18 14:55（+08:00）
 
 ---
 
 ## 一句话状态
 
-虚拟屏主链路全部跑通并实测过。**0.9.2** 修掉了审查报告的 4 个 P1 阻塞项和一批 P2/P3；`node --test` 8/8（含真机 `full-verify` 21/21）通过。
+虚拟屏主链路全部跑通并实测过。**0.9.3** 修掉 2026-12-17 报告里的 P0/P1（看门狗 `overlay:false` 误关浮窗、空屏自检误判/Settings 候选、悬浮窗 `Surface: shown` 检查、CLI `--intent`）；`node --test` 8/8（含真机 `full-verify` 21/21）通过。
 
 ```
-git   24be785（release: 0.9.2，已推送 origin/main）
-npm   ai-background-screen@0.9.2（已发布，tarball 52 文件）
+git   release: 0.9.3（见 git log，已推送 origin/main）
+npm   ai-background-screen@0.9.3（已发布，待核验记录）
 设备  干净：0 虚拟屏 / 0 残留进程 / 0 daemon
 ```
 
+### 0.9.3 改了什么（2026-12-18）
+
+- **P0 看门狗误关浮窗**：`streamStart` 新增 `manageOverlay:false`（只补推流：不读写 `screens-mode`、不新建也不关闭已有浮窗）；`vdisplayd.mjs` 的推流看门狗改用 `manageOverlay:false`，旧写法传 `overlay:false` 会被当成这块屏的持久无窗口模式并 `headless-switch` 关窗。显式 `overlay:true/false` 仍是持久窗口模式。
+- **P1 空屏自检与候选**：`pickHomeLike` 移除 `com.android.settings`（这台 ROM 上是 type=home，会被 `vd.launch` 硬拒绝）并查询 HOME intent 过滤 type=home 包；自动投候选时 `launch` 返回 `ok:false` 不再当作投上；`vdisplay_start` 无 pkg 且没投上 App 时 `selfCheck allowEmpty` 把画面帧/内容标 `⏭` 跳过，不触发自动修复；空屏摘要写「屏幕还没有 App」。
+- **P1 悬浮窗可见**：`selfCheck` 按 `Window #` 切完整 `dumpsys window windows`，要求标题匹配 `dsh-overlay:<port>...` + `Surface: shown=true` + 位置尺寸在屏内；`vdisplay_status`（插件 + CLI）与 daemon `status` 增加悬浮窗模式/端口/window(exists/shown/collapsed)。
+- **CLI**：`vdisplay input ... --intent read|write|pay|login|face` 透传到工具层。
+- **验证**：`node --check` 38 文件通过；`node --test` 8/8（含真机 `full-verify` 21/21）通过；定向真机：`start` 无 pkg 自动投 `com.android.calculator2`、自检全 ✅（含 `Surface: shown=true`）；对活着的屏调 `vdisplay_stream {displayId,fps:2,manageOverlay:false}` 输出「只补推流…」、窗口仍在且 shown=true、`screens.json` 仍 `{}`；CLI `input tap --intent read` 正常；结束后无 daemon/watchdog/lock/虚拟屏，主屏焦点在 DSH Go。
+- **0.9.2 已知问题**：0.9.2 已发布且包含上述 P0；0.9.3 是修复版。0.9.2 是否 `npm deprecate`/`unpublish` 由主人决定，未擅自处理。
+
 ### 0.9.2 改了什么（2026-12-18）
+
+- 发布：git `24be785` / npm `ai-background-screen@0.9.2`（已知含 0.9.3 修的 P0）。
 
 - **P1 修复**：移除未验证的僵尸屏自动重建/探测机制（`mHasContent` 对虚拟屏恒 false，真实僵尸态没有真机复现；按 `docs/产品意图.md` 第六节移除，`vdisplay_status` 只按任务数报「屏上 App：…」/「没有 App」，不再单列僵尸态）；修掉 `tools._start` 建屏 state OFF 重试分支引用未定义变量的 `ReferenceError` 并保留 `orientation/maxFps/imePolicy`；改对只读工具集（`vdisplay_shot` / `vdisplay_text` / `vdisplay_find*` 等会触发 `vd.start()` 的不能绕过操作权租约，纯只读集合见 `src/tool-meta.js` 的 `READ_ONLY_TOOLS`）；`vd.launch` 统一校验 `pkg`/`activity` 白名单，堵住 daemon/MCP/CLI 的 activity 命令注入。
 - **P2/P3**：`windowState` 接受对象参数（daemon `runTool` 传 `{port}`）；watchdog 在 `vdisplay.json` 缺失时不再当作无屏退出；`stream.forgetDisplay` 扁平格式复位 `st.running`、daemon stop 清 stream、停屏计数排除当前屏；`tapId` 尊重 `input` 的失败/拦截；`start` 成功返回 `ok:true`；只读工具不再续 keepawake（只在 `input()` 注入前续）；`vdisplay_open` 复用 `launch` 的风控定级和 working 光效；MCP 说明去掉 `frames=9` 老路。

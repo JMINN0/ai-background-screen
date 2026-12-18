@@ -3,6 +3,17 @@
 > 用户要求：全部搞定 + 交叉验证 + 对抗挑刺，确认了才推送。
 > 压缩上下文后按这份重建。
 
+## 2026-12-18（0.9.3 发布）
+
+- [x] P0：`streamStart manageOverlay:false` + 看门狗只补推流（不读写 screens-mode、不新建/关闭已有浮窗）；显式 `overlay:true/false` 仍是持久窗口模式
+- [x] P1：`pickHomeLike` 移除 `com.android.settings` 并用 HOME intent 过滤 type=home；自动投候选 `launch` 返回 `ok:false` 不再当作投上；无 pkg 空屏自检 `allowEmpty` 跳过画面项（⏭）不触发自动修复
+- [x] P1：`selfCheck 悬浮窗可见` 要求 Window 标题匹配 + `Surface: shown=true` + 位置尺寸可见；`vdisplay_status`/CLI/daemon `status` 增加悬浮窗模式/端口/shown 字段
+- [x] CLI：`vdisplay input --intent read|write|pay|login|face` 透传
+- [x] 验证：`node --check` 38 文件；`node --test` 8/8（含真机 `full-verify` 21/21）；定向真机 `start` 无 pkg→calculator2 自检全绿含 shown=true、`manageOverlay:false` 后窗仍在且 `screens.json {}`、CLI `--intent read` 正常；结束无残留
+- [x] 文档：README、screen/README、docs/AI-使用手册、README.en、llms.txt、HANDOFF、CHECKLIST 同步（manageOverlay、空屏自检、Surface shown、CLI intent、0.9.2 已知 P0）
+- [x] 发布：release 0.9.3 提交推送 + npm publish 并核验（hash 待记录）
+- [ ] 0.9.2 处置（`npm deprecate` / `npm unpublish` / 不动）等主人决定
+
 ## 2026-12-18（0.9.2 发布）
 
 - [x] 移除未验证的僵尸屏自动重建/判据（`screenState` 不再按焦点判 zombie；`vdisplay_status` 只按任务数报 App / 没有 App）
