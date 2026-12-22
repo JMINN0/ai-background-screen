@@ -10,8 +10,8 @@
 虚拟屏主链路全部跑通并实测过。**0.9.4** 改为不自动恢复、不随机投 App：`vdisplay_start` 不传 `pkg` 时屏保持空屏，`vdisplay_stop` 清空恢复清单，避免把用户已关闭的 App 重新拉起占后台；`node --test test/*.test.mjs` 14 项通过，设备侧验证空屏/启动/停止不恢复已关闭 App。
 
 ```
-git   待补（release: 0.9.4）
-npm   ai-background-screen@0.9.4（待发布后核验）
+git   9b7f15d（release: 0.9.4，已推送 origin/main）
+npm   ai-background-screen@0.9.4（已发布并核验：latest=0.9.4，tarball 52 文件，shasum 6526f6b7…）
 设备  干净：0 虚拟屏 / 0 残留进程 / 0 daemon
 ```
 

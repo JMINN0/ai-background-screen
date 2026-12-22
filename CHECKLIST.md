@@ -9,7 +9,7 @@
 - [x] 去掉随机自动投 App：`tools._start()` 不传 `pkg` 时屏保持空屏，需显式 `pkg` 或 `vdisplay_launch`
 - [x] 工具说明与文档同步：`vdisplay_start`、README、screen/README；版本 0.9.4
 - [x] 验证：`node --check` 3 个改动文件；`node --test test/*.test.mjs` 14 项通过；真机无窗口验证空屏/计算器停止后不恢复；结束无残留
-- [ ] 发布：待提交、push、npm publish 并核验
+- [x] 发布：GitHub `origin/main` 已推送 `9b7f15d`（release: 0.9.4）；npm 已发布 `ai-background-screen@0.9.4` 并核验（`latest=0.9.4`，tarball 52 文件，shasum `6526f6b7…`）
 
 ## 2026-12-18（0.9.3 发布）
 
