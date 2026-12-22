@@ -1,19 +1,27 @@
 # 交接文件
 
 > 写给下一个接手的 AI（或者未来的我）。会话历史不可靠，这份文件和 git 才算数。
-> 最后更新：2026-12-18 14:55（+08:00）
+> 最后更新：2026-12-21（+08:00）
 
 ---
 
 ## 一句话状态
 
-虚拟屏主链路全部跑通并实测过。**0.9.3** 修掉 2026-12-17 报告里的 P0/P1（看门狗 `overlay:false` 误关浮窗、空屏自检误判/Settings 候选、悬浮窗 `Surface: shown` 检查、CLI `--intent`）；`node --test` 8/8（含真机 `full-verify` 21/21）通过。
+虚拟屏主链路全部跑通并实测过。**0.9.4** 改为不自动恢复、不随机投 App：`vdisplay_start` 不传 `pkg` 时屏保持空屏，`vdisplay_stop` 清空恢复清单，避免把用户已关闭的 App 重新拉起占后台；`node --test test/*.test.mjs` 14 项通过，设备侧验证空屏/启动/停止不恢复已关闭 App。
 
 ```
-git   4298070（release: 0.9.3，已推送 origin/main）
-npm   ai-background-screen@0.9.3（已发布并核验：latest=0.9.3，tarball 52 文件，shasum 21d6b659…）
+git   待补（release: 0.9.4）
+npm   ai-background-screen@0.9.4（待发布后核验）
 设备  干净：0 虚拟屏 / 0 残留进程 / 0 daemon
 ```
+
+### 0.9.4 改了什么（2026-12-21）
+
+- **不自动恢复上次的 App**：`vd.start()` 不再把 `lastScreenPkgs` / `launchedPkgs` 全部重新拉起；`vd.stop()` 直接清空恢复清单；`markLost()` 不再保存待恢复清单。原因：旧逻辑会把用户已关掉的 X/京东/小红书在下次建屏时重新打开、占后台，且投到非手机尺寸虚拟屏上界面畸形。
+- **不随机自动投 App**：`tools._start()` 不传 `pkg` 时不再调用 `pickHomeLike` 自动投候选，屏保持空屏；要打开什么由调用方显式传 `pkg` 或 `vdisplay_launch`。
+- **工具说明同步**：`vdisplay_start` 描述改为不传 `pkg` 保持空屏；`README.md` 与 `screen/README.md` 同步；版本 0.9.3 → 0.9.4。
+- **验证**：`node --check src/vd.js src/tools.js src/tool-spec.js` 通过；`node --test test/*.test.mjs` 14 项通过；真机（无窗口）验证：空屏启动未自动拉起任何 App，启动计算器→停止→再次启动后屏保持空屏、计算器未恢复，恢复清单为空；结束时无 daemon/虚拟屏。
+- **注意**：0.9.4 是行为变更；不传 `pkg` 的 `vdisplay_start` 不再自动投 App，调用方要显式 `vdisplay_launch` / 传 `pkg`。
 
 ### 0.9.3 改了什么（2026-12-18）
 

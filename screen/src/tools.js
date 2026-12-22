@@ -240,59 +240,13 @@ async function _start(args) {
      *
      * 最多试 3 轮，避免无限循环。
      */
-    /* **刚恢复了 App 就别再自动投**（2026-12-04 修，实测踩到）。
-     *
-     * 现场：关屏重建后，计算器确实被 restoreApps 拉起来了（任务建了），
-     * 但紧接着 tools.start() 又自动投了「设置」，把计算器压到后面
-     * （Task visible=false），用户看到的是设置页，以为没恢复。
-     *
-     * 所以：vd.start() 如果已经恢复过 App，这里就不再自动挑一个投。
-     * 调用方显式传了 pkg 的仍然优先（那是明确的意图）。
-     */
-    const _restoredPkgs = Array.isArray(r.restoredApps?.restored) ? r.restoredApps.restored : [];
-    const _skipAutoCast = args?.noAutoCast === true || (!args?.pkg && _restoredPkgs.length > 0);
+    /* **不自动恢复、不自动乱投 App**（2026-12-20 主人反馈）：
+     * 旧逻辑在不指定 pkg 时会自动恢复上次记住的所有 App，或挑一个 home-like App；
+     * 前者会把用户已经关掉的 App 重新拉起来占后台，后者会随机打开一个 App。
+     * 现在：只有调用方显式传了 pkg 才投；不传 pkg 时屏保持空屏，由 AI 之后用
+     * vdisplay_launch 打开要用的 App。 */
     let castPkg = args?.pkg || null;
-    const _tried = [];
-    if (!castPkg && !_skipAutoCast) {
-      for (let round = 0; round < 3; round += 1) {
-        const cand = await pickHomeLike({ exclude: _tried });
-        if (!cand) break;
-        _tried.push(cand);
-        try {
-          const lr = await launch({ pkg: cand });
-          /* vd.launch 会拒绝 type=home 等情况；tools.launch 会返回 ok:false。
-           * 不能把被拒绝的候选当成 castPkg，否则自检会去等一个根本不会出现的 App。 */
-          if (lr?.ok === false) {
-            parts.push('⚠️ 自动投 ' + cand + ' 失败：'
-              + String(lr?.text || '').split('\n')[0].slice(0, 120) + '，换下一个');
-            continue;
-          }
-          /* **轮询窗口出现，不盲等 900ms。**
-           * 原来每个候选投完要等 900ms 再查浮窗是否被藏 ——
-           * 2-3 个候选被拒就是 1.8-2.7 秒纯等待。
-           * 改成每 150ms 查一次，窗口出现立刻判断。 */
-            /* 轮询窗口出现；**最后一次结果直接复用**，不再重复查一次 windowState。 */
-            let w = { exists: false, shown: undefined };
-            for (let _w = 0; _w < 8; _w += 1) {
-              await new Promise((res) => setTimeout(res, 150));
-              w = await windowState();
-              if (w.exists) break;
-            }
-          if (w.exists && w.shown === false) {
-            parts.push(`${cand} 会把悬浮窗藏掉（HIDE_NON_SYSTEM_OVERLAY），换下一个`);
-            continue;   // 试下一个候选
-          }
-          castPkg = cand;
-          parts.push('已把 ' + castPkg + ' 投到这块屏：' + String(lr?.text || '').split('\n')[0]);
-          break;
-        } catch (e) {
-          parts.push('⚠️ 投 ' + cand + ' 失败：' + String(e?.message || e).slice(0, 50));
-        }
-      }
-      if (!castPkg && _tried.length) {
-        parts.push('⚠️ 试过 ' + _tried.join(' / ') + ' 都不合适，屏是空的');
-      }
-    } else if (castPkg) {
+    if (castPkg) {
       try {
         const lr = await launch({ pkg: castPkg, activity: args.activity });
         if (lr?.ok === false) {
@@ -305,6 +259,8 @@ async function _start(args) {
       } catch (e) {
         parts.push('⚠️ 投屏失败：' + String(e?.message || e).slice(0, 60));
       }
+    } else {
+      parts.push('未指定 App：这块屏先空着；请用 vdisplay_launch 打开需要的 App（不会自动恢复或重启上次的 App）。');
     }
 
     /* **快速自检 + 自动修复。**

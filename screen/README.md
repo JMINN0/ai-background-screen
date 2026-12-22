@@ -144,6 +144,8 @@ vdisplay（CLI）──HTTP──> vdisplayd（常驻，持有虚拟屏）
 | `vdisplay_status` | 屏状态、上面跑着什么、主屏焦点是什么 |
 | `vdisplay_stop` | 销毁 |
 
+> **2026-12-20 起：`vdisplay_start` 不再自动恢复上次的 App，也不随机投一个 App。** 不传 `pkg` 时屏保持空屏；由调用方显式传 `pkg` 或随后用 `vdisplay_launch` 打开。`vdisplay_stop` 不再保存恢复清单，关掉的 App 不会被重新拉起。
+
 ## 按任务选方式
 
 1. 能用 `adb shell` 办的（装包、看日志、改设置）→ 不开屏，零打扰

@@ -1756,64 +1756,18 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
 
   // **建屏成功就落盘**：之后任何进程都能复用这块屏，不会重复建。
   /* 屏已经回来了，needsRecovery 的使命结束（2026-12-04 对抗审查 H1）：
-   * 留着它在「恢复 App 的过程中进程被杀」时会变成永久重建循环。
-   * 恢复清单 lastScreenPkgs 不动，所以恢复本身还能继续。 */
+   * 留着它会在异常时变成永久重建循环。 */
   state.needsRecovery = false; state.needsRecoveryAt = Date.now();
   savePersistedState();
 
-  /* **建屏成功后，把上次屏上的 App 拉回来**（2026-12-02 加）。
-   *
-   * 场景：daemon 崩溃/重启导致屏没了 → 新 daemon 重新建屏 →
-   * 用户期望「之前开的 App 还在」，而不是空屏。
-   *
-   * 用 move 模式（不 force-stop），能保住进程和内存状态；
-   * 界面会重建（Task 已销毁），这是硬约束。
-   *
-   * **只在「这次是新建屏」时做**：复用分支已经返回了，走不到这里。
-   * 另外要排除刚投上去的那个 App（调用方自己会投）。
+  /* **不再自动恢复上次的 App**（2026-12-20 主人反馈）：
+   * 旧逻辑会把 lastScreenPkgs / launchedPkgs 里记住的所有 App 全部重新拉起，
+   * 用户手动关掉的 X / 京东 / 小红书也会在下次建屏时被重新打开、占后台；
+   * 而且它们被投到 1280×720 等与手机不同的虚拟屏上，界面会畸形。
+   * 现在不自动恢复任何 App：不指定 pkg 时屏保持空屏，由调用方显式 launch。
+   * restoredApps 固定返回 null，调用方无需再判断“刚恢复了所以跳过自动投”。
    */
-  let _restoredApps = null;
-  /* **恢复清单的两个来源**（2026-12-04 修）：
-   *   ① `state.lastScreenPkgs` —— 这次进程里刚关掉的屏（主动 stop → start）
-   *   ② `state.launchedPkgs` —— 从磁盘读回来的（daemon 崩溃后重启）
-   * 取并集。原来只看 ②，而 stop() 会把 ② 清空，
-   * 所以「主动关屏再重建」永远恢复不出任何东西。
-   */
-  const _restoreCand = [...new Set([
-    ...(state.lastScreenPkgs || []),
-    ...((state.launchedPkgs || [])),
-  ])].filter((x) => typeof x === 'string' && x);
-  if (_restoreCand.length) {
-    /* **排除屏上已经有 Task 的 App**：调用方（tools.js）建完屏会自己投
-     * castPkg，那一步可能已经把这几个拉起来了。重复拉起虽然幂等，
-     * 但会多花时间、多一次 am start，没必要。
-     *
-     * 判断方式：查当前屏的 Activity 栈。
-     */
-    let _onScreen = '';
-    try {
-      _onScreen = String(await shell(
-        `dumpsys activity activities 2>/dev/null | sed -n '/Display #${state.displayId}/,/Display #/p'`,
-      ));
-    } catch { /* 查不到就不排除，全量恢复 */ }
-    const _prev = _restoreCand.filter((x) => !_onScreen.includes(x));
-    if (_prev.length) {
-      try {
-        _restoredApps = await restoreApps(_prev);
-        console.error('[vd] 自动恢复 App: ' + JSON.stringify(_restoredApps));
-        /* **有失败的就不能当成功**（2026-12-04 独立复核）：
-         * 原来无条件清清单和标记，失败的 App 从此彻底消失，也不会再重试。 */
-        if ((_restoredApps?.failed || []).length) {
-          console.error('[vd] 有 App 恢复失败，保留清单等下次: ' + JSON.stringify(_restoredApps.failed));
-        } else {
-          state.lastScreenPkgs = []; state.lastScreenPkgsAt = Date.now();   // 全恢复了才清
-          state.needsRecovery = false; state.needsRecoveryAt = Date.now();
-        }
-      } catch (e) {
-        console.error('[vd] 自动恢复失败: ' + (e?.message || e));
-      }
-    }
-  }
+  const _restoredApps = null;
 
   /* **屏已经重建成功，意外丢屏的标记必须清掉**（2026-12-04）。
    * 不清的话看门狗每隔一个冷却期就会再重建一次，无限循环。
@@ -2077,13 +2031,12 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
   if (closedDisplayId != null) { deleteMode(Number(closedDisplayId)).catch(() => {}); }
   state.displayId = null; state.sfId = null; state.scid = null; state.port = null;
   resetShotBasis();             // **8 个字段一次清全**（原来只清 3 个，region 会漏）
-  /* **不清空，挪到模块级变量里等重建时用**（2026-12-04 修）。
-   * 原来这里是 `state.launchedPkgs = []` —— 那等于关屏就把恢复清单删了。
-   */
-  if (state.launchedPkgs && state.launchedPkgs.length) {
-    state.lastScreenPkgs = [...state.launchedPkgs]; state.lastScreenPkgsAt = Date.now();
-    console.error('[vd] 记住关屏前的 App: ' + JSON.stringify(state.lastScreenPkgs));
-  }
+  /* **关屏后不记住任何 App**（2026-12-20 主人反馈）：
+   * 旧逻辑会把 launchedPkgs 存进 lastScreenPkgs，下次建屏时全部自动恢复；
+   * 用户关掉的多余 App 会被重新打开、占后台，还会因虚拟屏尺寸不同而界面畸形。
+   * 现在 stop 直接清空，不保留任何自动恢复清单。 */
+  state.lastScreenPkgs = [];
+  state.lastScreenPkgsAt = Date.now();
   state.launchedPkgs = [];
   /* **立刻落盘**（2026-12-04）：上面刚清掉 displayId、把恢复清单挪到
    * `state.lastScreenPkgs`，而磁盘上的旧文件还留着旧 displayId 和旧 App 列表。
@@ -2543,10 +2496,8 @@ export async function markLost() {
       state.sfId = null;
       state.scid = null;
       state.startedAt = 0;
-      if (state.launchedPkgs && state.launchedPkgs.length) {
-        state.lastScreenPkgs = [...new Set([...(state.lastScreenPkgs || []), ...state.launchedPkgs])];
-        state.lastScreenPkgsAt = Date.now();
-      }
+      state.lastScreenPkgs = [];
+      state.lastScreenPkgsAt = Date.now();
       state.launchedPkgs = [];
       try { savePersistedState(); } catch { /* ignore */ }
       return { ok: true, lost, skipped: 'already-stopped' };
@@ -2567,13 +2518,11 @@ export async function markLost() {
    * 原来这里直接 clearPersistedState()，把「屏上有哪些 App」一起删掉，
    * 重建时根本不知道该恢复什么，看门狗也没有任何信号可以依据。
    *
-   * 现在：App 列表挪进恢复清单，并打 needsRecovery 标记。
+   * 现在只打 needsRecovery 标记，让看门狗重建空屏；不保存任何自动恢复清单，
    * 用户主动 stop() 会清掉这个标记，所以看门狗不会把用户关掉的屏又拉起来。
    */
-  if (state.launchedPkgs && state.launchedPkgs.length) {
-    state.lastScreenPkgs = [...new Set([...(state.lastScreenPkgs || []), ...state.launchedPkgs])];
-    state.lastScreenPkgsAt = Date.now();
-  }
+  state.lastScreenPkgs = [];
+  state.lastScreenPkgsAt = Date.now();
   state.launchedPkgs = [];
   state.needsRecovery = true;
   diag('state', 'mark-lost', { displayId: lost }); state.needsRecoveryAt = Date.now();

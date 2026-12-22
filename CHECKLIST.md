@@ -3,6 +3,14 @@
 > 用户要求：全部搞定 + 交叉验证 + 对抗挑刺，确认了才推送。
 > 压缩上下文后按这份重建。
 
+## 2026-12-21（0.9.4 发布）
+
+- [x] 去掉自动恢复：`vd.start()` 不再恢复 `lastScreenPkgs`/`launchedPkgs`；`vd.stop()` 清空恢复清单；`markLost()` 不再保存恢复清单
+- [x] 去掉随机自动投 App：`tools._start()` 不传 `pkg` 时屏保持空屏，需显式 `pkg` 或 `vdisplay_launch`
+- [x] 工具说明与文档同步：`vdisplay_start`、README、screen/README；版本 0.9.4
+- [x] 验证：`node --check` 3 个改动文件；`node --test test/*.test.mjs` 14 项通过；真机无窗口验证空屏/计算器停止后不恢复；结束无残留
+- [ ] 发布：待提交、push、npm publish 并核验
+
 ## 2026-12-18（0.9.3 发布）
 
 - [x] P0：`streamStart manageOverlay:false` + 看门狗只补推流（不读写 screens-mode、不新建/关闭已有浮窗）；显式 `overlay:true/false` 仍是持久窗口模式

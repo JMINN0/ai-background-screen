@@ -1,7 +1,7 @@
 {
   "name": "ai-background-screen",
   "description": "Private headless virtual display for app automation.",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "entry": {
     "name": "ai-background-screen",
     "inject": [
