@@ -58,14 +58,15 @@ echo "✅ APK $(stat -c%s app-s.apk) 字节"
 cp app-s.apk ../../screen/assets/overlay/ai-overlay.apk
 echo "✅ 已更新内置 APK"
 if [ "$DO_INSTALL" = "1" ]; then
-  # **换了签名密钥之后必须先卸载**，否则 adb install -r 会报
-  # INSTALL_FAILED_UPDATE_INCOMPATIBLE（新旧签名不一致）。
-  # 这个 APK 没有用户数据，卸载不丢东西。
-  if ! $ADB install -r app-s.apk 2>&1 | grep -q Success; then
-    echo "签名不一致（换过密钥？），先卸载再装…"
-    $ADB uninstall com.dsh.overlay >/dev/null 2>&1 || true
-    $ADB install app-s.apk 2>&1 | tail -1
+  # **安装失败绝不自动卸载**：卸载会清掉用户已授予的悬浮窗权限/应用数据。
+  # 只打印安装器输出并失败退出；签名不一致/权限等问题交给人确认后手动处理。
+  _inst_out="$($ADB install -r app-s.apk 2>&1 || true)"
+  printf '%s\n' "$_inst_out" | tail -20
+  if ! printf '%s\n' "$_inst_out" | grep -q 'Success'; then
+    echo "❌ 安装失败：不会自动卸载 com.dsh.overlay，请检查上面错误并确认后再手动处理" >&2
+    exit 1
   fi
+  echo "✅ 已安装到设备"
 else
   echo "ℹ️ 仅编译，未连接/安装真机（需要时显式传 --install）"
 fi

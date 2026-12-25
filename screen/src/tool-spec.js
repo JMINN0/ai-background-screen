@@ -86,7 +86,7 @@ export function startSpec() {
       orientation: { type: 'string', description: '方向，默认 "auto"（按物理屏比例，最接近真机，推荐）。"auto" 不要改；"landscape"/"portrait" 只交换宽高；"square" 正方形（慎用：16:9 的游戏会按高度算出更宽的画布，右边被裁）'  },
       systemDecorations: { type: 'boolean', description: '默认 false。false 时虚拟屏上不含二级桌面、导航栏和权限弹窗，AI 截图更干净（scrcpy ≥3.1）。改这个值会重建屏。' },
       ime: { type: 'string', description: '虚拟屏的输入法策略。**默认 "hide"，不要随意改。** hide：不占用系统输入法，用户在主屏打字完全不受影响；代价是虚拟屏上打不进中文（剪贴板粘贴依赖 IME 的 InputConnection）。 local：中文能输进去，但**会把系统输入法焦点抢到虚拟屏上** —— 2026-11-22 实测确认：用户正在主屏打字时被打断，键盘跑到了虚拟屏那边。 只有确实需要往虚拟屏的 App 里输中文时才用 local，**用完立刻 stop 重建成 hide**，不要长时间挂着。 更安全的替代：能不让用户看到就不输字，或者先问用户「我要在你的虚拟屏里输中文，可能打断你打字，现在方便吗」。' },
-      hwc: { type: 'string', description: '是否让硬件合成器（HWC）参与虚拟屏合成。"auto"（默认）：仅当本机 vendor.display.vds_allow_hwc=1 时自动开启；"on"：强制尝试；"off"：不碰。开启后 3D 游戏（SurfaceView 渲染）能正常出画面，否则全黑。这是全局 SurfaceFlinger 属性，stop 时会恢复原值。' },
+      hwc: { type: 'string', description: 'HWC 合成请求项（"auto" 默认 / "on" / "off"）。当前 0.9.x 已删除对全局 debug.sf.enable_hwc_vds 的写入，本参数只保留接口兼容/记录，不会自动开启或修改系统属性；3D / SurfaceView / OpenGL / Vulkan 是否出画取决于机型 ROM 的默认合成策略，不保证黑屏问题解决。' },
     },
     output: out('一段逐项播报：建屏结果、推流和悬浮窗状态、投了哪个 App、五项自检的每项证据、'
       + '自动修复了什么（如果发生了）、最后是「创建完成并自检通过」或哪几项没通过。'),
@@ -181,6 +181,7 @@ export function launchSpec() {
           + '不确定就用默认，只有 App 状态坏了才用 fresh。',
       },
       activity: { type: 'string', description: 'Activity 名，例如 .ui.LauncherUI。省略则只给包名。' },
+      extras: { type: 'object', additionalProperties: true, description: '可选 Intent extras（给测试页/组件传参）：必须是普通对象，键名仅允许 [A-Za-z0-9_.-]{1,64}，值仅允许 string / 32 位整数 / boolean；拒绝 shell 元字符与控制字符，内部按 --es/--ei/--ez 转义。' },
     },
     output: out('是否成功落在虚拟屏上、主屏前后焦点对比。'),
   };
@@ -526,7 +527,7 @@ export function newScreenSpec() {
     ].join('\n'),
     parameters: {
       orientation: { type: 'string', description: '"portrait" / "landscape" / "square"。省略（默认 auto）按物理屏比例，最接近真机，推荐不要指定。**square 不推荐**：16:9 的游戏会按高度算出更宽的画布，右边被裁。' },
-      hwc: { type: 'string', description: '"auto"（默认）/"on"/"off"。3D 游戏要开。' },
+      hwc: { type: 'string', description: '"auto"（默认）/"on"/"off"。仅接口兼容/记录；当前版本不写全局 debug.sf.enable_hwc_vds，3D/SurfaceView 是否出画取决于机型 ROM 默认合成，不保证。' },
     },
     output: out('新建屏的 screenId、displayId、dpi。'),
   };
@@ -1411,10 +1412,10 @@ export function openSpec() {
       '目标 App 会像 `vdisplay_launch` 一样投到当前虚拟屏；**主屏上正在前台用的同包 App 会被拒绝**（不会把它搬走）。',
       '可选的 `pkg` 用来限定打开链接的 App；不传时用系统的 `resolve-activity` 自动找，'
       + '若系统返回选择器（多个 App 可处理），会提示传 `pkg`（例如 `com.android.vending`），不会乱开。',
-      '只允许 `http://`、`https://`、`market://`，URI 会被 shell 安全转义。',
+      '只允许 `http://`、`https://`、`market://` 或精确字面量 `about:blank`；不放开 `file://` / `javascript:` / `content:`，URI 会被 shell 安全转义。',
     ].join('\n'),
     parameters: {
-      uri: { type: 'string', required: true, description: '要打开的 URI，例如 "market://details?id=com.android.vending" 或 "https://example.com"' },
+      uri: { type: 'string', required: true, description: '要打开的 URI，例如 "market://details?id=com.android.vending"、"https://example.com" 或精确字面量 "about:blank"（空白 WebView 测试）' },
       pkg: { type: 'string', description: '可选：限定用哪个包打开（例如浏览器包名或 com.android.vending）' },
     },
     output: out('打开结果：是否投到虚拟屏、解析到的包名。'),

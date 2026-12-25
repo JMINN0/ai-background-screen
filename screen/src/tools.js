@@ -1167,13 +1167,15 @@ export async function launch(args) {
   if (args?.activity && !act) {
     return { ok: false, text: 'activity 名不合法（只允许字母数字下划线和点，不能有分号空格等）。' };
   }
+  const _extraCheck = vd.buildLaunchExtraArgs(args?.extras);
+  if (!_extraCheck.ok) return { ok: false, text: 'extras 不合法：' + _extraCheck.hint };
   const mode = (args?.mode === 'fresh') ? 'fresh' : 'move';
   /* 投屏时就定级（2026-11-28 合并，2026-12-17 抽成 assessLaunchRisk 供 open 复用）。 */
   const _risk = await assessLaunchRisk(pkg, args);
   const _launchLevel = _risk.level;
   const _launchLevelSource = _risk.source;
 
-  const r = await vd.launch(pkg, act, mode);
+  const r = await vd.launch(pkg, act, mode, '', args?.extras);
   if (!r.displayId) return { ok: false, text: `投屏失败：${r.hint}` };
   const lines = [
     `投到虚拟屏 display=${r.displayId}`,
@@ -1222,7 +1224,7 @@ export async function launch(args) {
         lines.push('');
         lines.push(`⚠️ **悬浮窗被这个 App 隐藏了**（${pkg} 的窗口带 HIDE_NON_SYSTEM_OVERLAY 标志）。`);
         lines.push('   这不是插件故障 —— Android 12+ 允许 App 要求系统隐藏所有第三方悬浮窗。');
-        lines.push('   换一个 App（比如 com.android.settings / com.android.calculator2）浮窗就回来了。');
+        lines.push('   换一个 App（比如 com.android.calculator2 / com.android.calendar）浮窗就回来了。');
       }
     }
   } catch { /* 检查失败不影响投屏结果 */ }
@@ -1253,13 +1255,20 @@ export async function launch(args) {
   return { text: lines.join('\n') };
 }
 
+/** 只允许 http/https/market 或精确字面量 about:blank；不放开 file/javascript/content。 */
+export function isAllowedOpenUri(uri) {
+  const u = String(uri == null ? '' : uri).trim();
+  if (u === 'about:blank') return true;
+  return /^(https?|market):\/\//i.test(u) && u.length <= 2048 && !/[\x00-\x1f\x7f]/.test(u);
+}
+
 /** 在虚拟屏上打开一个 URI / 深链（VIEW Intent）。 */
 export async function open(args) {
   try { stream.setState('acting'); } catch { /* ignore */ }
   try { vd.touchWorking(); void vd.flushAutoEdge('working')?.catch?.(() => {}); } catch { /* ignore */ }
   const uri = String(args?.uri || '').trim();
-  if (!/^(https?|market):\/\//i.test(uri) || uri.length > 2048 || /[\x00-\x1f]/.test(uri)) {
-    return { ok: false, text: 'uri 不合法：只支持 http://、https://、market://，长度不超过 2048，不能含控制字符。' };
+  if (!isAllowedOpenUri(uri)) {
+    return { ok: false, text: 'uri 不合法：只支持 http://、https://、market:// 或精确 about:blank，长度不超过 2048，不能含控制字符（不放开 file:// / javascript: / content:）。' };
   }
   let pkg = String(args?.pkg || '').trim();
   const q = "'" + uri.replace(/'/g, "'\\''") + "'";

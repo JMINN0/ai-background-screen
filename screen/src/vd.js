@@ -2731,7 +2731,48 @@ async function homePackages() {
   return set;
 }
 
-export async function launch(pkg, activity, mode = 'move', uri = '') {
+const LAUNCH_EXTRA_KEY_RE = /^[A-Za-z0-9_.-]{1,64}$/;
+const LAUNCH_EXTRA_BAD_STR_RE = /[\x00-\x1f\x7f;&|`$()<>\\'"*?[\]{}!]/;
+
+/**
+ * 把 vdisplay_launch extras 规整成 am start 的 --es/--ei/--ez 参数。
+ * 键名严格白名单；值只允许 string / 32 位整数 / boolean；字符串拒绝 shell 元字符/控制字符，
+ * 并且最终仍用单引号转义，绝不直接拼接未转义内容。
+ */
+export function buildLaunchExtraArgs(extras) {
+  if (extras === undefined || extras === null) return { ok: true, args: '' };
+  if (typeof extras !== 'object' || Array.isArray(extras)) {
+    return { ok: false, hint: 'extras 必须是普通对象（如 {"display":909,"flag":true,"name":"x"}）。' };
+  }
+  const entries = Object.entries(extras);
+  if (entries.length > 32) return { ok: false, hint: 'extras 最多 32 项。' };
+  const shq = (v) => "'" + String(v).replace(/'/g, "'\\''") + "'";
+  const parts = [];
+  for (const [k, v] of entries) {
+    if (!LAUNCH_EXTRA_KEY_RE.test(k)) {
+      return { ok: false, hint: `extras 键名不合法：${String(k).slice(0, 40)}（只允许字母数字下划线点和短横，1~64 字符）。` };
+    }
+    if (typeof v === 'boolean') {
+      parts.push(`--ez ${k} ${v ? 'true' : 'false'}`);
+    } else if (typeof v === 'number') {
+      if (!Number.isInteger(v) || v < -2147483648 || v > 2147483647) {
+        return { ok: false, hint: `extras[${k}] 必须是 32 位整数。` };
+      }
+      parts.push(`--ei ${k} ${v}`);
+    } else if (typeof v === 'string') {
+      if (v.length > 2048) return { ok: false, hint: `extras[${k}] 字符串超过 2048 字符。` };
+      if (LAUNCH_EXTRA_BAD_STR_RE.test(v)) {
+        return { ok: false, hint: `extras[${k}] 含 shell 元字符或控制字符，已拒绝。` };
+      }
+      parts.push(`--es ${k} ${shq(v)}`);
+    } else {
+      return { ok: false, hint: `extras[${k}] 只允许 string / 32 位整数 / boolean。` };
+    }
+  }
+  return { ok: true, args: parts.join(' ') };
+}
+
+export async function launch(pkg, activity, mode = 'move', uri = '', extras = null) {
   /* **所有入口都必须在这里校验参数**（2026-12-17 审查）：
    * 插件的 tools.launch 有白名单，但 daemon/MCP/CLI 曾把 activity 原样拼进
    * `am start -n pkg/activity`，`;` 能注入任意 shell 命令。vd.launch 是
@@ -2744,6 +2785,8 @@ export async function launch(pkg, activity, mode = 'move', uri = '') {
   if (activity && !/^[A-Za-z_$][\w.$]*$/.test(activity)) {
     return { ok: false, hint: 'activity 不合法：只允许字母、数字、下划线、$ 和点，不能有分号空格等。' };
   }
+  const _extraRes = buildLaunchExtraArgs(extras);
+  if (!_extraRes.ok) return { ok: false, hint: _extraRes.hint };
   /* **硬拒绝把 home/launcher 投到虚拟屏**（2026-12-11 真实事故）。
    * 这不是性能或体验问题，是会把用户主屏搞坏的操作。 */
   try {
@@ -2856,7 +2899,7 @@ export async function launch(pkg, activity, mode = 'move', uri = '') {
     const m = String(res).trim().match(/^([\w.]+)\/([\w.$]+)$/);
     comp = m ? `-n ${m[1]}/${m[2]}` : `-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p ${pkg}`;
   }
-  const out = await shell(`am start --display ${state.displayId} ${comp}`);
+  const out = await shell(`am start --display ${state.displayId} ${comp}${_extraRes.args ? ' ' + _extraRes.args : ''}`);
   globalThis.__vdMark && globalThis.__vdMark('pre-launch-2000');
   /* **轮询焦点代替盲等 2 秒。**
    * 原来 `am start` 后固定 sleep(2000) 再查一次焦点 —— 焦点通常 300-600ms 就到，

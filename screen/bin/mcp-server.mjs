@@ -36,6 +36,7 @@
 import { createInterface } from 'node:readline';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { readFileSync } from 'node:fs';
 
 /**
  * 把看门狗拉起来（2026-12-04 加）。
@@ -454,6 +455,14 @@ function sendError(id, code, message) {
   send({ jsonrpc: '2.0', id, error: { code, message } });
 }
 
+const SERVER_VERSION = (() => {
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    const v = String(pkg?.version || '').trim();
+    return v || '0.0.0';
+  } catch { return '0.0.0'; }
+})();
+
 const PROTOCOL_VERSION = '2024-11-05';
 
 async function handle(msg) {
@@ -470,7 +479,7 @@ async function handle(msg) {
         result: {
           protocolVersion: PROTOCOL_VERSION,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'background-screen', version: '0.1.0' },
+          serverInfo: { name: 'background-screen', version: SERVER_VERSION },
           instructions: [
             '这是一台 Android 手机的「后台屏」：一块用户看不见的虚拟屏，AI 可以在上面跑任意 App。',
             '',

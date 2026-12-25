@@ -76,10 +76,9 @@ public class ProbeActivity extends Activity {
             }
             /* **探测：普通 App 能不能读到系统属性。**
              *
-             * 背景：每次建虚拟屏，我们都会 setprop debug.sf.enable_hwc_vds 1。
-             * 这个属性名里直接写着 vds（virtual displays）。如果普通 App 读得到，
-             * 那 QQ 的反作弊也能读到 —— 它会看到「这台机器开了虚拟显示硬件合成」，
-             * 这是「有人在跑虚拟屏」的铁证。
+             * 背景：早期版本每次建虚拟屏都会 setprop debug.sf.enable_hwc_vds 1；
+             * 该自动写属性已在 2026-11-24 删除（当前版本不再修改它）。
+             * 探针保留：观察当前 ROM 默认值，以及普通 App 是否能读到它（属性名含 vds）。
              *
              * 用反射读 android.os.SystemProperties（@hide），这是 App 读属性的常见手段。
              */

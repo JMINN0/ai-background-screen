@@ -3,16 +3,18 @@
 > 用户要求：全部搞定 + 交叉验证 + 对抗挑刺，确认了才推送。
 > 压缩上下文后按这份重建。
 
-## 2026-12-25（0.9.5 发布准备，待主脑审核 / DSH 终验）
+## 2026-12-25（0.9.5 发布）
 
 - [x] 新增只读体检 `vdisplay doctor`（`screen/src/doctor.js` + `bin/vdisplay.mjs` + `test/doctor.test.mjs`，支持 `--json`，不启动 daemon、不改设备、不删文件；不增加 MCP 工具数，仍 49 spec / 47 MCP）
 - [x] 统一 `DSH_ADB_TARGET` > `ADB_TARGET` 口径：`disphost.js`、`target.js`、`vd.js`、displayhost/framesrv 构建脚本、CLI helper 与 doctor
 - [x] 签名 hygiene：`overlay/build.sh` 移除默认口令，未设置 `DSH_OVERLAY_STORE_PASS`（兼容旧 `DSH_KS_PASS`）立即报错退出且不打印口令；`.gitignore` 补 `*.jks` / `*.jks.*` / `*.keystore` / `*.OLD-LEAKED*`；tracked 文件与 staged 扫描无密钥（本地 ignored 密钥不入包）
 - [x] 对外文档同步：`README.md`、`screen/README.md`、`README.en.md`、`docs/MCP-配置指南.md`、`llms.txt`（工具数、core profile、doctor、空屏、shots 隔离/TTL/pinned、human 边界、新浮窗、双 dex 随包、Batch 1 性能、ADB 环境变量）
 - [x] 升版：`screen/package.json` 与 `screen/dsh.plugin.json` 0.9.4 → 0.9.5；根 `package.json` 是 private workspace 0.1.0，不动
-- [x] 验证：`node --check` 全部改动 JS；`git diff --check`；`node --test test/*.test.mjs` 37 项通过（含 doctor 4 项 + perf-batch1 6 项）；`DSH_ADB_TARGET=127.0.0.1:5555 vdisplay doctor` 16 通过 / 1 警告（/sdcard 8 个历史残留提示）/ 0 失败；`npm pack --dry-run` 54 文件、无 `.jks`/临时文件、含 `shots.js`/`doctor.js`/双 dex/ai-overlay.apk；`npm whoami` = jminno；无 staged commit
-- [ ] 待主脑审核 + DSH 终验确认安全后再 `git commit` / `git push` / `npm publish`（本轮明确未执行）；`/sdcard` 8 个历史文件未删
-- [ ] 发布前记录最终 commit/tarball/shasum
+- [x] 验证：`node --check` 全部改动 JS；`git diff --check`；`node --test test/*.test.mjs` **37/37** 通过（含 doctor 4 项 + perf-batch1 6 项）；`vdisplay doctor` 发布前 16✅/1⚠️（/sdcard 8 个历史残留只提示）/0❌，清理后发布记录 **17✅/0⚠️/0❌**；`npm pack --dry-run` 54 文件、无 `.jks`/旧密钥/临时文件、含 `shots.js`/`doctor.js`/双 dex/ai-overlay.apk
+- [x] 发布：GitHub `origin/main` 已推送 `7efdd62`（release: 0.9.5）；npm `ai-background-screen@0.9.5` 已发布并核验（`latest=0.9.5`，**54 文件**，shasum `b2ec8eb26030b1dc13beed8d3350ab333503c6e9`，**10 个 bin 全完好**）
+- [x] 发布后干净环境演练（a17，`/tmp/clean-npm-095` 已删）：`npm install ai-background-screen@0.9.5` 仅 1 包；安装后 `vdisplay doctor` 17✅/0⚠️/0❌（无 DSH 源码目录也能找到随包 assets）；`vdisplay-mcp` full=47、`VD_TOOL_PROFILE=core`=13；`import('ai-background-screen')` 正常；DSH App 当前装的是本地 workspace symlink `dsh-go-plugin-screen` → 0.9.5
+- [x] CI：新增 `.github/workflows/ci.yml`（main push/PR；Node 22/24；语法检查+单测+pack 卫生断言：拒绝 `.jks`/`.OLD-LEAKED`/`.env`/`node_modules`/`.git`，并要求 doctor/shots/双 dex/scrcpy/APK/risk 必含）
+- [x] 已知小问题（未改 0.9.5）：`mcp-server.mjs` 的 `initialize.serverInfo.version` 仍硬编码 `0.1.0`，与包 0.9.5 不一致；`gh` CLI 本机未安装，无法用 `gh auth status` 检查（未推送/未建 GitHub Release）
 
 ## 2026-12-21（0.9.4 发布）
 

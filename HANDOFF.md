@@ -7,23 +7,24 @@
 
 ## 一句话状态
 
-虚拟屏主链路全部跑通并实测过。**0.9.4** 已发布；当前 **0.9.5 发布准备已完成，待主脑审核 + DSH 终验后发布**（本轮未 commit/push/publish）。0.9.5 含只读 `vdisplay doctor`、Batch 1 性能优化（shot 94.5ms、input 无连拍 453–601ms、自动 9 格 1.45s、冷启 9.33–11.46s）、shots 隔离/清理、human 边界文档、新浮窗、统一 `DSH_ADB_TARGET > ADB_TARGET`、overlay 签名口令环境变量化；单测 37 项通过，doctor 实跑 16✅ / 1⚠️（/sdcard 8 个历史残留只提示不删）/ 0❌；npm pack 54 文件待发。
+虚拟屏主链路全部跑通并实测过。**0.9.5 已发布**（GitHub `7efdd62` + npm `latest=0.9.5`）。0.9.5 含只读 `vdisplay doctor`、Batch 1 性能优化（shot 94.5ms、input 无连拍 453–601ms、自动 9 格 1.45s、冷启 9.33–11.46s）、shots 隔离/清理、human 边界文档、新浮窗、统一 `DSH_ADB_TARGET > ADB_TARGET`、overlay 签名口令环境变量化；单测 37/37 通过，发布记录 doctor 17✅/0⚠️/0❌，npm 54 文件、10 bin 完好。
 
 ```
-git   9b7f15d（release: 0.9.4，已推送 origin/main）
-npm   ai-background-screen@0.9.4（已发布并核验：latest=0.9.4，tarball 52 文件，shasum 6526f6b7…）
-设备  干净：0 虚拟屏 / 0 残留进程 / 0 daemon
+git   7efdd62（release: 0.9.5，已推送 origin/main）
+npm   ai-background-screen@0.9.5（latest=0.9.5，54 文件，shasum b2ec8eb26030b1dc13beed8d3350ab333503c6e9）
+设备  发布后已清理：0 虚拟屏 / 0 残留进程 / 0 daemon
 ```
 
-### 0.9.5 发布准备（2026-12-25，未发布）
+### 0.9.5 发布与发布后体检（2026-12-25）
 
 - **新增 `vdisplay doctor`**：`screen/src/doctor.js` + `bin/vdisplay.mjs` + `test/doctor.test.mjs`；只读体检 Node、adb/目标、SDK、权限、ffmpeg/ffprobe/ImageMagick convert/python3+OCR、assets 五件套字节数、设备端 overlay、`/sdcard` 历史残留提示、`VD_TOOL_PROFILE`；`--json` 纯 JSON；不启动 daemon、不改设备、不删文件；MCP 工具数仍 49 spec / 47 MCP。
 - **环境变量统一**：`DSH_ADB_TARGET` 优先、`ADB_TARGET` 次之（再 state.json port / 127.0.0.1:5555），覆盖 target.js、disphost.js、vd.js、displayhost/framesrv build 脚本、CLI helper、watchdog、doctor。
 - **安全 hygiene**：`overlay/build.sh` 移除内置默认签名口令，只读 `DSH_OVERLAY_STORE_PASS`（兼容旧 `DSH_KS_PASS`），缺省即报错退出且不打印；`.gitignore` 补 `*.jks*`/`*.keystore*`/`*.OLD-LEAKED*`；tracked 扫描无密钥；本地 ignored 密钥不入 npm 包。
-- **版本**：`screen/package.json`、`screen/dsh.plugin.json` 升到 0.9.5；根 package.json 是 private workspace，保持 0.1.0。
-- **文档**：README.md、screen/README.md、README.en.md、docs/MCP-配置指南.md、llms.txt 同步；CHECKLIST/HANDOFF 记录待审状态。
-- **验证**：`node --test test/*.test.mjs` 37 项通过；`git diff --check`、`node --check` 通过；真机 doctor 16✅/1⚠️/0❌；`npm pack --dry-run` 54 文件 1,276,114 B（无 .jks/旧密钥/临时文件）；`npm whoami` = jminno；尚未 commit/push/publish。
-- **还差**：主脑审核 → DSH 终验 → 获准后 commit/push/npm publish；`/sdcard` 8 个历史残留未删（doctor 只提示）。
+- **版本/文档**：`screen/package.json`、`screen/dsh.plugin.json`、README.md、screen/README.md、README.en.md、docs/MCP-配置指南.md、llms.txt 均同步 0.9.5；根 package.json 保持 private 0.1.0。
+- **验证/发布记录**：`node --test test/*.test.mjs` **37/37**；doctor 发布前 16✅/1⚠️（/sdcard 8 个历史残留只提示）/0❌，清理后 **17✅/0⚠️/0❌**；npm pack 54 文件 1,276,114 B（无 .jks/旧密钥/临时文件），10 个 bin 完好；GitHub `7efdd62`、npm `latest=0.9.5`、shasum `b2ec8eb26030b1dc13beed8d3350ab333503c6e9`。
+- **干净环境 npm 演练（a17）**：隔离目录 `npm install ai-background-screen@0.9.5`（仅 1 包）→ 安装后 `vdisplay doctor` **17✅/0⚠️/0❌**（无 DSH 源码仍找到随包 assets）；`vdisplay-mcp` initialize+tools/list：full **47**、`VD_TOOL_PROFILE=core` **13**；`import('ai-background-screen')` 正常；DSH App 当前 `dsh-go-plugin-screen` 是 local workspace symlink，版本 0.9.5。演练目录已删。
+- **CI**：新增 `.github/workflows/ci.yml`（main push/PR；Node 22/24；关键入口 `node --check`、全量单测、`npm pack --dry-run` 卫生断言拒绝 `.jks`/`.OLD-LEAKED`/`.env`/node_modules/.git，并校验 doctor/shots/双 dex/scrcpy/ai-overlay/risk 必含）。
+- **已知小问题（未改 0.9.5）**：`mcp-server.mjs` 的 `initialize.serverInfo.version` 仍硬编码 `0.1.0`（与包版本不一致，功能无影响）；本机 `gh` CLI 未安装，未检查 gh 登录态、未发 GitHub Release。
 
 ### 0.9.4 改了什么（2026-12-21）
 

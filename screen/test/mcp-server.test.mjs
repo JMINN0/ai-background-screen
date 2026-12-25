@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -148,4 +149,10 @@ test('runTool 返回 path 时，MCP 同时回传 image 和原有 text', async ()
     await new Promise((r) => daemon.close(r));
     await rm(tmp, { recursive: true, force: true });
   }
+});
+
+test('MCP initialize 的 serverInfo.version 等于 package.json.version', async () => {
+  const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+  const { responses } = await rpcSession([{ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }]);
+  assert.equal(responses[0]?.result?.serverInfo?.version, pkg.version);
 });
