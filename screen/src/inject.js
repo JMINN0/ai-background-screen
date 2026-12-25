@@ -130,7 +130,7 @@ export function buildTap(o) {
     const overshoot = Math.max(0, Math.min(1, Number(o.overshoot) || 0));
     // jitter 可能是 0（L0/L5），不能写 `Number(o.jitter) || 1` 把它变成 1
     const jitter = o.jitter != null && Number.isFinite(Number(o.jitter)) ? Math.max(0, Number(o.jitter)) : 0.6;
-    const dt = 70 + Math.random() * 50;   // DOWN 到 UP 的真实间隔；totalMs 如实报出去
+    const dt = Number(o.holdMs) > 0 ? Number(o.holdMs) : (70 + Math.random() * 50);   // DOWN 到 UP
 
     // 落点用截断高斯（σ = 目标尺寸的 15~25%），截在 ±size/2 内，和 human.js 的建模一致
     const gauss = () => {
@@ -298,7 +298,19 @@ export function buildHold(o) {
 
 export function buildSwipe(o) {
   const { x1, y1, x2, y2, screenW, screenH } = o;
+  const human = o.human === true;
   const totalMs = Math.max(60, Number(o.ms) || 300);
+  /* human 模式：起终点加 ≤3px 安全微偏，沿路径尾部轻微 overshoot；默认关闭保持原行为。 */
+  const _len0 = Math.hypot(x2 - x1, y2 - y1) || 1;
+  const _endJ = human ? Math.min(3, Math.max(1, _len0 * 0.01)) : 0;
+  const sx = x1 + (human ? (Math.random() * 2 - 1) * _endJ : 0);
+  const sy = y1 + (human ? (Math.random() * 2 - 1) * _endJ : 0);
+  const ex = x2 + (human ? (Math.random() * 2 - 1) * _endJ : 0);
+  const ey = y2 + (human ? (Math.random() * 2 - 1) * _endJ : 0);
+  const _dxh = ex - sx, _dyh = ey - sy;
+  const _overM = human ? Math.min(6, Math.max(1, _len0 * (0.02 + Math.random() * 0.03))) : 0;
+  const _ox = human ? (_dxh / _len0) * _overM : 0;
+  const _oy = human ? (_dyh / _len0) * _overM : 0;
   /*
    * **步数必须跟时长匹配，不能固定 14。**
    *
@@ -325,14 +337,14 @@ export function buildSwipe(o) {
   const sign = Math.random() < 0.5 ? -1 : 1;
   let nx = 0; let ny = 0;
   if (bend > 0) {
-    const dx = x2 - x1; const dy = y2 - y1;
+    const dx = ex - sx; const dy = ey - sy;
     const len = Math.hypot(dx, dy) || 1;
     nx = (-dy / len) * bend * sign;
     ny = (dx / len) * bend * sign;
   }
 
   bufs.push(buildTouch({
-    action: ACTION.DOWN, x: x1, y: y1, screenW, screenH,
+    action: ACTION.DOWN, x: sx, y: sy, screenW, screenH,
     pressure: 0.45 + Math.random() * 0.1,
     actionButton: BUTTON_PRIMARY, buttons: BUTTON_PRIMARY,
   }));
@@ -344,8 +356,9 @@ export function buildSwipe(o) {
     const e = ease(t);
     // 坐标沿缓动曲线走，再叠一点垂直抖动（真人滑动不会完美直线）
     const arc = Math.sin(Math.PI * t);
-    const x = x1 + (x2 - x1) * e + nx * arc + (Math.random() - 0.5) * 1.5;
-    const y = y1 + (y2 - y1) * e + ny * arc + (Math.random() - 0.5) * 2.5;
+    const overK = (human && t > 0.8) ? Math.sin(Math.PI * (t - 0.8) / 0.2) : 0;
+    const x = sx + (ex - sx) * e + nx * arc + _ox * overK + (Math.random() - 0.5) * 1.5;
+    const y = sy + (ey - sy) * e + ny * arc + _oy * overK + (Math.random() - 0.5) * 2.5;
     const p = 0.5 + Math.sin(Math.PI * t) * 0.35;
     bufs.push(buildTouch({
       action: ACTION.MOVE, x, y, screenW, screenH,
@@ -358,7 +371,7 @@ export function buildSwipe(o) {
   }
 
   bufs.push(buildTouch({
-    action: ACTION.UP, x: x2, y: y2, screenW, screenH,
+    action: ACTION.UP, x: ex, y: ey, screenW, screenH,
     pressure: 0.2 + Math.random() * 0.1,
     actionButton: BUTTON_PRIMARY, buttons: 0,
   }));
@@ -428,6 +441,7 @@ function withIndex(action, index) {
  */
 export function buildMultiTouch(o) {
   const { p1, p2, p2To, screenW, screenH } = o;
+  const human = o.human === true;
   const totalMs = Math.max(120, Number(o.ms) || 600);
   const steps = Math.max(4, Math.min(240, Math.round(totalMs / 16.7)));  // ~60Hz
   const driftX = Number(o.p1DriftX) || 0;
@@ -435,6 +449,11 @@ export function buildMultiTouch(o) {
   const to = p2To || p2;
   const bufs = [];
   const delays = [];
+  const easeInOut = (t) => (t < 0.5 ? 2 * t * t : 1 - ((-2 * t + 2) ** 2) / 2);
+  const _p2dx = to.x - p2.x, _p2dy = to.y - p2.y;
+  const _p2len = Math.hypot(_p2dx, _p2dy) || 1;
+  const _p2bend = human ? Math.min(10, Math.max(2, _p2len * 0.04)) * (Math.random() < 0.5 ? -1 : 1) : 0;
+  const _p2nx = -_p2dy / _p2len, _p2ny = _p2dx / _p2len;
 
   const P1 = 0n, P2 = 1n;          // pointerId
   const btn = BUTTON_PRIMARY;
@@ -460,9 +479,11 @@ export function buildMultiTouch(o) {
     // 第一指：缓慢漂移（摇杆推方向）
     const x1 = p1.x + driftX * t + (Math.random() - 0.5) * 2;
     const y1 = p1.y + driftY * t + (Math.random() - 0.5) * 2;
-    // 第二指：从 p2 线性走到 p2To（转视角）
-    const x2 = p2.x + (to.x - p2.x) * t;
-    const y2 = p2.y + (to.y - p2.y) * t;
+    // 第二指：human 下走缓动+轻微弯曲/抖动，默认仍线性
+    const t2 = human ? easeInOut(t) : t;
+    const _arc = human ? Math.sin(Math.PI * t) : 0;
+    const x2 = p2.x + _p2dx * t2 + _p2nx * _p2bend * _arc + (human ? (Math.random() - 0.5) * 1.2 : 0);
+    const y2 = p2.y + _p2dy * t2 + _p2ny * _p2bend * _arc + (human ? (Math.random() - 0.5) * 1.2 : 0);
     const env = 0.45 + Math.sin(Math.PI * t) * 0.45;
     bufs.push(buildTouch({
       action: ACTION.MOVE, x: x1, y: y1, screenW, screenH,
@@ -472,7 +493,7 @@ export function buildMultiTouch(o) {
       action: ACTION.MOVE, x: x2, y: y2, screenW, screenH,
       pointerId: P2, pressure: env, actionButton: btn, buttons: btn,
     }));
-    delays.push(frameMs);
+    delays.push(human ? Math.max(6, Math.round(frameMs * (0.78 + Math.random() * 0.44))) : frameMs);
   }
 
   // ④ 第二指抬起（ACTION_POINTER_UP，index=1）

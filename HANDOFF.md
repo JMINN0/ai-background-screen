@@ -1,19 +1,29 @@
 # 交接文件
 
 > 写给下一个接手的 AI（或者未来的我）。会话历史不可靠，这份文件和 git 才算数。
-> 最后更新：2026-12-21（+08:00）
+> 最后更新：2026-12-25（+08:00）
 
 ---
 
 ## 一句话状态
 
-虚拟屏主链路全部跑通并实测过。**0.9.4** 改为不自动恢复、不随机投 App：`vdisplay_start` 不传 `pkg` 时屏保持空屏，`vdisplay_stop` 清空恢复清单，避免把用户已关闭的 App 重新拉起占后台；`node --test test/*.test.mjs` 14 项通过，设备侧验证空屏/启动/停止不恢复已关闭 App。
+虚拟屏主链路全部跑通并实测过。**0.9.4** 已发布；当前 **0.9.5 发布准备已完成，待主脑审核 + DSH 终验后发布**（本轮未 commit/push/publish）。0.9.5 含只读 `vdisplay doctor`、Batch 1 性能优化（shot 94.5ms、input 无连拍 453–601ms、自动 9 格 1.45s、冷启 9.33–11.46s）、shots 隔离/清理、human 边界文档、新浮窗、统一 `DSH_ADB_TARGET > ADB_TARGET`、overlay 签名口令环境变量化；单测 37 项通过，doctor 实跑 16✅ / 1⚠️（/sdcard 8 个历史残留只提示不删）/ 0❌；npm pack 54 文件待发。
 
 ```
 git   9b7f15d（release: 0.9.4，已推送 origin/main）
 npm   ai-background-screen@0.9.4（已发布并核验：latest=0.9.4，tarball 52 文件，shasum 6526f6b7…）
 设备  干净：0 虚拟屏 / 0 残留进程 / 0 daemon
 ```
+
+### 0.9.5 发布准备（2026-12-25，未发布）
+
+- **新增 `vdisplay doctor`**：`screen/src/doctor.js` + `bin/vdisplay.mjs` + `test/doctor.test.mjs`；只读体检 Node、adb/目标、SDK、权限、ffmpeg/ffprobe/ImageMagick convert/python3+OCR、assets 五件套字节数、设备端 overlay、`/sdcard` 历史残留提示、`VD_TOOL_PROFILE`；`--json` 纯 JSON；不启动 daemon、不改设备、不删文件；MCP 工具数仍 49 spec / 47 MCP。
+- **环境变量统一**：`DSH_ADB_TARGET` 优先、`ADB_TARGET` 次之（再 state.json port / 127.0.0.1:5555），覆盖 target.js、disphost.js、vd.js、displayhost/framesrv build 脚本、CLI helper、watchdog、doctor。
+- **安全 hygiene**：`overlay/build.sh` 移除内置默认签名口令，只读 `DSH_OVERLAY_STORE_PASS`（兼容旧 `DSH_KS_PASS`），缺省即报错退出且不打印；`.gitignore` 补 `*.jks*`/`*.keystore*`/`*.OLD-LEAKED*`；tracked 扫描无密钥；本地 ignored 密钥不入 npm 包。
+- **版本**：`screen/package.json`、`screen/dsh.plugin.json` 升到 0.9.5；根 package.json 是 private workspace，保持 0.1.0。
+- **文档**：README.md、screen/README.md、README.en.md、docs/MCP-配置指南.md、llms.txt 同步；CHECKLIST/HANDOFF 记录待审状态。
+- **验证**：`node --test test/*.test.mjs` 37 项通过；`git diff --check`、`node --check` 通过；真机 doctor 16✅/1⚠️/0❌；`npm pack --dry-run` 54 文件 1,276,114 B（无 .jks/旧密钥/临时文件）；`npm whoami` = jminno；尚未 commit/push/publish。
+- **还差**：主脑审核 → DSH 终验 → 获准后 commit/push/npm publish；`/sdcard` 8 个历史残留未删（doctor 只提示）。
 
 ### 0.9.4 改了什么（2026-12-21）
 
@@ -90,7 +100,7 @@ curl -s --noproxy '*' -m 85 -X POST "http://127.0.0.1:$P/cmd" \
 | 悬浮窗浮起 | ✅ 实测 | 自检里「悬浮窗可见」+ 用户屏幕上能看到小窗 |
 | 截图 / OCR | ✅ 实测 | `vdisplay_shot` / `vdisplay_text` |
 | 点击 / 滑动 / 双指缩放 | ✅ 实测 | `vdisplay_input` kind=tap/swipe/pinch |
-| **每次操作自动返回 9 格连拍** | ✅ 实测 | tap 后输出「画面（9 格连拍）：/tmp/vd-burst-*.jpg」 |
+| **每次操作自动返回 9 格连拍** | ✅ 实测 | tap 后输出「画面（9 格连拍）：~/.dsh/plugin-screen/shots/bursts/…_burst.jpg」 |
 | 水滴圆环点击标记 | ✅ 实测 | 拼图里每格落点有青色三层圆环 |
 | 滑动轨迹标注 | ✅ 实测 | 起点青环 → 点阵虚线 → 终点红箭头 |
 | 并发锁（两会话抢同一块屏） | ✅ 实测 | 第二个会话写操作返回 409 `E_SCREEN_BUSY` |

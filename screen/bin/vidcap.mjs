@@ -28,19 +28,21 @@
  * node bin/vidcap.mjs --seconds 5 --fps 7             # 抓 5 秒，约 7fps
  * ```
  *
- * 产物在 `--out`（默认 /tmp/vidcap）：f01.png...，可直接读或 OCR。
+ * 产物在 `--out`（默认 ~/.dsh/plugin-screen/shots/frames）：可直接读或 OCR。
  */
 
 import { spawnSync } from 'node:child_process';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import * as vd from '../src/vd.js';
+import * as shots from '../src/shots.js';
 
 const argv = process.argv.slice(2);
 const arg = (name, dflt) => {
   const i = argv.indexOf(`--${name}`);
   return i >= 0 ? argv[i + 1] : dflt;
 };
-const outDir = arg('out', '/tmp/vidcap');
+const outArg = arg('out', '');
+const outDir = outArg || shots.framesDir();
 const frames = Number(arg('frames', 0));
 const interval = Number(arg('interval', 400));
 const seconds = Number(arg('seconds', 0));
@@ -50,7 +52,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const cap = (sfid) => spawnSync(
   'adb',
-  ['-s', process.env.ADB_TARGET || '127.0.0.1:5555', 'exec-out', `screencap -p -d ${sfid}`],
+  ['-s', process.env.DSH_ADB_TARGET || process.env.ADB_TARGET || '127.0.0.1:5555', 'exec-out', `screencap -p -d ${sfid}`],
   { maxBuffer: 64 << 20 },
 ).stdout;
 
@@ -63,14 +65,16 @@ const main = async () => {
   }
   console.log(`虚拟屏 displayId=${r.displayId}  SFID=${sfid}`);
   console.log(`抓 ${n} 帧，间隔 ${interval}ms → ${outDir}`);
-  mkdirSync(outDir, { recursive: true });
+  if (outArg) mkdirSync(outDir, { recursive: true });
   const sizes = [];
   for (let i = 1; i <= n; i += 1) {
     const buf = cap(sfid);
-    const p = `${outDir}/f${String(i).padStart(2, '0')}.png`;
+    const p = outArg
+      ? `${outDir}/f${String(i).padStart(2, '0')}.png`
+      : shots.makeFramePath({ kind: 'probe', ext: 'png', pkg: 'vidcap' });
     writeFileSync(p, buf);
     sizes.push(buf.length);
-    console.log(`  f${String(i).padStart(2, '0')}.png  ${buf.length} 字节`);
+    console.log(`  ${p.split('/').pop()}  ${buf.length} 字节`);
     if (i < n) await sleep(interval);
   }
   const uniq = new Set(sizes).size;

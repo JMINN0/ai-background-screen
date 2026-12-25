@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 /**
- * mcp-server.mjs — 把后台屏的 38 个工具暴露成 MCP server，让别的 agent 宿主能调。
+ * mcp-server.mjs — 把后台屏的 47 个工具暴露成 MCP server，让别的 agent 宿主能调。
+ * （tool-spec 共 49 个，HIDDEN 隐藏 vdisplay_stream / vdisplay_stream_stop 2 个；
+ *   可选环境变量 VD_TOOL_PROFILE=core 仅暴露 13 个高频核心工具以省上下文，默认 full 全量 47 个。）
  *
  * 为什么手写而不用 SDK：宿主里只装了 `@modelcontextprotocol/client` 和 `core`，
  * **没有 server 端包**。而 MCP 的 stdio 传输本质上就是「stdin/stdout 上跑换行分隔的
@@ -45,6 +47,8 @@ import { fileURLToPath } from 'node:url';
  * 起不来不影响任何主功能，所以静默失败。
  */
 function ensureWatchdog() {
+  /* 单测会传 VD_TEST_NO_WATCHDOG=1，避免测试拉起真实看门狗/守护进程。 */
+  if (process.env.VD_TEST_NO_WATCHDOG === '1') return;
   try {
     const wd = fileURLToPath(new URL('./watchdog.mjs', import.meta.url));
     const child = spawn(process.execPath, [wd], { detached: true, stdio: 'ignore' });
@@ -106,9 +110,26 @@ function toInputSchema(params) {
  * （原生插件去回环端口拉 MJPEG），别的宿主没有这个组件，暴露了只会让模型白调一次。
  */
 const HIDDEN = new Set(['vdisplay_stream', 'vdisplay_stream_stop']);
+const CORE_TOOLS = new Set([
+  'screen_modes',
+  'vdisplay_start',
+  'vdisplay_stop',
+  'vdisplay_status',
+  'vdisplay_launch',
+  'vdisplay_apps',
+  'vdisplay_input',
+  'vdisplay_shot',
+  'vdisplay_burst',
+  'vdisplay_text',
+  'vdisplay_tap_text',
+  'vdisplay_wait_for',
+  'vdisplay_edge',
+]);
 
 /** 收集所有工具定义 */
 function listTools() {
+  const profile = String(process.env.VD_TOOL_PROFILE || 'full').trim().toLowerCase();
+  const coreOnly = profile === 'core';
   const out = [];
   for (const key of Object.keys(SPECS)) {
     if (!key.endsWith('Spec') || typeof SPECS[key] !== 'function') continue;
@@ -116,6 +137,7 @@ function listTools() {
     try { spec = SPECS[key](); } catch { continue; }
     if (!spec?.name) continue;
     if (HIDDEN.has(spec.name)) continue;
+    if (coreOnly && !CORE_TOOLS.has(spec.name)) continue;
     /* **全部列出。**
      *
      * 2026-11-22 的经过：spec 有 40 个，先排掉 2 个内部工具列 37 个，
@@ -333,6 +355,23 @@ async function callTool(name, args) {
     }
     const txt = typeof res === 'string' ? res
       : (res?.text != null ? String(res.text) : JSON.stringify(res));
+    /* **截图类工具同样要把图片字节回传**：runTool 分支（如 vdisplay_burst）原先只回
+     * 文本路径，远端 MCP 客户端读不到手机上的 ~/.dsh/plugin-screen/shots/（或临时路径）。字段以 tools.js 的实际
+     * 返回为准：burstCapture / liveShot / probeSecure 都返回 `path`。 */
+    const imagePath = res && typeof res === 'object'
+      ? (typeof res.imagePath === 'string' ? res.imagePath
+        : (typeof res.path === 'string' ? res.path : null))
+      : null;
+    if (imagePath) {
+      const img = await imageContent(imagePath);
+      if (img && img.type === 'image') {
+        const note = res.degraded ? '\n（9 格拼图不可用，已降级为单张截图）' : '';
+        return { content: [img, { type: 'text', text: (String(txt) + note).slice(0, 40000) }] };
+      }
+      if (img && img.type === 'text') {
+        return { content: [{ type: 'text', text: (String(img.text || '') + '\n\n' + txt).slice(0, 40000) }] };
+      }
+    }
     return { content: [{ type: 'text', text: String(txt).slice(0, 40000) }] };
   }
 
@@ -381,10 +420,17 @@ async function callTool(name, args) {
         const note = res.unchanged
           ? '（这张和上次画面完全一样 —— MCP 这边仍然重发，因为客户端可能没有上一张）'
           : '';
+        const iw = Number(res.imageWidth) || 0;
+        const ih = Number(res.imageHeight) || 0;
+        const sw = Number(res.width) || 0;
+        const sh = Number(res.height) || 0;
+        const bits = [];
+        if (iw > 0 || ih > 0) bits.push(`图 ${iw > 0 ? iw : '?'}${ih > 0 ? `x${ih}` : ''}px`);
+        if (sw > 0 && sh > 0) bits.push(`屏 ${sw}x${sh}`);
         return {
           content: [
             img,
-            { type: 'text', text: `图 ${res.imageWidth || '?'}px，屏 ${res.width}x${res.height}${note}` },
+            { type: 'text', text: `${bits.length ? bits.join('，') : '截图'}${note}` },
           ],
         };
       }

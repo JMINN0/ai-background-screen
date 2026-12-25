@@ -74,20 +74,32 @@ function localDex() {
 }
 
 /** 当前 daemon 用的 adb target。 */
+const TARGET_CACHE_TTL_MS = 30_000;
 let _cachedTarget = null;
+let _cachedTargetAt = 0;
 
-async function adbTarget() {
-  if (process.env.DSH_ADB_TARGET) return process.env.DSH_ADB_TARGET;
+function invalidateTargetCache() {
+  _cachedTarget = null;
+  _cachedTargetAt = 0;
+}
+
+export async function adbTarget() {
+  const _dsh = String(process.env.DSH_ADB_TARGET || '').trim();
+  if (_dsh) return _dsh;
+  const _legacy = String(process.env.ADB_TARGET || '').trim();
+  if (_legacy) return _legacy;
   /* **缓存一下**（2026-12-02 加）：每次调 adb devices 要 100-300ms，
    * ensure 里几十次调用会累积成几秒，看起来像"无响应"。
+   * 30 秒 TTL：adb 重连/换端口后不会永久打死旧地址。
    */
-  if (_cachedTarget) return _cachedTarget;
+  if (_cachedTarget && Date.now() - _cachedTargetAt < TARGET_CACHE_TTL_MS) return _cachedTarget;
   try {
     const { stdout } = await run('adb', ['devices'], { timeout: 8000 });
     const lines = String(stdout || '').split('\n')
       .map((l) => l.trim()).filter((l) => /\d+\.\d+\.\d+\.\d+:\d+\s+device/.test(l));
     if (lines.length) {
       _cachedTarget = lines[0].split(/\s+/)[0];
+      _cachedTargetAt = Date.now();
       return _cachedTarget;
     }
   } catch { /* ignore */ }
@@ -96,16 +108,36 @@ async function adbTarget() {
     const vd = await import('./vd.js');
     if (typeof vd.adbTarget === 'function') {
       const t = await vd.adbTarget();
-      if (t) { _cachedTarget = t; return t; }
+      if (t) {
+        _cachedTarget = t;
+        _cachedTargetAt = Date.now();
+        return t;
+      }
     }
   } catch { /* ignore */ }
   _cachedTarget = '127.0.0.1:5555';
+  _cachedTargetAt = Date.now();
   return _cachedTarget;
+}
+
+/* adb 的「传输/设备层」失败才清目标缓存。正常 adb shell 里 curl 连不上 DisplayHost
+ * （exit 7 / -m 超时）也会让 execFile 抛，那不是换端口，不能清缓存。 */
+const ADB_TRANSPORT_FAIL_RE = /(?:^|\n)\s*(?:adb:\s*)?(?:error:\s*)?device\s+(?:(?:'[^']+'|"[^"]+"|\S+)\s+)?(?:not found|offline|unauthorized)|no devices\/emulators found|protocol fault|cannot connect to daemon|failed to connect to\s+['"]?[^'"\s]+['"]?:\s*connection refused/i;
+
+function isAdbTransportFailure(e) {
+  if (e?.code === 'ENOENT') return true;
+  const detail = `${e?.stderr || ''}\n${e?.stdout || ''}`;
+  return ADB_TRANSPORT_FAIL_RE.test(detail);
 }
 
 async function adb(args, timeout = 30000) {
   const target = await adbTarget();
-  return run('adb', ['-s', target, ...args], { timeout, maxBuffer: 8 * 1024 * 1024 });
+  try {
+    return await run('adb', ['-s', target, ...args], { timeout, maxBuffer: 8 * 1024 * 1024 });
+  } catch (e) {
+    if (isAdbTransportFailure(e)) invalidateTargetCache();
+    throw e;
+  }
 }
 
 /** 简单 HTTP GET（走 127.0.0.1，不需要 forward —— displayhost 监听在设备回环上）。 */
@@ -213,7 +245,9 @@ async function _ensureInner(o = {}) {
     if (!dep.ok) return { ok: false, why: dep.why };
     try {
       await adb(['shell',
-        `cd ${REMOTE_DIR} && CLASSPATH=displayhost.dex nohup app_process / com.dsh.displayhost.Main --port=${HOST_PORT} > /data/local/tmp/dshhost/h.log 2>&1 &`], 15000);
+        /* 用 `;` 分隔，不要写 `cd X && ... &`：mksh 会把整条 AND 列表放后台并让 adb shell 一直等，
+         * 实测 cold start 平白卡到 15 秒超时。这里只需要启动后台进程后立刻返回。 */
+        `cd ${REMOTE_DIR}; CLASSPATH=displayhost.dex nohup app_process / com.dsh.displayhost.Main --port=${HOST_PORT} </dev/null > /data/local/tmp/dshhost/h.log 2>&1 &`], 15000);
     } catch { /* spawn 的返回码不一定是 0，继续探活 */ }
 
     /* **等它起来**（2026-12-02 修：原来 30×300ms=9 秒不够）。
@@ -342,7 +376,7 @@ async function _warmUpInner() {
 
   try {
     await adb(['shell',
-      `cd ${REMOTE_DIR} && CLASSPATH=displayhost.dex nohup app_process / com.dsh.displayhost.Main --port=${HOST_PORT} > /data/local/tmp/dshhost/h.log 2>&1 &`], 15000);
+      `cd ${REMOTE_DIR}; CLASSPATH=displayhost.dex nohup app_process / com.dsh.displayhost.Main --port=${HOST_PORT} </dev/null > /data/local/tmp/dshhost/h.log 2>&1 &`], 15000);
   } catch { /* spawn 的返回码不一定是 0，继续探活 */ }
 
   for (let i = 0; i < 50; i += 1) {

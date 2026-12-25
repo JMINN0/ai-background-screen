@@ -11,8 +11,12 @@ import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
+import android.text.SpannableStringBuilder;
+import android.text.Spanned;
+import android.text.style.ForegroundColorSpan;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
@@ -20,9 +24,12 @@ import android.os.Looper;
 import android.util.Log;
 import android.util.TypedValue;
 import android.view.Gravity;
+import android.view.DisplayCutout;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.animation.DecelerateInterpolator;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -239,32 +246,7 @@ public class OverlayService extends Service {
         /* 拖拽中心（hub）和左右投放条是独立窗口，位置是内联算的，
          * 这里按新尺寸重新摆一次 —— 否则转屏后它们会停在旧坐标上，
          * 用户拖动浮窗时找不到那个圆。 */
-        try {
-            if (hubView != null && hubLp != null) {
-                hubLp.x = hubCx() - dp(28);
-                hubLp.y = hubCy() - dp(28);
-                wm.updateViewLayout(hubView, hubLp);
-            }
-        } catch (Throwable t) { /* hub 可能还没建 */ }
-        try {
-            if (leftBar != null && leftLp != null) {
-                leftLp.x = 0;
-                leftLp.y = (int) ((long) screenH() / 2 - dp(18));
-                wm.updateViewLayout(leftBar, leftLp);
-            }
-            if (rightBar != null && rightLp != null) {
-                /* **gravity=TOP|END 时 x 是「右边距」，不是左边坐标。**
-                 * 2026-11-22 审计抓到：这里原来写 `widthPixels - barW()`，
-                 * 那是 START 语义 —— 在 END 下等于把「关闭并停后台屏」的红条
-                 * 摆到 x≈0（屏幕左边缘），和蓝色「只关浮窗」条重叠。
-                 * 转屏后用户拖动浮窗，右条消失/错位，连操作都做不出来。
-                 * 正确写法是给它一个左边距（和 layoutDropViews 保持一致）。
-                 */
-                rightLp.x = dp(4);
-                rightLp.y = (int) ((long) screenH() / 2 - dp(18));
-                wm.updateViewLayout(rightBar, rightLp);
-            }
-        } catch (Throwable t) { /* 投放条可能还没建 */ }
+        try { layoutDropViews(); } catch (Throwable t) { /* 投放条可能还没建 */ }
     }
 
     /**
@@ -416,7 +398,11 @@ public class OverlayService extends Service {
         // ① 全停
         if (it.getBooleanExtra("stop", false)) {
             closeAll();
-            stopSelf();
+            // 让窗口淡出动画完成后再真正停服务；期间若收到新 startId 则取消这次 stop。
+            final int stopSid = startId;
+            ui.postDelayed(new Runnable() {
+                public void run() { stopSelf(stopSid); }
+            }, 180);
             return START_NOT_STICKY;
         }
 
@@ -424,9 +410,8 @@ public class OverlayService extends Service {
         int closePort = it.getIntExtra("closePort", 0);
         if (closePort > 0) {
             removeWin(closePort);
-            if (wins.isEmpty()) { stopSelf(); return START_NOT_STICKY; }
             updateNotification();
-            return START_STICKY;
+            return wins.isEmpty() ? START_NOT_STICKY : START_STICKY;
         }
 
         // ③ 新建/更新一个窗口
@@ -483,11 +468,16 @@ public class OverlayService extends Service {
         // 对抗审查 #9：原来不更新通知、也不 stopSelf
         // → 最后一个窗口关了之后，前台通知和空服务永远留着
         updateNotification();
+        try { hideRail(); } catch (Throwable t) { /* ignore */ }
         if (wins.isEmpty()) {
-            try { hideRail(); } catch (Throwable t) { /* ignore */ }
-            hideRail();
-            try { stopForeground(true); } catch (Throwable t) { /* ignore */ }
-            stopSelf();
+            // 等 150ms 关闭淡出动画完成再停 Service，避免根窗口残留在 WindowManager。
+            ui.postDelayed(new Runnable() {
+                public void run() {
+                    if (!wins.isEmpty()) return;
+                    try { stopForeground(true); } catch (Throwable t) { /* ignore */ }
+                    stopSelf();
+                }
+            }, 180);
         }
     }
 
@@ -538,20 +528,6 @@ public class OverlayService extends Service {
      * 2026-11-26 用户要求：默认最小化（不挡视线），但必须让用户知道能点开。
      * 只弹一次（进程内），不重复骚扰。
      */
-    private boolean firstRunHintShown = false;
-    private void showFirstRunHint() {
-        if (firstRunHintShown) return;
-        firstRunHintShown = true;
-        try {
-            Toast t = Toast.makeText(this,
-                    "AI 在后台运行（默认最小化，不挡你）\n点这个小的可以放大看画面",
-                    Toast.LENGTH_LONG);
-            t.setGravity(Gravity.CENTER, 0, 0);
-            t.show();
-            Log.i(TAG, "首次提示已弹出");
-        } catch (Throwable e) { /* 提示弹不出来不影响功能 */ }
-    }
-
     private void reflowAll() {
         for (Win w : wins.values()) {
             if (w.userW > 0 || w.collapsed) continue;   // 用户调过大小/收起的别动
@@ -615,11 +591,13 @@ public class OverlayService extends Service {
          * 并且所有返回路径都过 clampSlot 夹一次。
          */
         boolean landscape = screenW > screenH;
-        int startX = edgeGuard();
-        int startY = landscape ? dp(28) : dp(96);
+        int guardL = Math.max(edgeGuard(), safeInsetLeft + dp(4));
+        int guardR = Math.max(edgeGuard(), safeInsetRight + dp(4));
+        int startX = guardL;
+        int startY = Math.max(landscape ? dp(28) : dp(96), safeInsetTop + dp(8));
         int step = dp(16);
-        int limitX = Math.max(startX, screenW - ww - edgeGuard());   // 右边也留手势带
-        int limitY = screenH - wh - (landscape ? dp(24) : dp(16));
+        int limitX = Math.max(startX, screenW - ww - guardR);
+        int limitY = screenH - wh - Math.max(landscape ? dp(24) : dp(16), safeInsetBottom + dp(4));
         if (limitY < startY) {
             // 放不下一整窗：直接夹进屏内，不要往屏外放
             return clampSlot(startX, startY, ww, wh, screenW, screenH);
@@ -635,7 +613,7 @@ public class OverlayService extends Service {
             }
         }
         // 放不下：退到左上角（宁可重叠也别跑到屏幕外）
-        return clampSlot(edgeGuard(), startY, ww, wh, screenW, screenH);
+        return clampSlot(guardL, startY, ww, wh, screenW, screenH);
     }
 
     @Override
@@ -685,8 +663,6 @@ public class OverlayService extends Service {
     private boolean armedThisGesture = false;
     /** refreshLabel 上次设置的文字和颜色 —— 用来判断真的变了没有。
      *  不加这个就会每 3 秒无条件重设视图，触发 requestLayout，用户看到字在抖。 */
-    String labelText = "";
-    int labelColor = 0;
     /** 窗口实际位置与 lp 请求位置的差（px）。
      *
      *  **这是「只有上半部分有反馈」的根因。**
@@ -697,6 +673,8 @@ public class OverlayService extends Service {
      *  解决：用 getLocationOnScreen() 实测一次，把差值补到判定坐标上。
      */
     private int originDX = 0, originDY = 0;
+    /* 系统栏/挖孔安全区（px），由根窗口 WindowInsets/DisplayCutout 读取。 */
+    private int safeInsetLeft = 0, safeInsetTop = 0, safeInsetRight = 0, safeInsetBottom = 0;
     private int dropState = 0;      // 0=隐藏 1=幽灵(拖动中) 2=已进圈(按钮显示) 3=选中左 4=选中右
 
     /** 圆圈中心：屏幕正下方，抬离导航条。 */
@@ -709,7 +687,7 @@ public class OverlayService extends Service {
             android.view.WindowManager w = (android.view.WindowManager) getSystemService(WINDOW_SERVICE);
             if (w != null && w.getDefaultDisplay() != null) w.getDefaultDisplay().getRealMetrics(m);
         } catch (Throwable t) { /* ignore */ }
-        return sh - dp(96) - ins;
+        return sh - Math.max(dp(96), safeInsetBottom + dp(36)) - ins;
     }
     /** 进圈半径 = 视觉半径 + 一点手指容错。
      *
@@ -752,6 +730,34 @@ public class OverlayService extends Service {
         t.setGravity(Gravity.CENTER);
         t.setPadding(dp(4), dp(8), dp(4), dp(8));
         return t;
+    }
+
+    /** 从根窗口读取系统栏/挖孔安全区；只影响自动排布与夹取。 */
+    private void refreshSafeInsetsFrom(WindowInsets wi, View v) {
+        int l = 0, t = 0, r = 0, b = 0;
+        try {
+            if (wi == null && v != null) {
+                if (Build.VERSION.SDK_INT >= 23) wi = v.getRootWindowInsets();
+            }
+            if (wi != null) {
+                l = wi.getSystemWindowInsetLeft();
+                t = wi.getSystemWindowInsetTop();
+                r = wi.getSystemWindowInsetRight();
+                b = wi.getSystemWindowInsetBottom();
+                if (Build.VERSION.SDK_INT >= 28) {
+                    DisplayCutout dc = wi.getDisplayCutout();
+                    if (dc != null) {
+                        l = Math.max(l, dc.getSafeInsetLeft());
+                        t = Math.max(t, dc.getSafeInsetTop());
+                        r = Math.max(r, dc.getSafeInsetRight());
+                        b = Math.max(b, dc.getSafeInsetBottom());
+                    }
+                }
+            }
+        } catch (Throwable ignored) { }
+        if (l == safeInsetLeft && t == safeInsetTop && r == safeInsetRight && b == safeInsetBottom) return;
+        safeInsetLeft = l; safeInsetTop = t; safeInsetRight = r; safeInsetBottom = b;
+        try { clampAll(); } catch (Throwable ignored) { }
     }
 
     /** 建好三个视图（只建一次，复用）。 */
@@ -852,10 +858,10 @@ public class OverlayService extends Service {
         if (hubLp == null) return;
         int[] _scr = realScreenSize();
         int sw = _scr[0], sh = _scr[1];
-        int cx = sw / 2, cy = sh - dp(96);
+        int cx = sw / 2, cy = sh - Math.max(dp(96), safeInsetBottom + dp(36));
         hubLp.x = cx - dp(28);   hubLp.y = cy - dp(28);
-        leftLp.x = dp(4);        leftLp.y = cy - dp(18);
-        rightLp.x = dp(4);       rightLp.y = cy - dp(18);   // gravity=END，x 是右边距
+        leftLp.x = Math.max(dp(4), safeInsetLeft);   leftLp.y = cy - dp(18);
+        rightLp.x = Math.max(dp(4), safeInsetRight); rightLp.y = cy - dp(18);   // gravity=END
         if (hubShown) {
             try { wm.updateViewLayout(hubView,  hubLp);  } catch (Throwable t) { }
             try { wm.updateViewLayout(leftBar,  leftLp); } catch (Throwable t) { }
@@ -874,36 +880,68 @@ public class OverlayService extends Service {
             ensureDropViews();
             dropState = state;
             if (state == 0) {
-                if (hubShown) {
-                    try { wm.removeView(hubView); } catch (Throwable t) { }
-                    try { wm.removeView(leftBar); } catch (Throwable t) { }
-                    try { wm.removeView(rightBar); } catch (Throwable t) { }
+                if (!hubShown) return;
+                try {
+                    hubView.animate().cancel(); leftBar.animate().cancel(); rightBar.animate().cancel();
+                    hubView.animate().alpha(0f).scaleX(0.85f).scaleY(0.85f).setDuration(120)
+                            .withEndAction(new Runnable() {
+                                public void run() {
+                                    if (dropState != 0 || !hubShown) return;
+                                    try { wm.removeView(hubView); } catch (Throwable t) { }
+                                    try { wm.removeView(leftBar); } catch (Throwable t) { }
+                                    try { wm.removeView(rightBar); } catch (Throwable t) { }
+                                    hubShown = false;
+                                }
+                            }).start();
+                    leftBar.animate().alpha(0f).scaleX(0.9f).scaleY(0.9f).setDuration(100).start();
+                    rightBar.animate().alpha(0f).scaleX(0.9f).scaleY(0.9f).setDuration(100).start();
+                } catch (Throwable t) {
+                    try { wm.removeView(hubView); } catch (Throwable t2) { }
+                    try { wm.removeView(leftBar); } catch (Throwable t2) { }
+                    try { wm.removeView(rightBar); } catch (Throwable t2) { }
                     hubShown = false;
                 }
                 return;
             }
             if (!hubShown) {
-                try { wm.addView(hubView, hubLp); } catch (Throwable t) { }
-                try { wm.addView(leftBar, leftLp); } catch (Throwable t) { }
-                try { wm.addView(rightBar, rightLp); } catch (Throwable t) { }
-                hubShown = true;
+                try {
+                    hubView.setAlpha(0f); hubView.setScaleX(0.85f); hubView.setScaleY(0.85f);
+                    leftBar.setAlpha(0f); leftBar.setScaleX(0.9f); leftBar.setScaleY(0.9f);
+                    rightBar.setAlpha(0f); rightBar.setScaleX(0.9f); rightBar.setScaleY(0.9f);
+                    wm.addView(hubView, hubLp);
+                    wm.addView(leftBar, leftLp);
+                    wm.addView(rightBar, rightLp);
+                    hubShown = true;
+                } catch (Throwable t) { /* ignore */ }
             }
-            // 圆圈：幽灵 40% / 进圈 100%
-            hubView.setAlpha(state == 1 ? 0.58f : 1f);
-            // 左右两条：只有进圈才看得见
+            try { hubView.animate().cancel(); } catch (Throwable t) { }
+            float hubA = state == 1 ? 0.58f : 1f;
+            float hubS = state == 1 ? 0.94f : 1.04f;
+            hubView.setVisibility(View.VISIBLE);
+            hubView.animate().alpha(hubA).scaleX(hubS).scaleY(hubS)
+                    .setDuration(120).setInterpolator(new DecelerateInterpolator()).start();
             boolean showBars = state >= 2;
-            leftBar.setAlpha(showBars ? 1f : 0f);
-            rightBar.setAlpha(showBars ? 1f : 0f);
-            leftBar.setVisibility(showBars ? View.VISIBLE : View.INVISIBLE);
-            rightBar.setVisibility(showBars ? View.VISIBLE : View.INVISIBLE);
-            // 选中态：填充 + 白字
             if (showBars) {
+                try { leftBar.animate().cancel(); rightBar.animate().cancel(); } catch (Throwable t) { }
                 leftLabel.setBackground(pill(0xFF5E9EFF, state == 3));
                 rightLabel.setBackground(pill(0xFFFF453A, state == 4));
+                if (leftBar.getVisibility() != View.VISIBLE) { leftBar.setAlpha(0f); leftBar.setScaleX(0.9f); leftBar.setScaleY(0.9f); }
+                if (rightBar.getVisibility() != View.VISIBLE) { rightBar.setAlpha(0f); rightBar.setScaleX(0.9f); rightBar.setScaleY(0.9f); }
+                leftBar.setVisibility(View.VISIBLE);
+                rightBar.setVisibility(View.VISIBLE);
+                leftBar.animate().alpha(1f).scaleX(state == 3 ? 1.06f : 1f).scaleY(state == 3 ? 1.06f : 1f)
+                        .setDuration(120).setInterpolator(new DecelerateInterpolator()).start();
+                rightBar.animate().alpha(1f).scaleX(state == 4 ? 1.06f : 1f).scaleY(state == 4 ? 1.06f : 1f)
+                        .setDuration(120).setInterpolator(new DecelerateInterpolator()).start();
+            } else {
+                try { leftBar.animate().cancel(); rightBar.animate().cancel(); } catch (Throwable t) { }
+                leftBar.setVisibility(View.INVISIBLE);
+                rightBar.setVisibility(View.INVISIBLE);
+                leftBar.setAlpha(0f);
+                rightBar.setAlpha(0f);
             }
         } catch (Throwable t) { /* ignore */ }
     }
-
     private void hideRail() { setDropState(0); }
 
     /** 左按钮的**实测**矩形（直接问视图，不再自己算）。
@@ -1102,8 +1140,20 @@ public class OverlayService extends Service {
          * tick 每 3 秒新起一个线程，sleep 只会把线程堆起来（2026-12-05 实测）。 */
         long lastStatusAttemptAt = 0;
         /** 当前是否处于「连不上、正在重连」的显示状态。只用于避免重复刷文案。 */
-        boolean reconnecting = false;
+        volatile boolean reconnecting = false;
         int curW = 0, curH = 0;   // 当前实际尺寸（relayoutAuto 要用）
+        int edgeModeForLabel = EdgeView.MODE_STANDBY;
+        String labelText = "";
+        int labelColor = 0;
+        int labelDotColor = 0;
+        int labelScaleW = -1;
+        FrameLayout.LayoutParams labelLp;
+        Runnable statusTickRunnable, edgeTickRunnable, widthReqRunnable;
+        volatile Thread streamThread;
+        volatile Thread statusThread;
+        volatile HttpURLConnection activeHttp;
+        int pendingWidthW = 0;
+        int lastRequestedWidth = 0;
         /* **默认最小化（用户 2026-11-26 要求）。**
          *
          * 原话：「大概率没人会喜欢被悬浮窗挡视角」。
@@ -1152,8 +1202,12 @@ public class OverlayService extends Service {
             TextView foldBtn = new TextView(OverlayService.this);
             foldBtn.setText("—");
             foldBtn.setTextColor(0xCCFFFFFF);
-            foldBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            foldBtn.setPadding(dp(8), 0, dp(8), 0);
+            foldBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            foldBtn.setGravity(Gravity.CENTER);
+            foldBtn.setIncludeFontPadding(false);
+            foldBtn.setMinWidth(dp(36));
+            foldBtn.setMinHeight(dp(36));
+            foldBtn.setPadding(0, 0, 0, 0);
             foldBtn.setOnClickListener(new View.OnClickListener() {
                 public void onClick(View v) { toggle(); }
             });
@@ -1218,7 +1272,7 @@ public class OverlayService extends Service {
             /* 单行显示：折行会让悬浮条高度跳变，看着就是「字在跳」。 */
             label.setSingleLine(true);
             label.setEllipsize(android.text.TextUtils.TruncateAt.END);
-            refreshLabel();
+            // 标签是状态条，收起态也保留；背景先配好，等视图挂到 root 后再填内容。
             // 标签浮在底部居中，半透明底，不占布局高度
             GradientDrawable lbg = new GradientDrawable();
             lbg.setColor(0xE6000000);
@@ -1238,12 +1292,13 @@ public class OverlayService extends Service {
                     FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
             tlp2.gravity = Gravity.TOP | Gravity.START;
             tlp2.topMargin = dp(3);
-            tlp2.leftMargin = dp(3);
+            tlp2.leftMargin = collapsed ? dp(2) : dp(3);
             /* **右边只给「—」留位置。**
              * 原来按「两个按钮 + 内边距」留了 56dp，但用户 2026-11-24 要求删掉 ✕ 之后
              * 顶栏只剩一个「—」，56dp 白占了近 1/5 窗口宽度，导致「屏909」被截成「屏9…」。
              * 现在按「一个按钮 + 内边距」留 36dp。 */
-            tlp2.rightMargin = dp(36);
+            tlp2.rightMargin = collapsed ? dp(2) : dp(36);
+            this.labelLp = tlp2;
             box.addView(label, tlp2);
 
             /* **边缘光效层：AI 状态的视觉反馈。**
@@ -1258,36 +1313,26 @@ public class OverlayService extends Service {
             box.addView(edge, elp);
             try { edge.bringToFront(); } catch (Throwable t) { /* ignore */ }
 
-            // **右下缩放手柄：画成斜向双箭头**，一眼就知道能拖大小
+            // **右下缩放手柄：纤细的 2dp 弧线 + 透明 40dp 命中区**
             View handle = new View(OverlayService.this) {
                 @Override protected void onDraw(Canvas c) {
                     super.onDraw(c);
                     Paint p2 = new Paint(Paint.ANTI_ALIAS_FLAG);
-                    p2.setColor(0xEEFFFFFF);
-                    p2.setStrokeWidth(dp(2));
+                    p2.setColor(0xB3FFFFFF);
                     p2.setStyle(Paint.Style.STROKE);
+                    p2.setStrokeWidth(dp(2));
                     p2.setStrokeCap(Paint.Cap.ROUND);
-                    float w = getWidth(), h = getHeight();
-                    float pad = dp(3), ar = dp(5);
-                    // 主对角线 ╱
-                    c.drawLine(pad, h - pad, w - pad, pad, p2);
-                    // 右上箭头
-                    c.drawLine(w - pad, pad, w - pad - ar, pad, p2);
-                    c.drawLine(w - pad, pad, w - pad, pad + ar, p2);
-                    // 左下箭头
-                    c.drawLine(pad, h - pad, pad + ar, h - pad, p2);
-                    c.drawLine(pad, h - pad, pad, h - pad - ar, p2);
+                    float w = getWidth(), h = getHeight(), m = dp(4), r = dp(11);
+                    Path arc = new Path();
+                    arc.moveTo(w - m, h - m - r);
+                    arc.quadTo(w - m, h - m, w - m - r, h - m);
+                    c.drawPath(arc, p2);
                 }
             };
-            GradientDrawable hbg = new GradientDrawable();
-            hbg.setColor(0x66000000);
-            hbg.setCornerRadius(dp(6));
-            handle.setBackground(hbg);
-            this.handle = handle;   // 存字段，最小化时隐藏
-            FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(dp(16), dp(16));
+            handle.setBackgroundColor(0x00000000);
+            this.handle = handle;
+            FrameLayout.LayoutParams hlp = new FrameLayout.LayoutParams(dp(40), dp(40));
             hlp.gravity = Gravity.BOTTOM | Gravity.END;
-            hlp.bottomMargin = dp(2);
-            hlp.rightMargin = dp(2);
             box.addView(handle, hlp);
             handle.setOnTouchListener(new View.OnTouchListener() {
                 float downX, downY;
@@ -1296,20 +1341,15 @@ public class OverlayService extends Service {
                     switch (e.getActionMasked()) {
                         case MotionEvent.ACTION_DOWN:
                             downX = e.getRawX(); downY = e.getRawY();
-                            startW = img.getWidth() > 0 ? img.getWidth() : dp(150);
-                            startH = img.getHeight() > 0 ? img.getHeight() : dp(150);
+                            startW = img != null && img.getWidth() > 0 ? img.getWidth() : dp(150);
+                            startH = img != null && img.getHeight() > 0 ? img.getHeight() : dp(150);
                             resizeMoved = false;
                             return true;
                         case MotionEvent.ACTION_MOVE:
-                            // **必须真的拖了才缩放。**
-                            // 实机踩到：手柄被误触一下（dx≈0）就执行
-                            //   nw = max(dp(80), startW + 0)
-                            // 而 dp(80)=260 正好是下限 → 窗口瞬间缩到最小，
-                            // 用户看到的就是「窗口莫名其妙变很小、尺寸和别的窗不一样」。
                             int mvx = (int)(e.getRawX() - downX);
                             int mvy = (int)(e.getRawY() - downY);
                             if (!resizeMoved && Math.abs(mvx) < dp(10) && Math.abs(mvy) < dp(10)) {
-                                return true;   // 还没到阈值，不缩
+                                return true;
                             }
                             resizeMoved = true;
                             int nw = Math.max(dp(120), startW + mvx);
@@ -1324,6 +1364,10 @@ public class OverlayService extends Service {
                     return false;
                 }
             });
+            // 初始收起态：隐藏按钮与手柄，但保留紧凑状态标签。
+            bar.setVisibility(collapsed ? View.GONE : View.VISIBLE);
+            label.setVisibility(View.VISIBLE);
+            handle.setVisibility(collapsed ? View.GONE : View.VISIBLE);
 
             root = box;
 
@@ -1705,9 +1749,34 @@ int dx = (int)(e.getRawX() - downX);
 
             try {
                 wm.addView(root, lp);
+                /* 首次 layout 后可能才拿到真实宽度；补一次字号计算，避免 10sp 被省略号截断。 */
+                try {
+                    root.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+                        public void onLayoutChange(View v, int left, int top, int right, int bottom,
+                                                   int oldLeft, int oldTop, int oldRight, int oldBottom) {
+                            int nw = right - left;
+                            if (alive && nw > 0 && nw != labelScaleW) applyLabelScaleTo(nw);
+                        }
+                    });
+                } catch (Throwable t) { /* 监听失败不影响窗口显示 */ }
                 Log.i(TAG, "窗口已添加 port=" + port + " " + lp.width + "x" + lp.height + " x=" + lp.x + " y=" + lp.y);
+                // 轻量淡入/缩放；不改变布局，不影响后续 updateViewLayout。
+                try {
+                    root.setAlpha(0f); root.setScaleX(0.92f); root.setScaleY(0.92f);
+                    root.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                            .setDuration(180).setInterpolator(new DecelerateInterpolator()).start();
+                } catch (Throwable t) { /* 动画失败直接显示 */ }
                 // **加完立刻重算所有窗口尺寸再重排**（P0：数量变了尺寸要跟着变）
-                ui.post(new Runnable() { public void run() { reflowAll(); showFirstRunHint(); } });
+                ui.post(new Runnable() {
+                    public void run() {
+                        reflowAll();
+                        updateChromeForState();
+                        refreshLabel();
+                        applyLabelScale();
+                        refreshSafeInsetsFrom(null, root);
+                        if (root != null) root.post(new Runnable() { public void run() { if (alive) applyLabelScale(); } });
+                    }
+                });
             } catch (Exception e) {
                 Log.e(TAG, "加窗口失败 port=" + port + ": " + e.getMessage());
             }
@@ -1764,9 +1833,12 @@ int dx = (int)(e.getRawX() - downX);
             int[] _win = realWinSize();
             int sw = _scr[0], sh = _scr[1];
             int ww = _win[0], hh = _win[1];
-            int maxX = Math.max(0, sw - ww);
-            lp.x = Math.max(0, Math.min(maxX, lp.x));
-            lp.y = Math.max(0, Math.min(Math.max(0, sh - hh), lp.y));
+            int minX = Math.min(safeInsetLeft, Math.max(0, sw - ww));
+            int maxX = Math.max(minX, sw - ww - safeInsetRight);
+            lp.x = Math.max(minX, Math.min(maxX, lp.x));
+            int minY = Math.min(safeInsetTop, Math.max(0, sh - hh));
+            int maxY = Math.max(minY, sh - hh - safeInsetBottom);
+            lp.y = Math.max(minY, Math.min(maxY, lp.y));
         }
         /** 兼容旧签名（调用点暂时不动）。 */
         void clampPosFlush(int ww, int hh) { clampPosFlush(); }
@@ -1786,11 +1858,14 @@ int dx = (int)(e.getRawX() - downX);
             int ww = _win[0], hh = _win[1];
             /* **手势区不能超过「剩余可移动宽度的一半」**，否则窄屏/大窗口下
              * minX > maxX 会倒挂，窗口被推到屏幕外。 */
-            int g = Math.min(edgeGuard(), Math.max(0, (sw - ww) / 2));
-            int minX = g;
-            int maxX = Math.max(minX, sw - ww - g);
+            int gL = Math.max(edgeGuard(), safeInsetLeft + dp(4));
+            int gR = Math.max(edgeGuard(), safeInsetRight + dp(4));
+            int minX = Math.min(gL, Math.max(0, sw - ww) / 2);
+            int maxX = Math.max(minX, sw - ww - Math.min(gR, Math.max(0, sw - ww) / 2));
             lp.x = Math.max(minX, Math.min(maxX, lp.x));
-            lp.y = Math.max(0, Math.min(Math.max(0, sh - hh), lp.y));
+            int minY = Math.min(safeInsetTop, Math.max(0, sh - hh));
+            int maxY = Math.max(minY, sh - hh - safeInsetBottom);
+            lp.y = Math.max(minY, Math.min(maxY, lp.y));
         }
         /** 兼容旧签名。 */
         void clampPosAuto(int ww, int hh) { clampPosAuto(); }
@@ -1800,52 +1875,86 @@ int dx = (int)(e.getRawX() - downX);
             clampPosAuto(ww, hh);
         }
 
-        void toggle() {
-            collapsed = !collapsed;
-            // **最小化时不隐藏画面** —— 用户要的是「很小的实时画面标识」，
-            // 不是空白小方块。所以只改窗口尺寸，img 继续 MATCH_PARENT 刷新。
+        /** 图标/按钮可见性随收起态同步；小窗保留紧凑状态标签，只隐藏 — 与手柄。 */
+        void updateChromeForState() {
+            if (bar != null) bar.setVisibility(collapsed ? View.GONE : View.VISIBLE);
+            if (handle != null) handle.setVisibility(collapsed ? View.GONE : View.VISIBLE);
+            if (label != null) {
+                label.setVisibility(View.VISIBLE);
+                if (labelLp != null) {
+                    int lm = collapsed ? dp(2) : dp(3);
+                    int rm = collapsed ? dp(2) : dp(36);
+                    if (labelLp.rightMargin != rm || labelLp.leftMargin != lm) {
+                        labelLp.leftMargin = lm;
+                        labelLp.rightMargin = rm;
+                        label.setLayoutParams(labelLp);
+                    }
+                }
+            }
+        }
+
+        void applyCollapsedLayout() {
             if (img != null) img.setVisibility(View.VISIBLE);
+            updateChromeForState();
             if (collapsed) {
-                // **最小化要真的小。**
-                // 原来 dp(76) 在 3.42 密度下是 260px —— 用户实测「还是太大」。
-                // 改成 36dp（≈123px），并且高度按比例但限死在 36~64dp。
                 int smallW = dp(36);
                 int smallH = Math.round(smallW / Math.max(0.2f, Math.min(5f, aspect)));
                 if (smallH < dp(36)) smallH = dp(36);
                 if (smallH > dp(64)) smallH = dp(64);
-                // **工具栏必须藏起来**：两个 13sp 按钮的宽度远超 36dp，
-                // 不藏的话 FrameLayout 会把窗口撑回大尺寸，用户看到的就是「最小化还是太大」。
-                if (bar != null) bar.setVisibility(View.GONE);
-                if (label != null) label.setVisibility(View.GONE);
-                if (handle != null) handle.setVisibility(View.GONE);
                 if (lp != null) {
                     lp.width = smallW; lp.height = smallH;
                     clampPos(smallW, smallH);
                     try { wm.updateViewLayout(root, lp); } catch (Throwable t) { /* ignore */ }
                 }
-                if (label != null) refreshLabel();
+                if (label != null) {
+                    refreshLabel();
+                    applyLabelScaleTo(smallW);
+                }
                 return;
             }
+            appliedAspect = -1f;
+            applyAspect();
+            clampPos(curW > 0 ? curW : dp(200), curH > 0 ? curH : dp(200));
+            if (lp != null && root != null) {
+                try { wm.updateViewLayout(root, lp); } catch (Throwable t) { /* ignore */ }
+            }
             if (label != null) {
-                // **始终显示「屏 N」**：只显示数字会被误认为窗口坏了
                 refreshLabel();
-                /* **不要在这里写死字号。**
-                 * 2026-11-25 对抗审查抓到：applyLabelScale() 会量出 7~9sp，
-                 * 但 toggle() 这里又把字号设回固定 10/11sp —— 两个机制互相打脸，
-                 * 结果是「屏909 被截成 屏9…」那个老问题在每次收起/展开后复发。
-                 * 改成调自适应重算，让字号始终由「文字多宽 / 可用宽度」决定。
-                 */
                 applyLabelScale();
             }
-            if (!collapsed) {
-                if (bar != null) bar.setVisibility(View.VISIBLE);
-                if (label != null) label.setVisibility(View.VISIBLE);
-                if (handle != null) handle.setVisibility(View.VISIBLE);
-                appliedAspect = -1f;
-                applyAspect();
-                clampPos(curW > 0 ? curW : dp(200), curH > 0 ? curH : dp(200));
-                if (lp != null) { try { wm.updateViewLayout(root, lp); } catch (Throwable t) { /* ignore */ } }
+        }
+
+        /** 收起/展开用 70ms 淡出缩放 → 应用新布局 → 130ms 淡入缩放，避免跳变/闪烁。 */
+        void animateLayoutSwap(final Runnable apply) {
+            if (root == null) { apply.run(); return; }
+            try { root.animate().cancel(); } catch (Throwable t) { /* ignore */ }
+            try {
+                root.animate().alpha(0.12f).scaleX(0.96f).scaleY(0.96f)
+                        .setDuration(70).setInterpolator(new DecelerateInterpolator())
+                        .withEndAction(new Runnable() {
+                            public void run() {
+                                try { apply.run(); } catch (Throwable t) { /* ignore */ }
+                                if (root != null) {
+                                    root.setAlpha(0.12f); root.setScaleX(0.96f); root.setScaleY(0.96f);
+                                    root.animate().alpha(1f).scaleX(1f).scaleY(1f)
+                                            .setDuration(130).setInterpolator(new DecelerateInterpolator()).start();
+                                }
+                            }
+                        }).start();
+            } catch (Throwable t) {
+                apply.run();
+                if (root != null) { root.setAlpha(1f); root.setScaleX(1f); root.setScaleY(1f); }
             }
+        }
+
+        void toggle() {
+            final boolean target = !collapsed;
+            collapsed = target;
+            animateLayoutSwap(new Runnable() {
+                public void run() {
+                    if (collapsed == target) applyCollapsedLayout();
+                }
+            });
         }
 
         /** 按真实比例设定显示尺寸（精确尺寸，避免 letterbox）。 */
@@ -1945,22 +2054,7 @@ int dx = (int)(e.getRawX() - downX);
                  * 用 1.2 倍余量：编码比显示宽 20%，这样轻微放大时也不立刻糊。
                  * 上限 1080（再高对手机解码是负担，肉眼也分辨不出）。
                  */
-                if (sizeChanged && port > 0) {
-                    final int wantW = Math.min(1080, Math.max(320, Math.round(w * 1.2f)));
-                    new Thread(new Runnable() {
-                        public void run() {
-                            try {
-                                java.net.HttpURLConnection c = (java.net.HttpURLConnection)
-                                        new java.net.URL("http://127.0.0.1:" + port + "/width?w=" + wantW)
-                                                .openConnection();
-                                c.setConnectTimeout(800);
-                                c.setReadTimeout(800);
-                                c.getResponseCode();
-                                c.disconnect();
-                            } catch (Throwable t) { /* 推流没起或已退出，不影响浮窗本身 */ }
-                        }
-                    }).start();
-                }
+                if (sizeChanged && port > 0) scheduleWidthRequest(w);
 
                 /* **真实尺寸确定后要重新排一次所有窗口。**
                  *
@@ -1978,6 +2072,38 @@ int dx = (int)(e.getRawX() - downX);
             }
         }
 
+        /** /width 请求 150ms 节流，避免缩放手柄每个 MOVE 都起线程/打一发 HTTP。 */
+        void scheduleWidthRequest(int w) {
+            if (!alive || port <= 0) return;
+            final int wantW = Math.min(1080, Math.max(320, Math.round(w * 1.2f)));
+            pendingWidthW = wantW;
+            if (widthReqRunnable == null) {
+                widthReqRunnable = new Runnable() {
+                    public void run() {
+                        if (!alive || port <= 0) return;
+                        final int ww = pendingWidthW;
+                        if (ww <= 0 || ww == lastRequestedWidth) return;
+                        lastRequestedWidth = ww;
+                        new Thread(new Runnable() {
+                            public void run() {
+                                try {
+                                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                                            new java.net.URL("http://127.0.0.1:" + port + "/width?w=" + ww)
+                                                    .openConnection();
+                                    c.setConnectTimeout(800);
+                                    c.setReadTimeout(800);
+                                    c.getResponseCode();
+                                    c.disconnect();
+                                } catch (Throwable t) { /* 推流没起或已退出 */ }
+                            }
+                        }, "overlay-width-" + port).start();
+                    }
+                };
+            }
+            ui.removeCallbacks(widthReqRunnable);
+            ui.postDelayed(widthReqRunnable, 150);
+        }
+
         /**
          * **独立的状态定时器**：不依赖「收到帧」才查 /status。
          *
@@ -1988,7 +2114,7 @@ int dx = (int)(e.getRawX() - downX);
         void startStatusTimer() {
             if (statusTimerStarted) return;
             statusTimerStarted = true;
-            final Runnable tick = new Runnable() {
+            statusTickRunnable = new Runnable() {
                 public void run() {
                     if (!alive || !running) return;
                     /* 每 3 秒同时刷新底部等级。原来只 pollStatus 查存活，
@@ -2013,6 +2139,7 @@ int dx = (int)(e.getRawX() - downX);
 
                     refreshLabel();
                     try { applyKeepAwakeIfNeeded(); } catch (Throwable t) { /* 不影响窗口 */ }
+                    try { refreshSafeInsetsFrom(null, root); } catch (Throwable t) { /* ignore */ }
                     /* **主动比对屏幕尺寸 —— 这是转屏检测的主路径。**
                      *
                      * onConfigurationChanged 在进程被判不可见时不一定送达，
@@ -2023,15 +2150,18 @@ int dx = (int)(e.getRawX() - downX);
                         int swNow = _rs[0], shNow = _rs[1];
                         onScreenSizeChanged(swNow, shNow);
                     } catch (Throwable t) { /* ignore */ }
-                    new Thread(new Runnable() {
-                        public void run() {
-                            if (!pollStatus()) return;   // 返回 false = 已决定关闭
-                        }
-                    }).start();
-                    ui.postDelayed(this, 3000);
+                    if (statusThread == null || !statusThread.isAlive()) {
+                        statusThread = new Thread(new Runnable() {
+                            public void run() {
+                                if (!pollStatus()) return;
+                            }
+                        }, "overlay-status-" + port);
+                        statusThread.start();
+                    }
+                    if (alive && running) ui.postDelayed(statusTickRunnable, 3000);
                 }
             };
-            ui.postDelayed(tick, 3000);
+            ui.postDelayed(statusTickRunnable, 3000);
         }
 
         /** 起轮询线程（幂等）。 */
@@ -2040,7 +2170,7 @@ int dx = (int)(e.getRawX() - downX);
             startStatusTimer();
             startEdgeTimer();
             looping = true;
-            new Thread(new Runnable() {
+            streamThread = new Thread(new Runnable() {
                 @Override public void run() {
                     while (alive && running) {
                         try {
@@ -2067,7 +2197,8 @@ int dx = (int)(e.getRawX() - downX);
                         sleep(600);
                     }
                 }
-            }, "overlay-" + port).start();
+            }, "overlay-" + port);
+            streamThread.start();
         }
 
         /**
@@ -2082,6 +2213,7 @@ int dx = (int)(e.getRawX() - downX);
             HttpURLConnection c = null;
             try {
                 c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/frame.jpg").openConnection();
+                activeHttp = c;
                 c.setConnectTimeout(2000);
                 c.setReadTimeout(4000);
                 c.setUseCaches(false);
@@ -2101,6 +2233,7 @@ int dx = (int)(e.getRawX() - downX);
             } catch (Throwable t) {
                 return false;
             } finally {
+                if (activeHttp == c) activeHttp = null;
                 try { if (c != null) c.disconnect(); } catch (Throwable t) { /* ignore */ }
             }
         }
@@ -2119,13 +2252,14 @@ int dx = (int)(e.getRawX() - downX);
         void startEdgeTimer() {
             if (edgeTicking) return;
             edgeTicking = true;
-            ui.postDelayed(new Runnable() {
+            edgeTickRunnable = new Runnable() {
                 public void run() {
                     if (!alive || !running) { edgeTicking = false; return; }
                     try { refreshEdge(); } catch (Throwable t) { /* 单次失败不影响 */ }
-                    ui.postDelayed(this, 500);
+                    if (alive && running) ui.postDelayed(edgeTickRunnable, 500);
                 }
-            }, 500);
+            };
+            ui.postDelayed(edgeTickRunnable, 500);
         }
 
         /** MJPEG 长连接：一有新帧立刻显示。返回 true 表示「连上过但断了」。 */
@@ -2134,6 +2268,7 @@ int dx = (int)(e.getRawX() - downX);
             boolean everConnected = false;
             try {
                 c = (HttpURLConnection) new URL("http://127.0.0.1:" + port + "/stream.mjpg").openConnection();
+                activeHttp = c;
                 c.setConnectTimeout(2500);
                 c.setReadTimeout(20000);
                 c.setUseCaches(false);
@@ -2156,6 +2291,7 @@ int dx = (int)(e.getRawX() - downX);
             } catch (Throwable t) {
                 // 连接失败是常态（服务端没起），不刷日志
             } finally {
+                if (activeHttp == c) activeHttp = null;
                 try { if (c != null) c.disconnect(); } catch (Throwable t) { /* ignore */ }
             }
             return everConnected;
@@ -2251,7 +2387,8 @@ int dx = (int)(e.getRawX() - downX);
               } catch (Throwable t) { /* 文件不在 = idle */ }
               if (line == null || line.trim().isEmpty()) {
                   /* **回落到待机描边，不是彻底不画。** 用户 2026-11-26 要求「待机也要有光条」。 */
-                    if (!ev.isStandby()) ev.setMode(EdgeView.MODE_STANDBY, android.graphics.Color.TRANSPARENT, 1f, 0);
+                  if (!ev.isStandby()) ev.setMode(EdgeView.MODE_STANDBY, android.graphics.Color.TRANSPARENT, 1f, 0);
+                  if (edgeModeForLabel != EdgeView.MODE_STANDBY) { edgeModeForLabel = EdgeView.MODE_STANDBY; refreshLabel(); }
                   return;
               }
               String[] parts = line.trim().split("\\|", -1);
@@ -2277,7 +2414,8 @@ int dx = (int)(e.getRawX() - downX);
                    * 0 = 不限屏。 */
                   if ((long) port != edgeDisp) {
                       /* 动画放完 → 回落待机描边（同上）。 */
-                        if (!ev.isStandby()) ev.setMode(EdgeView.MODE_STANDBY, android.graphics.Color.TRANSPARENT, 1f, 0);
+                      if (!ev.isStandby()) ev.setMode(EdgeView.MODE_STANDBY, android.graphics.Color.TRANSPARENT, 1f, 0);
+                      if (edgeModeForLabel != EdgeView.MODE_STANDBY) { edgeModeForLabel = EdgeView.MODE_STANDBY; refreshLabel(); }
                       return;
                   }
               }
@@ -2290,11 +2428,8 @@ int dx = (int)(e.getRawX() - downX);
               else if ("critical".equals(modeName)) m = EdgeView.MODE_CRITICAL;
 
               if (m == EdgeView.MODE_IDLE) {
-                  /* **回落到待机描边，不是彻底不画。**
-                   * 用户 2026-11-26 明确要求「待机也要有光条」——
-                   * 原来这里设 MODE_IDLE，EdgeView 就 setWillNotDraw(true)，
-                   * 结果待机时窗口什么状态都看不出来。 */
                   if (!ev.isStandby()) ev.setMode(EdgeView.MODE_STANDBY, android.graphics.Color.TRANSPARENT, 1f, 0);
+                  if (edgeModeForLabel != EdgeView.MODE_STANDBY) { edgeModeForLabel = EdgeView.MODE_STANDBY; refreshLabel(); }
                   return;
               }
               long remain = 0;
@@ -2302,61 +2437,99 @@ int dx = (int)(e.getRawX() - downX);
                   long elapsed = startedAtMs > 0 ? (System.currentTimeMillis() - startedAtMs) : 0L;
                   remain = durMs - Math.max(0L, elapsed);
                   if (remain <= 0) {
-                      /* **回落到待机描边，不是彻底不画。**
-                       * 用户 2026-11-26 明确要求「待机也要有光条」——
-                       * 原来这里设 MODE_IDLE，EdgeView 就 setWillNotDraw(true)，
-                       * 结果待机时窗口什么状态都看不出来。 */
                       if (!ev.isStandby()) ev.setMode(EdgeView.MODE_STANDBY, android.graphics.Color.TRANSPARENT, 1f, 0);
+                      if (edgeModeForLabel != EdgeView.MODE_STANDBY) { edgeModeForLabel = EdgeView.MODE_STANDBY; refreshLabel(); }
                       return;
                   }
               }
               ev.setMode(m, col, inten, remain);
+              if (edgeModeForLabel != m) { edgeModeForLabel = m; refreshLabel(); }
           }
 
 
-          void refreshLabel() {
-              if (label == null) return;
-                // refreshEdge 由独立的 500ms 定时器驱动（startEdgeTimer），此处不再重复调
-                /* **重连中就别用正常内容覆盖它。**
-                 *
-                 * 2026-11-22 对抗审查抓到：setReconnecting(true) 只在连续第 3 次失败时
-                 * 调一次，而 refreshLabel 每 3 秒无条件重写 labelText/label.setText。
-                 * 于是「重连中」只显示约 3 秒就被盖回「风控 中 · 待机 · 屏 388xx」，
-                 * 然后静默重试 3 分钟后窗口自己消失 —— 用户看到的是
-                 * 「闪一下 → 正常 → 突然没了」，和注释承诺的「窗口留着，显示重连中」不一致。
-                 */
-                if (reconnecting) return;
-              String[] st = readStatus(port);
-              String lv = st == null ? "" : st[0];
-              String op = st == null ? "" : st[1];
-              String dn = st == null ? "" : st[2];
-              /* 三段：等级 · 操作方式 · 屏号。用户 2026-11-21 明确要这三样。
-               * 收起时空间小，只留等级。缺哪段就少显示哪段，不补占位符。 */
-              StringBuilder sb = new StringBuilder();
-              /* 等级不再显示 `L2`，显示「风控 中」。用户 2026-11-22 明确要求：
-               * 「不要显示 L几，要显示风控等级无、低、中、高、很高之类的写法」。 */
-              if (!lv.isEmpty()) {
-                  String w = levelWord(lv);
-                  sb.append(w.isEmpty() ? "风控" : "风控 " + w);
+          /** 当前状态词（用于圆点/短状态）；优先级：重连 > 异常 > 完成 > 操作/等待 > 待机。 */
+          String stateWordForLabel(String op, String provided) {
+              if (reconnecting) return "重连";
+              if (edgeModeForLabel == EdgeView.MODE_DONE) return "完成";
+              if (edgeModeForLabel == EdgeView.MODE_WARNING
+                      || edgeModeForLabel == EdgeView.MODE_ERROR
+                      || edgeModeForLabel == EdgeView.MODE_CRITICAL) return "异常";
+              String o = op == null ? "" : op;
+              if (o.startsWith("等待")) return "等待";
+              if (o.startsWith("注入") || o.startsWith("操作")) return "操作中";
+              if (o.contains("重连") || o.contains("中断")) return "重连";
+              if (edgeModeForLabel == EdgeView.MODE_WORKING) return "操作中";
+              String p = provided == null ? "" : provided.trim();
+              if ("待机".equals(p) || "操作中".equals(p) || "等待".equals(p)
+                      || "完成".equals(p) || "异常".equals(p) || "重连".equals(p)) return p;
+              return "待机";
+          }
+
+          int stateDotColor(String state) {
+              if ("操作中".equals(state)) return 0xFF7FD9FF;
+              if ("等待".equals(state)) return 0xFFFFCC00;
+              if ("完成".equals(state)) return 0xFF34D399;
+              if ("异常".equals(state)) return 0xFFFF453A;
+              if ("重连".equals(state)) return 0xFFFFC107;
+              return 0xFF4DD0E1;
+          }
+
+          void styleLabel(String plain, int dotColor, int riskColor, int baseTextColor) {
+              labelText = plain;
+              labelDotColor = dotColor;
+              labelColor = riskColor;
+              SpannableStringBuilder ssb = new SpannableStringBuilder(plain);
+              if (plain.length() > 0) ssb.setSpan(new ForegroundColorSpan(dotColor), 0, 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+              int ri = plain.indexOf("风控");
+              if (ri >= 0 && riskColor != baseTextColor) {
+                  int re = plain.indexOf(" · ", ri);
+                  if (re < 0) re = plain.length();
+                  ssb.setSpan(new ForegroundColorSpan(riskColor), ri, re, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
               }
-              if (!collapsed) {
-                  if (!op.isEmpty()) { if (sb.length() > 0) sb.append(" · "); sb.append(op); }
-                  if (!dn.isEmpty()) { if (sb.length() > 0) sb.append(" · "); sb.append("屏").append(dn); }
-              }
-              /* **内容没变就别动视图。** 这个方法每 3 秒被定时器调一次，
-               * 每次无条件 setText/setTextColor/setPadding/setBackground 都会 requestLayout，
-               * 即使文字完全一样也会重新测量布局 —— 那就是「字自己抖」的直接来源。 */
-              final String wantText = sb.length() == 0 ? ("屏 " + port) : sb.toString();
-              final int wantColor = (sb.length() > 0 && !lv.isEmpty()) ? levelColor(lv) : 0xCCFFFFFF;
-              if (wantText.equals(labelText) && wantColor == labelColor) return;
-              labelText = wantText;
-              labelColor = wantColor;
-              label.setText(wantText);
-              label.setTextColor(wantColor);
-              /* **字号和背景随窗口缩放。** 用户要求：「如果装不下这么多字，
-               * 就根据虚拟屏放大缩小来同步放大缩小这些字体显示的大小以及字体后面的背景」。
-               * 窗口小 → 字小；窗口大 → 字大。以窗口宽度为基准，10sp 对应 300px 宽。 */
+              label.setTextColor(baseTextColor);
+              label.setText(ssb);
               applyLabelScale();
+          }
+
+          void refreshLabel() {
+              if (label == null || reconnecting) return;
+              String[] st = readStatus(port);
+              String lv = st == null || st.length < 1 ? "" : st[0];
+              String op = st == null || st.length < 2 ? "" : st[1];
+              String dn = st == null || st.length < 3 ? "" : st[2];
+              String app = st == null || st.length < 4 ? "" : st[3];
+              String stWord = st == null || st.length < 5 ? "" : st[4];
+              String state = stateWordForLabel(op, stWord);
+              int dot = stateDotColor(state);
+              int riskColor = lv.isEmpty() ? 0xF2FFFFFF : levelColor(lv);
+              int roomW = 0;
+              try {
+                  if (root != null) roomW = root.getWidth();
+                  if (roomW <= 0 && lp != null) roomW = lp.width;
+              } catch (Throwable t) { roomW = 0; }
+              boolean narrow = collapsed || roomW < dp(150);
+              StringBuilder sb = new StringBuilder();
+              sb.append('●');
+              if (narrow) {
+                  /* 收起态只留 2 字短词，避免 36dp 宽的小窗里 3 字状态被截成「●操作…」。 */
+                  sb.append("操作中".equals(state) ? "操作" : state);
+              } else {
+                  if (!state.isEmpty()) sb.append(' ').append(state);
+                  if (app != null && !app.isEmpty()) sb.append(" · ").append(app);
+                  if (!lv.isEmpty()) {
+                      String w = levelWord(lv);
+                      sb.append(" · ").append(w.isEmpty() ? "风控" : "风控 " + w);
+                  }
+                  if (!dn.isEmpty()) sb.append(" · 屏").append(dn);
+              }
+              String plain = sb.toString();
+              if (plain.equals(labelText) && dot == labelDotColor && riskColor == labelColor) {
+                  int nowW = 0;
+                  try { if (root != null) nowW = root.getWidth(); } catch (Throwable t) { nowW = 0; }
+                  if (nowW > 0 && nowW != labelScaleW) applyLabelScaleTo(nowW);
+                  return;
+              }
+              styleLabel(plain, dot, riskColor, 0xF2FFFFFF);
           }
 
           /** **量完再定字号** —— 让整行文字正好填满可用宽度，不换行、不溢出。
@@ -2378,38 +2551,27 @@ int dx = (int)(e.getRawX() - downX);
           /** 真正的实现：按给定宽度定字号。 */
           void applyLabelScaleTo(int w) {
               if (label == null) return;
-              if (w <= 0) return;                      // 还没布局
+              if (w <= 0) return;
               CharSequence cs = label.getText();
               if (cs == null || cs.length() == 0) return;
-
-              /* 可用宽度要留够：文字左右各留 8dp，否则会贴边甚至被裁。
-               * 2026-11-22 实机：559px 窗口里「风控 中 · 待机 · 屏760」按 12sp 算刚好超，
-               * 渲染出来左边「风控」被裁掉一截。 */
-            /* **宽度要减掉「标签真实的左右边距」，不是拍一个 dp(16)。**
-             *
-             * 2026-11-24 审查算过：标签边距是 leftMargin dp(3) + rightMargin dp(36)
-             * = 39dp，而这里只减 16dp → 少算 23dp → 字号算大了 → 尾部被 ellipsize 截掉。
-             * 注释里 2026-11-22 记的「屏909 被截成 屏9…」就是它。
-             */
-            int labelMargin = dp(3) + dp(36);
-            int availW = Math.max(dp(24), w - labelMargin - dp(4));
-              // 先用一个基准字号量宽度，再按比例回推
+              /* 标签边距在窄窗收小；按真实剩余宽度回推字号，避免黑块/截断。 */
+              int mLeft = collapsed ? dp(2) : dp(3);
+              int mRight = collapsed ? dp(2) : dp(36);
+              int padH = collapsed ? dp(2) : dp(3);
+              int maxLabelW = Math.max(dp(20), w - mLeft - mRight);
+              int availW = Math.max(dp(16), maxLabelW - padH * 2);
+              label.setMaxWidth(maxLabelW);
               float base = 10f;
               label.setTextSize(TypedValue.COMPLEX_UNIT_SP, base);
               android.text.TextPaint tp = label.getPaint();
               float measured = tp.measureText(cs.toString());
               if (measured <= 0f) return;
-
               float want = base * (availW / measured);
-              /* 上限从 12sp 降到 9sp：实机看 12sp 在 40% 屏宽的浮窗里明显过大、压住内容。
-               * 9sp 在同样窗口里清晰但不抢戏。下限 7sp 保证小窗可读。 */
               if (want > 9f) want = 9f;
               if (want < 7f) want = 7f;
               label.setTextSize(TypedValue.COMPLEX_UNIT_SP, want);
-
-              int padH = Math.max(dp(2), Math.round(dp(5) * (want / base)));
-              int padV = Math.max(dp(1), Math.round(dp(1) * (want / base)));
-              label.setPadding(padH, padV, padH, padV);
+              label.setPadding(padH, dp(1), padH, dp(1));
+              labelScaleW = w;
               GradientDrawable bg = new GradientDrawable();
               bg.setColor(0xE6000000);
               bg.setCornerRadius(Math.max(dp(2), Math.round(dp(4) * (want / base))));
@@ -2556,18 +2718,21 @@ int dx = (int)(e.getRawX() - downX);
         void setReconnecting(boolean on) {
             if (reconnecting == on) return;
             reconnecting = on;
-            if (on) {
-                if (img != null) img.setImageDrawable(null);
-                labelText = "重连中";
-                labelColor = 0xFFFFC107;
-                if (label != null) {
-                    label.setText("重连中");
-                    label.setTextColor(0xFFFFC107);
+            if (!on) { labelText = ""; labelColor = 0; labelDotColor = 0; }
+            ui.post(new Runnable() {
+                public void run() {
+                    if (!alive) return;
+                    if (on) {
+                        if (img != null) img.setImageDrawable(null);
+                        if (label != null) {
+                            styleLabel("●重连", 0xFFFFC107, 0xFFFFC107, 0xF2FFFFFF);
+                            labelText = "●重连"; labelColor = 0xFFFFC107; labelDotColor = 0xFFFFC107;
+                        }
+                    } else {
+                        refreshLabel();
+                    }
                 }
-            } else {
-                labelText = "";   // 让 refreshLabel 重新写回正常内容
-                labelColor = 0;
-            }
+            });
         }
 
         /** 连上了就把「重连中」撤掉。已经正常时什么都不做。 */
@@ -2576,10 +2741,37 @@ int dx = (int)(e.getRawX() - downX);
         }
 
         void close() {
+            if (!alive && root == null) return;
             alive = false;
-            if (root != null) {
-                try { wm.removeView(root); } catch (Throwable t) { /* 可能已经不在 */ }
-                root = null;
+            looping = false;
+            statusTimerStarted = false;
+            edgeTicking = false;
+            try { if (statusTickRunnable != null) ui.removeCallbacks(statusTickRunnable); } catch (Throwable t) { }
+            try { if (edgeTickRunnable != null) ui.removeCallbacks(edgeTickRunnable); } catch (Throwable t) { }
+            try { if (widthReqRunnable != null) ui.removeCallbacks(widthReqRunnable); } catch (Throwable t) { }
+            try { if (streamThread != null) streamThread.interrupt(); } catch (Throwable t) { }
+            try { if (statusThread != null) statusThread.interrupt(); } catch (Throwable t) { }
+            HttpURLConnection c = activeHttp;
+            activeHttp = null;
+            if (c != null) { try { c.disconnect(); } catch (Throwable t) { } }
+            final View r = root;
+            root = null;
+            if (r != null) {
+                try { r.animate().cancel(); } catch (Throwable t) { }
+                if (running) {
+                    try {
+                        r.animate().alpha(0f).scaleX(0.94f).scaleY(0.94f).setDuration(150)
+                                .withEndAction(new Runnable() {
+                                    public void run() {
+                                        try { wm.removeView(r); } catch (Throwable t) { }
+                                    }
+                                }).start();
+                    } catch (Throwable t) {
+                        try { wm.removeView(r); } catch (Throwable t2) { }
+                    }
+                } else {
+                    try { wm.removeView(r); } catch (Throwable t) { }
+                }
             }
             img = null;
             label = null;
@@ -2655,8 +2847,8 @@ int dx = (int)(e.getRawX() - downX);
             line = line.trim();
             if (line.isEmpty()) return null;
             String[] parts = line.split("\\|", -1);
-            String[] out = new String[] { "", "", "" };
-            for (int i = 0; i < parts.length && i < 3; i++) {
+            String[] out = new String[] { "", "", "", "", "" };
+            for (int i = 0; i < parts.length && i < 5; i++) {
                 String v = parts[i].trim();
                 out[i] = v.length() > 24 ? v.substring(0, 24) : v;
             }

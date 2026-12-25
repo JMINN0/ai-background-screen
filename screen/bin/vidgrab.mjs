@@ -23,7 +23,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { basename } from 'node:path';
 
 const ADB = process.env.ADB_BIN || 'adb';
-const TARGET = process.env.ADB_TARGET || '127.0.0.1:5555';
+const TARGET = process.env.DSH_ADB_TARGET || process.env.ADB_TARGET || '127.0.0.1:5555';
 
 const adb = (args, opts = {}) => execFileSync(ADB, ['-s', TARGET, ...args], {
   encoding: 'buffer', maxBuffer: 64 << 20, ...opts,
@@ -143,11 +143,15 @@ function cmdGrab(remote, opts) {
   try {
     execFileSync('ffmpeg', ['-v', 'error', '-i', asMp4,
       '-vf', `fps=${n}/10`, '-frames:v', String(n), '-y', `${outDir}/f%02d.jpg`]);
-  } catch {}
+  } catch (e) {
+    console.error(`⚠️ 抽帧失败：${String(e?.message || e).slice(0, 120)}`);
+  }
   try {
     execFileSync('ffmpeg', ['-v', 'error', '-i', asMp4, '-vn', '-ar', '16000', '-ac', '1',
       '-y', `${outDir}/audio.wav`]);
-  } catch {}
+  } catch (e) {
+    console.error(`⚠️ 抽音频失败：${String(e?.message || e).slice(0, 120)}`);
+  }
   console.log(`产物在 ${outDir}`);
   console.log('  f01.jpg... 抽出来的画面（可直接读）');
   console.log('  audio.wav  16kHz 单声道，可喂 ASR');

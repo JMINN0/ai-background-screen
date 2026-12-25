@@ -199,6 +199,7 @@ export function inputSpec() {
       '比 vdisplay_text(OCR) 更准 —— OCR 认不出 ÷ × − . = 这些符号。',
       '',
       '往虚拟屏定向注入输入：点击、滑动、输入文字、按键。',
+      '**默认动作后会校验画面变化并返回 9 格拼图**；除非你确定不需要看画面（如批量连续操作并准备稍后统一查看），不要传 shotAfter:false 或 verify:false，普通操作关掉就没有画面证据、失败也不会提醒。',
       '',
       '这些事件只发给虚拟屏，不会落到主屏上。虚拟屏上不弹软键盘（为了不抢你的键盘），所以：',
       '',
@@ -234,17 +235,22 @@ export function inputSpec() {
       direction: { type: 'string', description: 'pinch 用："in"（两指靠拢=缩小，一屏看到更多内容，默认）或 "out"（分开=放大）。' },
       scale: { type: 'number', description: 'pinch 用：缩放倍数，默认 1.6，范围 1.1-4。' },
       force: { type: 'boolean', description: '默认 false。这块屏正被另一个 AI 会话操作时会被拒绝（避免两边交替注入把画面搞乱）。确认要立刻接手就传 true —— 会立刻抢过操作权。' },
+      human: {
+        type: 'string',
+        description: '拟人模式："auto"（默认）= L0/L1 走快路径、L2+ 自动拟人；"on" = 强制拟人（含 L0/L1）；'
+          + '"off" = 关闭拟人节奏（L2+ 走快路径，但 L3/L4 的 forbid/readOnly 拦截仍然生效，不能绕过）。',
+      },
       jitter: {
         type: 'string',   // 宿主只接受单个类型；数字字符串在内部 Number() 转换
-        description: '点击位置抖动幅度（防风控用）。tap/swipe 默认 "medium"（±3%），hold 默认 2 逻辑像素。'
-          + '可选 "none"/"small"(±1.5%)/"medium"(±3%)/"large"(±5%)，或直接给数字（0.02 = ±2%，上限 0.05）。'
+        description: '显式点击位置抖动（防风控用）。不传时 auto 快路径不额外抖动，L2+ 拟人由风控计划控制散布与微抖；'
+          + '显式传 "none"/"small"(±1.5%)/"medium"(±3%)/"large"(±5%)，或数字（0.02 = ±2%，上限 0.05）。'
           + '所有档位的最大偏移都小于典型按钮的 1/4，不影响点准；要绝对精确就传 0 或 "none"。',
       },
       driftX: { type: 'integer', description: 'hold：按住期间缓慢横向漂移（逻辑像素），默认 0。摇杆往右推就设正数（比如 40）。' },
       driftY: { type: 'integer', description: 'hold：按住期间缓慢纵向漂移，默认 0。摇杆往前推设负数（屏幕坐标 y 向下）。' },
-      verify: { type: 'boolean', description: '默认 true：动作前后各取一次画面哈希，没变就返回"可能没生效"。传 false 跳过校验，实测省约 2 秒（两次 screencap 各约 1 秒），适合连续点同一界面。' },
+      verify: { type: 'boolean', description: '默认 true：动作前后取画面校验，没变化会明确提示“可能没生效”。除非你确定不需要这次校验（如批量连续操作），否则不要传 false；普通操作关掉后点空了也不会提醒。' },
       settleMs: { type: 'integer', description: '动作后等画面稳定的毫秒数，默认 500。' },
-      shotAfter: { type: 'boolean', description: '动作后自动返回画面（9 格连拍；默认 true）。批量连续操作时传 false 可关。' },
+      shotAfter: { type: 'boolean', description: '默认 true：动作后自动返回 9 格拼图，是判断点对没点对的关键证据。除非你确定不需要看画面（如批量连续操作并准备稍后统一查看），不要传 false；普通操作关掉后这一步没有画面可核对。' },
       width: { type: 'integer', description: 'shotAfter 时的截图宽度，默认 540。' },
         then: {
           type: 'object', additionalProperties: true,
@@ -269,6 +275,7 @@ export function inputSpec() {
           },
         },
       text: { type: 'string', description: 'kind:"text" 要注入的 ASCII 文字；或 kind:"paste" 要粘贴的文字（**支持中文**，插件会先写剪贴板再粘）。paste 不带 text 时粘现有剪贴板内容。注意剪贴板是系统全局的，写它会覆盖用户自己的剪贴板。' },
+      clearBefore: { type: 'boolean', description: '可选，仅用于 kind:"text"/"paste"。默认 false。传 true 时先在虚拟屏内发 Ctrl+A + DEL（keycombination 113 29 + keyevent 67）全选清空当前标准输入框再输入/粘贴，避免逐字删框耗时。注：对不支持全选的自定义控件（如计算器）可能无效。' },
       x: { type: 'integer', description: '**屏幕像素**横坐标（和 nx 二选一）。'
         + '就是 vdisplay_ui 输出的那个 (111,1068) 里的 111，不用换算。'
         + '但更推荐 nx/ny，或者干脆用 vdisplay_tap_id 按名字点。' },
@@ -346,7 +353,7 @@ export function shotSpec() {
         description: '已废弃，传了也不裁。原因：浏览器壳在顶部还是底部拿不到可靠信号（实测顶部还会有翻译条），'
           + '自动裁会把真实内容切掉。想看细节请用 region。',
       },
-      dir: { type: 'string', description: '输出目录，默认 /tmp。' },
+      dir: { type: 'string', description: '输出目录，默认 ~/.dsh/plugin-screen/shots/frames（VD_SHOTS_DIR 可覆盖根目录）。' },
     },
     output: out('图片路径、格数、每格大小、是否和上次一样。'),
   };
@@ -361,7 +368,7 @@ export function mainShotSpec() {
       '用途：确认用户现在在看什么，或核对"我刚才的操作有没有影响主屏"。',
     ].join('\n'),
     parameters: {
-      dir: { type: 'string', description: '本地保存目录，默认 /tmp。' },
+      dir: { type: 'string', description: '本地保存目录，默认 ~/.dsh/plugin-screen/shots/frames（VD_SHOTS_DIR 可覆盖根目录）。' },
       width: { type: 'integer', description: '输出宽度，默认 540（实测文字仍清晰，token 省约 44%）。范围 240–1080。' },
       format: { type: 'string', description: '"jpeg"（默认，省 token）或 "png"（需要无损时）。' },
     },
@@ -383,7 +390,7 @@ export function stopSpec() {
     name: 'vdisplay_stop',
     description: ['销毁虚拟屏，释放资源。收工时应调用——虽然是自动生命周期的，但显式停更干净。'].join('\n'),
     parameters: {
-      forceStopApps: { type: 'boolean', description: '默认 false。传 true 会 force-stop 投上去过的 App，清掉后台占用；DSH 和 Shizuku 会被自动跳过（杀了会影响用户）。' },
+      forceStopApps: { type: 'boolean', description: '默认 false。传 true 会 force-stop 投到这块屏上的 App，清掉后台占用；如果它也在主屏前台则跳过以免打断用户，DSH 和 Shizuku 始终跳过。' },
     },
     output: out('销毁结果。'),
   };
@@ -553,7 +560,7 @@ export function closeScreenSpec() {
     ].join('\n'),
     parameters: {
       screenId: { type: 'string', required: true, description: '要销毁的 screenId。' },
-      forceStopApps: { type: 'boolean', description: '默认 false。true 时同时 force-stop 屏上的 App。' },
+      forceStopApps: { type: 'boolean', description: '默认 false。true 时同时 force-stop 这块屏上的 App（也在主屏前台时跳过；DSH/Shizuku 始终跳过）。' },
     },
     output: out('销毁结果。'),
   };
@@ -675,7 +682,7 @@ export function liveShotSpec() {
     ].join('\n'),
     parameters: {
       width: { type: 'integer', description: '缩放宽度，0=原生 720。默认 0。' },
-      dir: { type: 'string', description: '输出目录，默认 /tmp。' },
+      dir: { type: 'string', description: '输出目录，默认 ~/.dsh/plugin-screen/shots/frames（VD_SHOTS_DIR 可覆盖根目录）。' },
     },
     output: out('图片路径、宽高、来源（persistent-decoder / on-demand）、帧龄、实测 fps。'),
   };
@@ -740,7 +747,7 @@ export function probeSecureSpec() {
       '投屏之后建议先跑一次，能提前知道这条线能不能做。',
     ].join('\n'),
     parameters: {
-      dir: { type: 'string', description: '截图输出目录，默认 /tmp。' },
+      dir: { type: 'string', description: '截图输出目录，默认 ~/.dsh/plugin-screen/shots/frames（VD_SHOTS_DIR 可覆盖根目录）。' },
     },
     output: out('verdict、置信度、判定理由、上下半亮度、dumpsys 里的 FLAG_SECURE 窗口数。'),
   };
@@ -1054,23 +1061,28 @@ export function burstSpec() {
       '一张图里能看到页面怎么变的，比来回截好几次图快。',
       '',
       '图上自带标注，不用猜：',
-      '· 每格左上角 = 相对操作时刻的毫秒数（负数是之前）',
-      '· 每格右上角 = 阶段（点击前/点击中/点击后）+ 序号',
+      '· 每格下方独立条左侧 = 相对操作时刻的有符号毫秒数（负数是之前，正数是之后）',
+      '· 每格下方独立条右侧 = 阶段（BEFORE=点击前 / NOW=点击中 / AFTER=点击后）',
       '· 边框颜色 = 阶段（蓝=前 黄=中 绿=后）',
       '· 红色十字 = 点了哪里；虚线 = 滑动轨迹',
+      '· 标签条在画面外，不遮挡 App 内容，字号随格子宽度自适应',
       '',
       '**前置条件**：会自动启动视频解码器。第一次调用稍慢（1-2 秒）。',
       '如果解码器起不来，改用 `vdisplay_shot`。',
       '',
-      '**成本**：默认 cellWidth=198、3×3：画布 594×1386，约 495 token（按 42px 网格估算），耗时 200-400ms。',
-      '小字读不清用 vdisplay_shot + region 放大，或传 cellWidth:210（约 525 token）。',
+      '**成本**：默认竖屏 cellWidth=198、横屏=320，3×3 约 500 token；耗时 200-400ms。',
+      '小字读不清用 vdisplay_shot + region 放大，或传 cellWidth:210。',
     ].join('\n'),
     parameters: {
       cols: { type: 'number', description: '列数，默认 3' },
       rows: { type: 'number', description: '行数，默认 3' },
       cellWidth: {
         type: 'number',
-        description: '每格宽度。默认 198（3×3 画布约 594×1386 ≈ 495 token）。210 → 约 525 token；更小更省但更糊。',
+        description: '每格宽度。默认竖屏 198、横屏 320（3×3 约 500 token）；210 更清楚，更小更省但更糊。标签字号会随格宽自适应。',
+      },
+      pinned: {
+        type: 'boolean',
+        description: '默认 false；设为 true 时此拼图在自动清理时跳过不删（用于保留重要证据）。',
       },
       action: {
         type: 'object', additionalProperties: true,

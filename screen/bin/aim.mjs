@@ -30,13 +30,16 @@
  * node bin/aim.mjs --pkg com.android.settings/.Settings --text WLAN
  * ```
  *
- * 产物：`/tmp/aim-<时间>.png` —— 直接用 read_image 看。
+ * 产物：默认在 ~/.dsh/plugin-screen/shots/frames/（可用 --out 指定目录）—— 用 read_image 看。
  */
 
 import * as vd from '../src/vd.js';
 import * as T from '../src/tools.js';
 import { spawnSync, execSync } from 'node:child_process';
-import { writeFileSync } from 'node:fs';
+import { writeFileSync, mkdirSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import * as shots from '../src/shots.js';
 
 const argv = process.argv.slice(2);
 const arg = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : d; };
@@ -48,14 +51,18 @@ let ny = Number(arg('ny', ''));
 const dry = flag('dry');
 const pkg = arg('pkg', '');
 const waitMs = Number(arg('wait', '5000'));
-const outDir = arg('out', '/tmp');
+const outArg = arg('out', '');
+const beforePath = outArg ? `${outArg}/aim-before.png` : shots.makeFramePath({ kind: 'probe', ext: 'png', pkg: 'aim-before' });
+const afterPath = outArg ? `${outArg}/aim-after.png` : shots.makeFramePath({ kind: 'probe', ext: 'png', pkg: 'aim-after' });
+const annotatedPath = outArg ? `${outArg}/aim-annotated.png` : shots.makeFramePath({ kind: 'probe', ext: 'png', pkg: 'aim-annotated' });
+if (outArg) mkdirSync(outArg, { recursive: true });
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const p = (s) => console.log('  ' + s);
 
 // 从虚拟屏截一张原始 PNG（用 SFID，这是唯一能拿到虚拟屏画面的方式）
 function capRaw(sfid) {
-  const r = spawnSync('adb', ['-s', process.env.ADB_TARGET || '127.0.0.1:5555',
+  const r = spawnSync('adb', ['-s', process.env.DSH_ADB_TARGET || process.env.ADB_TARGET || '127.0.0.1:5555',
     'exec-out', `screencap -p -d ${sfid}`], { maxBuffer: 64 << 20 });
   return r.stdout;
 }
@@ -112,7 +119,7 @@ const main = async () => {
 
   // ② 点击前截图
   const before = capRaw(sfId);
-  writeFileSync(`${outDir}/aim-before.png`, before);
+  writeFileSync(beforePath, before);
 
   if (dry) {
     p('干跑模式：不点击');
@@ -129,7 +136,7 @@ const main = async () => {
 
   // ④ 点击后截图
   const after = capRaw(sfId);
-  writeFileSync(`${outDir}/aim-after.png`, after);
+  writeFileSync(afterPath, after);
 
   // ⑤ 画标注
   const py3 = `
@@ -140,7 +147,7 @@ import numpy as np
 W,H = ${W},${H}
 px,py = ${px},${py}
 box = ${box ? JSON.stringify(box) : 'None'}
-out = "${outDir}/aim-annotated.png"
+out = ${JSON.stringify(annotatedPath)}
 
 def draw_marks(img, label):
     im = img.convert("RGB")
@@ -161,8 +168,8 @@ def draw_marks(img, label):
         d.text((8, 8), f"{label} click=({px},{py})", fill=(255,255,0))
     return im
 
-a = Image.open("${outDir}/aim-before.png")
-b = Image.open("${outDir}/aim-after.png")
+a = Image.open(${JSON.stringify(beforePath)})
+b = Image.open(${JSON.stringify(afterPath)})
 ia = draw_marks(a, "BEFORE")
 ib = draw_marks(b, "AFTER")
 
@@ -205,12 +212,15 @@ else:
 
 print(f"  标注图: {out}")
 `;
+  const pyPath = join(tmpdir(), `aim-draw-${process.pid}-${Date.now()}.py`);
   try {
-    writeFileSync(`${outDir}/aim-draw.py`, py3);
-    const r = execSync(`python3 ${outDir}/aim-draw.py`, { encoding: 'utf-8' });
+    writeFileSync(pyPath, py3);
+    const r = execSync(`python3 ${pyPath}`, { encoding: 'utf-8' });
     process.stdout.write(r);
   } catch (e) {
     p('画图失败：' + (e.message || '').slice(0, 300));
+  } finally {
+    try { unlinkSync(pyPath); } catch { /* ignore */ }
   }
 
   if (!dry) await vd.stop();

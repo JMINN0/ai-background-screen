@@ -180,6 +180,8 @@ async function pingDaemon() {
 /** 解析一次 adb 目标（缓存 60 秒）。 */
 async function adbTarget() {
   if (adbTargetCache && Date.now() - adbTargetAt < 60 * 1000) return adbTargetCache;
+  const _envT = String(process.env.DSH_ADB_TARGET || '').trim() || String(process.env.ADB_TARGET || '').trim();
+  if (_envT) { adbTargetCache = _envT; adbTargetAt = Date.now(); return _envT; }
   try {
     const { stdout } = await exec('adb', ['devices'], { timeout: 10000 });
     const lines = String(stdout).split('\n').slice(1)

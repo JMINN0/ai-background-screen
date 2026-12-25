@@ -23,6 +23,7 @@ import { mkdir, rm, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { adb, shell, focusedApp } from './vd.js';
 import { adbTarget } from './target.js';
+import * as shots from './shots.js';
 
 const ADB = process.env.ADB_BIN || 'adb';
 
@@ -163,11 +164,11 @@ export async function contentHeight(fullW = 0) {
  * @param {number} [o.frames=9]  抓几帧（会被规整成能拼成矩形格的数量）
  * @param {number} [o.intervalMs=300] 两帧之间的间隔
  * @param {number} [o.cellWidth=138]  每格宽度（138 → 3x3 画布 414x915 = 220 token）
- * @param {string} [o.dir='/tmp']     输出目录
+ * @param {string} [o.dir]            输出目录（默认 shots/frames）
  * @returns {{ok:boolean, path?:string, cells?:number, cols?:number, rows?:number,
  *            cellW?:number, cellH?:number, captured?:number, elapsedMs?:number, hint?:string}}
  */
-export async function capture({ sfId, frames = 9, intervalMs = 300, cellWidth = 138, dir = '/tmp', crop = 'none' } = {}) {
+export async function capture({ sfId, frames = 9, intervalMs = 300, cellWidth = 138, dir, crop = 'none' } = {}) {
   if (!sfId) return { ok: false, hint: '缺 SurfaceFlinger id，先 vdisplay_start 建屏。' };
 
   // 规整成矩形：优先 1/2/4/6/9/12/16
@@ -178,7 +179,8 @@ export async function capture({ sfId, frames = 9, intervalMs = 300, cellWidth = 
   const actual = cols * rows;
 
   const stamp = Date.now();
-  const work = join(dir, `vd-timeline-${stamp}`);
+  const outDir = dir ? String(dir) : shots.framesDir();
+  const work = join(outDir, `tmp-timeline-${stamp}-${process.pid}`);
   try { await mkdir(work, { recursive: true }); } catch {
     return { ok: false, hint: `建不了目录 ${work}` };
   }
@@ -265,7 +267,7 @@ export async function capture({ sfId, frames = 9, intervalMs = 300, cellWidth = 
     cellH = Math.max(60, Math.round(cellWidth * effH / fullW));
   }
 
-  const out = join(dir, `vd-timeline-${stamp}.png`);
+  const out = shots.makeFramePath({ dir: outDir, now: stamp, kind: 'timeline', ext: 'png', displayId: 0, pkg: '' });
 
   // ffmpeg 拼图：用 filenames 序列 + tile
   // 采样器产出的是 s001..sNNN，而且可能含重复帧（静止画面用重复帧填满网格），
@@ -295,11 +297,6 @@ export async function capture({ sfId, frames = 9, intervalMs = 300, cellWidth = 
   ], 60000);
 
   await rm(work, { recursive: true, force: true });
-  // **只清手机侧的临时图，别把输出也删了**：如果调用方把 dir 指到 /sdcard，
-  // 输出文件就叫 vd-timeline-*.png，通配符会把刚生成的图一起删掉，调用方拿到不存在的路径。
-  if (!String(dir).startsWith('/sdcard')) {
-    await shell('rm -f /sdcard/vd-timeline-*.png').catch(() => {});
-  }
 
   if (!r.ok) return { ok: false, hint: `拼图失败：${r.err || r.code}` };
 

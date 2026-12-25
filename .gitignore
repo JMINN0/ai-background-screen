@@ -32,3 +32,10 @@ overlay/ai-overlay.apk
 # 例外：运行时真正需要的（这些必须提交）
 !screen/assets/scrcpy-server.jar
 !screen/assets/injector/
+
+# 签名密钥绝不入库
+*.jks
+*.jks.*
+*.keystore
+*.keystore.*
+*.OLD-LEAKED*

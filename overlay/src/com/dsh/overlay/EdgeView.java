@@ -56,6 +56,10 @@ class EdgeView extends View {
     /** 缓存路径长度：尺寸不变时不重算（原来每帧都算）。 */
     private float cachedPer = 0;
     private int cachedW = -1, cachedH = -1;
+    /** 所有状态共用同一套圆角/内缩，回退时不会出现「胶囊 → 尖角矩形」跳变。 */
+    static final float CORNER_RADIUS_DP = 14f;
+    static final float EDGE_INSET_DP = 2f;
+    private long lastFrameAt = 0;
 
     EdgeView(Context c) {
         super(c);
@@ -100,13 +104,19 @@ class EdgeView extends View {
          *
          * 只有真的换了状态才重置相位；同状态只更新剩余时长和颜色。
          */
+        long nowMode = SystemClock.uptimeMillis();
         if (!sameMode) {
             mode = m;
-            startedAt = SystemClock.uptimeMillis();
-            endsAt = durationMs > 0 ? startedAt + durationMs : 0;
+            startedAt = nowMode;
+            lastFrameAt = 0;
+            endsAt = durationMs > 0 ? nowMode + durationMs : 0;
         } else if (durationMs > 0) {
-            // 同状态：按这次给的时长续期，但保持原有相位
-            endsAt = startedAt + durationMs;
+            // 同状态：保持相位，但从「现在」续期；不能从 startedAt 重算，
+            // 否则每 500ms 刷新一次会把长 TTL 越续越短。
+            endsAt = nowMode + durationMs;
+        } else {
+            // 同状态显式传 0 = 不自动过期（working/critical 手动态）。
+            endsAt = 0;
         }
         color = col;
         intensity = Math.max(0f, Math.min(1f, inten));
@@ -152,10 +162,10 @@ class EdgeView extends View {
 
         int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
-        float inset = dp(4f);
-        float r = dp(10f);
+        /* 和 ImageView 的 14dp 圆角对齐；所有状态共用 rect/inset，切换零跳变。 */
+        float inset = dp(EDGE_INSET_DP);
+        float r = dp(CORNER_RADIUS_DP);
         rect.set(inset, inset, w - inset, h - inset);
-        /* **待机常亮描边** —— 放在 rect/r 算好之后（用户 2026-11-25 要求）。 */
         if (mode == MODE_STANDBY) { drawStandby(cv, r); return; }
 
         /* **路径只在尺寸变化时重建。**
@@ -174,6 +184,14 @@ class EdgeView extends View {
         float t = (now - startedAt) / 1000f;
         int alpha = Math.round(255 * intensity * fade);
 
+        /* 跟 VSync 走（postInvalidateOnAnimation）；144Hz 上按最小 12ms 抽帧，
+         * 约 48-60fps，比固定 33ms 顺滑，又不把所有帧都画满。 */
+        if (lastFrameAt != 0 && now - lastFrameAt < 12) {
+            postInvalidateOnAnimation();
+            return;
+        }
+        lastFrameAt = now;
+
         switch (mode) {
             case MODE_WORKING:  drawWorking(cv, t, alpha, r, per);  break;
             case MODE_DONE:     drawDone(cv, t, alpha, r);          break;
@@ -182,34 +200,27 @@ class EdgeView extends View {
             case MODE_CRITICAL: drawCritical(cv, t, alpha, r);      break;
             default: return;
         }
-        /* **限帧到约 30fps。**
-         * 边框光效的位移量很小，30fps 已经够顺；60fps 在视频上白烧一倍。
-         * 用 postInvalidateDelayed 估算下一帧时间，而不是立刻 invalidate。
-         */
-        /* **固定 33ms 延时 = 约 30fps。**
-         *
-         * wait 恒被钳到 1 → postInvalidateDelayed(1) 等于每个 vsync 都画，
-         * 限帧完全没生效，跟改之前一样 60fps。
-         *
-         * 改成固定 33ms：不依赖任何状态，行为确定。
-         */
-        postInvalidateDelayed(33);
+        /* 用 postInvalidateOnAnimation 跟 VSync；下一帧仍受上面的 12ms 抽帧限制。 */
+        postInvalidateOnAnimation();
     }
 
     /** working：一段光沿边框匀速跑圈 + 很淡的底边（让人知道 AI 在干活）。 */
     private void drawWorking(Canvas cv, float t, int alpha, float r, float per) {
         stroke.setColor(color);
-        stroke.setAlpha(Math.round(alpha * 0.16f));
+        stroke.setAlpha(Math.round(alpha * 0.36f));   // 深色画面下底轨也要看得见
         cv.drawRoundRect(rect, r, r, stroke);
+        halo.setColor(color);
+        halo.setAlpha(Math.round(alpha * 0.14f));
+        cv.drawRoundRect(rect, r, r, halo);
 
         final int SEG = 16;
-        final float LEN = 0.20f;               // 尾迹 + 头，占整圈 20%
+        final float LEN = 0.26f;               // 尾迹 + 头，占整圈 26%
         float head = (t * 0.85f) % 1f;         // 一圈约 1.2 秒
         for (int i = 0; i < SEG; i++) {
             float f = i / (float) SEG;
             float a = head - f * LEN;
             if (a < 0) a += 1f;
-            int al = Math.round(alpha * (1f - f) * 0.9f);
+            int al = Math.round(alpha * (1f - f) * 1.0f);
             if (al <= 4) continue;
             float start = a * per;
             float len = Math.max(per * 0.012f, per * LEN / SEG * 1.4f);
@@ -245,7 +256,7 @@ class EdgeView extends View {
         stroke.setAlpha(Math.round(alpha * 0.20f));
         cv.drawRoundRect(rect, r, r, stroke);
 
-        float per = measure.getLength();
+        float per = cachedPer > 0 ? cachedPer : measure.getLength();
         // 半周长：从底边中点沿一侧走到顶边中点
         float half = per * 0.5f;
         float startD = per * 0.5f;                    // 底边中点（周长 50% 处）
@@ -318,34 +329,13 @@ class EdgeView extends View {
      *   · 淡青色，alpha 约 0.42，一眼能看出「AI 在线待命」但不抢眼；
      *   · 只有描边，不加光晕 —— 光晕在最小化的小窗上会糊成一片（见 drawCritical 注释）。
      */
-    private void drawStandby(Canvas cv, float unusedR) {
-        /* **按实际窗口尺寸自适应**，不沿用大窗口的 inset/圆角。
-         *
-         * 2026-11-26 审查抓到：最小化窗口只有 117×208，
-         * 而 rect 用的是 dp(4) 内缩 + dp(10) 圆角（这台机器 density 3.25 → 13px / 32.5px），
-         * 117 - 2×13 = 91px 的可用宽度上，32.5px 圆角几乎相接，
-         * 画出来是个「胶囊」而不是方块，还压住了预览画面。
-         *
-         * 现在按短边比例算：内缩和圆角都不超过短边的 12%，且封顶 dp(4)/dp(10)。
-         */
-        int w = getWidth(), h = getHeight();
-        if (w <= 0 || h <= 0) return;
-        float shortSide = Math.min(w, h);
-        /* **描边要看得见，但不能吃掉画面。**
-         * 2026-11-26 实测：117×208 的最小化窗口上，按 5%/2.2% 算出来
-         * inset 只有 5.8px、线宽 2.5px —— 实际几乎看不见（用户反馈「待机没有光条」）。
-         * 改成：**线宽不跟着缩，至少 dp(1.8)（约 5.8px）**，且内缩压到 3%，
-         * 保证小窗口上也是一圈清楚的边。
-         */
-        float inset = Math.max(1.5f, Math.min(dp(4f), shortSide * 0.03f));
-        float rad = Math.min(dp(10f), shortSide * 0.10f);
-        rect.set(inset, inset, w - inset, h - inset);
-        float sw = Math.max(dp(1.8f), Math.min(dp(3f), shortSide * 0.028f));
-
+    private void drawStandby(Canvas cv, float r) {
+        /* 待机也走 onDraw 算好的统一 rect/14dp 圆角，不再另起一套圆角/内缩。 */
+        if (rect.isEmpty()) return;
         stroke.setColor(0xFF4DD0E1);          // 青色 = 待命
-        stroke.setStrokeWidth(sw);
-        stroke.setAlpha(190);                 // 0.75 —— 原来 108(0.42) 在小窗上太淡
-        cv.drawRoundRect(rect, rad, rad, stroke);
+        stroke.setStrokeWidth(dp(2.5f));
+        stroke.setAlpha(215);                 // 深色底下也看得见
+        cv.drawRoundRect(rect, r, r, stroke);
     }
 
     private void drawWarning(Canvas cv, float t, int alpha, float r) {
@@ -403,15 +393,13 @@ class EdgeView extends View {
          *
          * 按窗口短边取比例，并给下限，保证小窗也能看出是「红边」而不是「红块」。
          */
-        float shortSide = Math.min(getWidth(), getHeight());
-        float strokeW = Math.min(dp(5.5f), Math.max(dp(1.8f), shortSide * 0.035f));
-        float haloW = Math.min(dp(13f), Math.max(dp(3f), shortSide * 0.06f));
+        /* 所有状态共用同一几何，仅提高亮度/光晕，不改变圆角/描边宽度造成跳变。 */
         float s = (float) (0.5 + 0.5 * Math.sin(t * 2 * Math.PI / 0.7f));
-        stroke.setStrokeWidth(strokeW);
+        stroke.setStrokeWidth(dp(2.5f));
         stroke.setColor(color);
         stroke.setAlpha(Math.round(alpha * (0.55f + 0.45f * s)));
         cv.drawRoundRect(rect, r, r, stroke);
-        halo.setStrokeWidth(haloW);
+        halo.setStrokeWidth(dp(8f));
         halo.setColor(color);
         halo.setAlpha(Math.round(alpha * 0.62f * s));
         cv.drawRoundRect(rect, r, r, halo);

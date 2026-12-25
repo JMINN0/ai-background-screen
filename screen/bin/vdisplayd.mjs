@@ -479,7 +479,7 @@ const ACTIONS = {
       };
     }
 
-    return vd.shot(args?.dir || '/tmp', {
+    return vd.shot(args?.dir, {
       width: Math.min(Math.max(Number(args?.width) || 540, 240), 1080),
       format: args?.format === 'png' ? 'png' : 'jpeg',
       cropPx: 0,
@@ -487,7 +487,7 @@ const ACTIONS = {
     });
   },
   async mainShot(args) {
-    return vd.mainShot(args?.dir || '/tmp');
+    return vd.mainShot(args?.dir);
   },
   /**
    * 读屏文字。这里加一份是为了 CLI 和 HTTP 也能用 OCR，
@@ -496,7 +496,7 @@ const ACTIONS = {
   async text(args) {
     const st = await vd.status();
     if (!st.running) return { ok: false, hint: '虚拟屏没在运行，先 start。' };
-    const shot = await vd.shot(args?.dir || '/tmp', {
+    const shot = await vd.shot(args?.dir, {
       width: Math.min(1080, Math.max(360, st.width || 720)),
       format: 'png',
     });
@@ -1285,7 +1285,7 @@ function startIdleWatch() {
          *
          * 同时仍然显示「推流中断」，让用户知道当前状态。
          */
-        try { vd.markOpMode("?|推流中断·重试中|" + (st.displayId || "-")); } catch { /* ignore */ }
+        try { vd.markOpMode("?|推流中断·重试中|" + (st.displayId || "-") + "|未知|重连"); } catch { /* ignore */ }
       
         /* 降频：每 3 个 tick（约 30 秒）才真试一次 */
         if (tickNo % 3 !== 0) return;
@@ -1401,38 +1401,13 @@ function startIdleWatch() {
 }
 
 /**
- * 启动时对账：清理上一次运行留下的残留。
+ * 启动时对账：只报告残留，不谎称已清理。
  *
- * 为什么需要：守护进程被 SIGKILL 或被系统 OOM 杀掉时，`process.on('exit')`
- * **不会执行**，于是 `debug.sf.enable_hwc_vds` 会留在 1 —— 那是全局 SurfaceFlinger
- * 属性，整台设备的合成策略都被改变，直到手机重启才恢复。实测确认过这个残留。
- *
- * 判据：属性是 1，但设备上**已经没有任何 scrcpy 虚拟屏** → 说明是上次没清掉的，
- * 不是正在使用中的。这个判据不会误杀"用户自己开着 HWC"的情况，因为那种情况下
- * 属性是 1 且通常也没有我们的虚拟屏……所以只有在我们自己写过状态文件时才做。
+ * 历史：守护进程被 SIGKILL 或被系统 OOM 杀掉时，`process.on('exit')`
+ * **不会执行**，`debug.sf.enable_hwc_vds` 可能留在 1 —— 那时代码会 `setprop` 并
+ * 尝试清掉。2026-11-24 起本代码已不再写这个属性（见 vd.js start() 说明），
+ * 因此这里即使发现残留也无法自动恢复；只如实打警告，最终需设备重启恢复。
  */
-/* **孤儿屏清理（2026-11-26 新手实测发现）。**
- * daemon 重启后，旧 daemon 建的虚拟屏还在（持有者是死掉的 app_process），
- * 新 daemon 不认识它 → vdisplay_status 说「没有在运行」，
- * 但 adb dumpsys 里那块屏还活着，而且会一直占内存。
- * 清理办法：把「不是当前活动屏」的 scrcpy 屏对应的 app_process 杀掉。
- */
-async function cleanupOrphanDisplays() {
-  try {
-    const st = await vd.status();
-    const active = String(st.displayId || '');
-    // 列出所有 scrcpy 虚拟屏
-    const raw = await vd.shell('dumpsys SurfaceFlinger --display-id 2>/dev/null | grep \"Virtual display\"');
-    const orphanCount = String(raw || '').split('\n').filter((l) => l.includes('scrcpy')).length
-      - (st.running ? 1 : 0);
-    if (orphanCount <= 0) return 0;
-    // 有孤儿：杀所有 app_process（当前屏的会被 daemon 自己重起）
-    console.error('[vdisplayd] 发现 ' + orphanCount + ' 块孤儿屏，清理');
-    await vd.shell('for p in $(ps -A -o PID,NAME 2>/dev/null | awk \'$2=="app_process"{print $1}\'); do kill -9 $p 2>/dev/null; done');
-    return orphanCount;
-  } catch { return 0; }
-}
-
 async function reconcileLeftovers() {
   try {
     const hwc = String(await vd.shell('getprop debug.sf.enable_hwc_vds')).trim();
@@ -1443,8 +1418,7 @@ async function reconcileLeftovers() {
     )).trim();
     if (Number(n) > 0) return;   // 还有虚拟屏在用，别动
 
-    // 不再 setprop：HWC 属性我们从没设过（2026-11-24 删除，见 vd.js start() 说明）
-    console.error('[vdisplayd] 对账：清掉了上次异常退出残留的 debug.sf.enable_hwc_vds=1');
+    console.error('[vdisplayd] 警告：debug.sf.enable_hwc_vds=1 且没有活动虚拟屏；本版本不再 setprop，无法自动清理（需重启设备恢复）');
   } catch { /* 对账失败不能拖垮启动 */ }
 }
 

@@ -98,7 +98,8 @@ const main = async () => {
   const tap = await C('input', { kind: 'tap', nx: 0.385, ny: 0.786, intent: 'read' });
   const tapTxt = String(tap?.text || '');
   ok('④ 点击注入', /已注入/.test(tapTxt), tapTxt.slice(0, 70));
-  ok('④ 点击后自动拼图', /9 格连拍/.test(tapTxt), (tapTxt.match(/\/tmp\/vd-burst-[\d.]+\.jpg/) || ['无'])[0]);
+  const burstPath = (tapTxt.match(/帧序列：([^\n]+)/) || [])[1] || '无';
+  ok('④ 点击后自动拼图', /9 格连拍/.test(tapTxt), burstPath);
 
   // ⑤ 滑动
   const sw = await C('input', { kind: 'swipe', nx1: 0.5, ny1: 0.8, nx2: 0.5, ny2: 0.4, ms: 300, intent: 'read' });

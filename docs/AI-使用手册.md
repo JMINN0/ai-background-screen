@@ -608,7 +608,7 @@ adb -s 127.0.0.1:5555 shell "pkill -9 -f 'com.genymobile.scrcpy.Server' 2>/dev/n
 adb -s 127.0.0.1:5555 shell "dumpsys SurfaceFlinger --display-id 2>/dev/null | grep -c 'Virtual display'"   # 期望 0
 adb -s 127.0.0.1:5555 shell "ps -A -o NAME 2>/dev/null | grep -c app_process"                                # 期望 0
 adb -s 127.0.0.1:5555 shell "pidof <你投过的包名>"                                                           # 期望空，不是空就 am force-stop
-rm -f /tmp/vd-*.jpg /tmp/vd-*.png                                                                            # 截图缓存
+# 截图缓存自动清理：~/.dsh/plugin-screen/shots/（frames 24h/200张/80MB；bursts 7天/300组/200MB）
 ```
 
 

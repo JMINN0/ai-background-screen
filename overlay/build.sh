@@ -8,7 +8,10 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 cd "$SCRIPT_DIR"
 SDK="$ROOT_DIR/tools/sdk"
 BT=/usr/lib/android-sdk/build-tools/debian
-ADB="adb -s ${DSH_ADB_TARGET:-127.0.0.1:5555}"
+ADB="adb -s ${DSH_ADB_TARGET:-${ADB_TARGET:-127.0.0.1:5555}}"
+# 默认只编译并更新内置 APK，不触碰真机；显式 --install 才执行安装。
+DO_INSTALL=0
+[ "${1:-}" = "--install" ] && DO_INSTALL=1
 
 [ -f "$SDK/android-30.jar" ] || { echo "缺 android-30.jar"; exit 1; }
 [ -f "$SDK/r8.jar" ] || { echo "缺 r8.jar"; exit 1; }
@@ -20,9 +23,13 @@ ADB="adb -s ${DSH_ADB_TARGET:-127.0.0.1:5555}"
 # 「官方更新」APK 覆盖 com.dsh.overlay。已经换了新密钥，
 # 但旧密钥仍在 git 历史里，只能靠改包名或重建仓库彻底消除。
 #
-# 现在：密钥存在 build/（已被 .gitignore 排除），密码从环境变量读，
-# 没设就用下面这个开发用的默认值。发布前请务必换成自己的。
-KS_PASS="${DSH_KS_PASS:-dsh123456}"
+# 现在：密钥存在 build/（已被 .gitignore 排除），密码只从环境变量读取，
+# 未设置时直接报错退出；不要在脚本/仓库里写默认口令。
+KS_PASS="${DSH_OVERLAY_STORE_PASS:-${DSH_KS_PASS:-}}"
+if [ -z "$KS_PASS" ]; then
+  echo "错误：未设置 DSH_OVERLAY_STORE_PASS（overlay 签名密钥口令）。请通过环境变量传入，例如：DSH_OVERLAY_STORE_PASS=你的口令 bash overlay/build.sh" >&2
+  exit 1
+fi
 
 [ -f build/dsh-release.jks ] || {
   echo "生成签名密钥（首次构建）…"
@@ -50,11 +57,15 @@ echo "✅ APK $(stat -c%s app-s.apk) 字节"
 
 cp app-s.apk ../../screen/assets/overlay/ai-overlay.apk
 echo "✅ 已更新内置 APK"
-# **换了签名密钥之后必须先卸载**，否则 adb install -r 会报
-# INSTALL_FAILED_UPDATE_INCOMPATIBLE（新旧签名不一致）。
-# 这个 APK 没有用户数据，卸载不丢东西。
-if ! $ADB install -r app-s.apk 2>&1 | grep -q Success; then
-  echo "签名不一致（换过密钥？），先卸载再装…"
-  $ADB uninstall com.dsh.overlay >/dev/null 2>&1 || true
-  $ADB install app-s.apk 2>&1 | tail -1
+if [ "$DO_INSTALL" = "1" ]; then
+  # **换了签名密钥之后必须先卸载**，否则 adb install -r 会报
+  # INSTALL_FAILED_UPDATE_INCOMPATIBLE（新旧签名不一致）。
+  # 这个 APK 没有用户数据，卸载不丢东西。
+  if ! $ADB install -r app-s.apk 2>&1 | grep -q Success; then
+    echo "签名不一致（换过密钥？），先卸载再装…"
+    $ADB uninstall com.dsh.overlay >/dev/null 2>&1 || true
+    $ADB install app-s.apk 2>&1 | tail -1
+  fi
+else
+  echo "ℹ️ 仅编译，未连接/安装真机（需要时显式传 --install）"
 fi

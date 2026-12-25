@@ -57,6 +57,8 @@
  * 好处是闲时不耗 CPU；代价是每次要等解码（约 40-80ms，仍比 screencap 快一半）。
  */
 
+import * as shots from './shots.js';
+
 const HEADER_MIN = 81;   // 固定头长度（dummy 1 + 名字 64 + codec 4 + 4 + 宽 4 + 高 4）
 
 /** 一个视频流的解析状态。 */
@@ -306,36 +308,9 @@ export function stats(st) {
    * @param {number} [o.cellWidth=138] 每格宽度（138 → 总 220 token）
    * @returns {Promise<{ok:boolean, path?:string, hint?:string}>}
    */
-  /**
- * 只保留最近 N 张临时截图，按修改时间从旧到新删。
- *
- * 为什么需要：每次操作都会生成一张拼接图，`/tmp` 里实测已累积 84 张
- * （平均 63KB，合计 5.6MB）。它们不进相册，但会一直堆着。
- * 留 20 张而不是 1 张：一张循环覆盖会把用户正在看的那张也删掉。
- *
- * 失败一律忽略：清理属于尽力而为，不能因为它影响截图本身。
- */
-export async function pruneOldShots(keep = 20) {
-  try {
-    const { readdirSync, statSync, unlinkSync } = await import('node:fs');
-    const { tmpdir } = await import('node:os');
-    const { join } = await import('node:path');
-    const dir = tmpdir();
-    const files = readdirSync(dir)
-      .filter((f) => /^vd-(burst|live)-\d+\.(jpg|h264|h265)$/.test(f))
-      .map((f) => {
-        /* **按文件名里的时间戳排序，不用 mtime**（2026-12-05 实测）：
-         * 同一秒内写出的多个文件 mtime 精度不够，排序不稳定，
-         * 实测会留下 ...006~...029 而不是最新的 ...010~...029。
-         * 文件名就是生成时的 Date.now()，天然单调。 */
-        const ts = Number((f.match(/\d+/) || [0])[0]) || 0;
-        return { full: join(dir, f), ts };
-      })
-      .sort((a, b) => b.ts - a.ts);   // 新的在前
-    for (const f of files.slice(keep)) {
-      try { unlinkSync(f.full); } catch { /* ignore */ }
-    }
-  } catch { /* 尽力而为 */ }
+  /** 兼容旧导出：清理交给 shots.js 的统一保留策略（显式调用立即执行）。 */
+export async function pruneOldShots() {
+  try { return shots.pruneShots(); } catch { return null; }
 }
 
 export async function burstJpeg(st, o = {}) {
@@ -359,25 +334,31 @@ export async function burstJpeg(st, o = {}) {
     const cols = Math.max(1, Math.min(4, Number(o.cols) || 3));
     const rows = Math.max(1, Math.min(4, Number(o.rows) || 3));
     const n = cols * rows;
-    /* **默认 198**（2026-12-01 改）：用户实测 138 宽时标注看不清。
-     * 198 → 画布 594×1314 = 480 token，每格能读清文字和时间。
-     * 500 token 是用户明确给的预算上限。 */
-    const cellW = Math.max(60, Math.min(400, Number(o.cellWidth) || 198));
     /* 尺寸：H.265 裸流没有元数据，由调用方通过 o.width/o.height 传；
      * 老路径从 videoReader 状态里读。 */
     const sw = Number(isRawH265 ? o.width : st.width) || 720;
     const sh = Number(isRawH265 ? o.height : st.height) || 1592;
+    /* **默认宽度按方向选**：竖屏 198（文字/画面清楚，约 594px 宽）；
+     * 横屏格高只有竖屏一半，未显式传 cellWidth 时用 320，
+     * 画布 960×546、JPEG 远低于 MCP 1.5MB 上限。 */
+    const defaultCellW = sw > sh ? 320 : 198;
+    const cellW = Math.max(60, Math.min(400, Number(o.cellWidth) || defaultCellW));
     const cellH = Math.max(60, Math.round(cellW * sh / sw));
     /* **画面下方留一条信息区**（2026-12-06 用户要求）：
      * 时间、阶段这些标注原来压在 App 画面上，挡住了内容。
-     * 现在每格多出一条 stripH，标注写在里面，画面本身保持完整。 */
-    const stripH = Math.max(16, Math.round(cellH * 0.055));
+     * 现在每格多出一条 stripH，标注写在里面，画面本身保持完整。
+     * 字号和条高按格宽自适应：横屏 168 宽不能再沿用 24px 字号，
+     * 否则标签会被格子裁掉，负号也贴在阶段边框上看不见。 */
+    const fs = Math.max(11, Math.min(22, Math.round(cellW / 10)));
+    const thin = Math.max(1, Math.round(cellW / 70));
+    const labelBox = Math.max(1, Math.round(fs * 0.12));
+    const stripPadX = Math.max(6, Math.round(cellW * 0.04));
+    const stripH = Math.max(24, Math.round(fs * 1.15) + labelBox * 2 + 6);
     const frameH = cellH + stripH;
+    const labelY = cellH + Math.max(1, Math.round((stripH - fs) / 2) - 1);
 
     const { spawn, execFile } = await import('node:child_process');
     const { writeFileSync, unlinkSync } = await import('node:fs');
-    const { tmpdir } = await import('node:os');
-    const { join } = await import('node:path');
 
     const src = isRawH265 ? h265(st) : h264(st);
     if (!src) {
@@ -385,13 +366,16 @@ export async function burstJpeg(st, o = {}) {
     }
 
     const stamp = Date.now();
-    const tmpIn = join(tmpdir(), `vd-burst-${stamp}.${isRawH265 ? 'h265' : 'h264'}`);
-    const out = o.out || join(tmpdir(), `vd-burst-${stamp}.jpg`);
+    const out = o.out || shots.makeBurstPath({ now: stamp, displayId: o.displayId, pkg: o.pkg });
+    let tmpIn = '';
+    let vfPath = '';
     try {
-      writeFileSync(tmpIn, src);
-    } catch (e) {
-      return { ok: false, hint: `写临时流失败：${e?.message || e}` };
-    }
+      try {
+        tmpIn = shots.makeTempPath(isRawH265 ? 'h265' : 'h264');
+        writeFileSync(tmpIn, src);
+      } catch (e) {
+        return { ok: false, hint: `写临时流/临时目录失败：${e?.message || e}` };
+      }
 
     /* **用 ffmpeg 的 fps 滤镜均匀抽帧，不猜帧号**（2026-12-01 修）。
      *
@@ -514,35 +498,18 @@ export async function burstJpeg(st, o = {}) {
      */
     M = anchor;
     const FONT = '/system/fonts/NotoSansCJK-Regular.ttc';
-    /* **字号要够大**：138 宽的格子里，11px 太小吃力。
-     * 实测 cellW/7 在 138 宽下是 20px，能看清。 */
-    const fs = Math.max(14, Math.round(cellW / 7));
-    const thin = Math.max(1, Math.round(cellW / 70));
     const filters = [];
 
     /* ① 时间标注：相对点击时刻的毫秒数 */
     filters.push(
-      /* **时间标签：加粗 + 深色底 + 青绿色高对比**（2026-12-01 改）。
-       *
-       * 用户反馈「左上角时间那条负号太模糊」。
-       * 原因：默认字体在 20px 下负号（-）只有 1px 高，叠在深色背景上看不清。
-       *
-       * 修法：
-       *   · 用 Bold 字体（NotoSansCJK-Bold.ttc）
-       *   · 字号加大到 fs+4
-       *   · 底色加深到 0.85
-       *   · 前景色用亮青绿 0x00FFB0，和深底对比更强
-       */
+      /* 时间标签：独立条里显示有符号毫秒（BEFORE 为负、AFTER 为正）；
+       * 左侧留 stripPadX，负号不会被阶段边框盖住；字号随格宽缩小，
+       * 文字和盒子都完整落在 strip 内。 */
       `drawtext=fontfile=/system/fonts/NotoSansCJK-Bold.ttc`
-      /* **时间标签改成「±毫秒」且永不为负**（2026-12-03 修）。
-       * 原来 `(n-M)*1000/fps` 在 n<M 时输出 -3050ms，
-       * 加上后面的 BEFORE 就是「-3050mBEFORE」—— 读起来像乱码。
-       * 现在用绝对值和符号分开：点击前显示「3050ms 前」，点击后显示「+550ms」。
-       */
-      + `:text='%{eif\\:abs(n-${M})*1000/${fpsNow}\\:d}ms'`
-      + `:x=${thin * 2}:y=${cellH + Math.round(stripH * 0.15)}:fontsize=${Math.max(12, fs - 5)}:fontcolor=0x00FFB0`
-      + `:borderw=${Math.max(1, thin)}:bordercolor=black`
-      + `:box=1:boxcolor=black@0.88:boxborderw=${thin * 3}`);
+      + `:text='%{eif\\:(n-${M})*1000/${fpsNow}\\:d}ms'`
+      + `:x=${stripPadX}:y=${labelY}:fontsize=${Math.max(10, fs - 2)}:fontcolor=0x00FFB0`
+      + `:borderw=${Math.max(1, labelBox)}:bordercolor=black`
+      + `:box=1:boxcolor=black@0.88:boxborderw=${labelBox}`);
 
     /* ② 阶段标注：三段 enable 各管一段 */
     const pre = Math.max(1, Math.round(fpsNow * 0.1));    // 100ms
@@ -567,8 +534,9 @@ export async function burstJpeg(st, o = {}) {
     for (const [txt, cond, color] of stages) {
       filters.push(
         `drawtext=fontfile=${FONT}:text='${txt}':enable='${cond}'`
-        + `:x=w-tw-${thin * 3}:y=${cellH + Math.round(stripH * 0.15)}:fontsize=${fs}:fontcolor=${color}`
-        + `:box=1:boxcolor=black@0.65:boxborderw=${thin * 2}`);
+        + `:x=w-tw-${stripPadX}:y=${labelY}:fontsize=${fs}:fontcolor=${color}`
+        + `:borderw=${Math.max(1, labelBox)}:bordercolor=black`
+        + `:box=1:boxcolor=black@0.65:boxborderw=${labelBox}`);
     }
 
     /* **③ 帧偏移标签已删除**（2026-12-01 用户反馈）：
@@ -807,6 +775,7 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
      * 而 `select` 对重复帧号不会多出一帧 —— 剩下的格子停在 tile 的默认黑底，
      * 白烧图片 token。去重后配合 tpad 克隆补齐，9 格都是真实画面。 */
     const uniqPicks = [...new Set(picks)];
+    const cellOffsetsMs = picks.map((k) => Math.round(((k - anchor) * 1000) / Math.max(1, fpsNow)));
     const selExpr = uniqPicks.map((k) => `eq(n\\,${k})`).join('+');
     const needClone = uniqPicks.length < picks.length;
 
@@ -829,7 +798,7 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
       /* 帧不够时把最后一帧克隆补满，而不是留黑格 */
       + (needClone ? `,tpad=stop_mode=clone:stop_duration=${rows}:1` : '')
       + `,tile=${cols}x${rows}`;
-    const vfPath = join(tmpdir(), `vd-burst-${Date.now()}.vf`);
+    vfPath = shots.makeTempPath('vf');
 
     /* **直接精确缩放到 cellW x cellH**（2026-12-01 修）。
      *
@@ -906,10 +875,29 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
           + (ffErr ? `；ffmpeg 输出：${ffErr.slice(0, 400)}` : '；ffmpeg 没有输出'),
       };
     }
-    pruneOldShots(20);
+    const spanMs = isRawH265 ? (o.srcMs || 4000) : Math.round((st.packets.length / fpsNow) * 1000);
+    const meta = shots.recordBurstMeta({
+      path: out,
+      createdAt: stamp,
+      displayId: o.displayId,
+      pkg: o.pkg,
+      activity: o.activity,
+      action: act,
+      label: o.label || (act && act.label),
+      cells: n,
+      cols,
+      rows,
+      fps: fpsNow,
+      durationMs: spanMs,
+      sourceKind: o.sourceKind || (isRawH265 ? 'h265' : 'h264'),
+      cellOffsetsMs,
+      pinned: o.pinned === true,
+    });
+    shots.maybePruneShots();
     return {
       ok: true,
       path: out,
+      ...(meta?.ok ? { metaPath: meta.metaPath } : {}),
       ms: Date.now() - t0,
       cols, rows, cells: n,
       cellW, cellH,
@@ -919,11 +907,16 @@ const markSwipe = (nx1, ny1, nx2, ny2) => {
        * 用估算值：按 fps 和取流时长反推。 */
       frames: isRawH265 ? Math.round((o.width ? (o.srcMs || 4000) : 4000) / 1000 * fpsNow) : st.packets.length,
       fps: fpsNow,
-      spanMs: isRawH265 ? (o.srcMs || 4000) : Math.round((st.packets.length / fpsNow) * 1000),
+      spanMs,
+      cellOffsetsMs,
       /* 真实不同的帧数：远小于格子数说明画面几乎是静止的，
        * 模型据此知道「这 9 格其实只有 N 个不同画面」，不必逐格细看。 */
       uniqueFrames: uniqPicks.length,
     };
+    } finally {
+      if (tmpIn) { try { unlinkSync(tmpIn); } catch { /* ignore */ } }
+      if (vfPath) { try { unlinkSync(vfPath); } catch { /* ignore */ } }
+    }
   }
 
 
@@ -934,43 +927,45 @@ export async function grabJpeg(st, o = {}) {
   if (!st.packets.length) return { ok: false, hint: '视频流里还没有帧（画面可能一直静止）' };
 
   const { spawn } = await import('node:child_process');
-  const { writeFileSync, readFileSync, statSync } = await import('node:fs');
-  const { tmpdir } = await import('node:os');
-  const { join } = await import('node:path');
+  const { writeFileSync, statSync, unlinkSync, mkdirSync } = await import('node:fs');
+  const { dirname } = await import('node:path');
 
   const wantPk = o.packets === undefined ? 24 : Number(o.packets);
   const src = h264(st, { maxPackets: wantPk > 0 ? wantPk : 0 });
   if (!src) return { ok: false, hint: '没有可解的包' };
 
   const stamp = Date.now();
-  const out = o.out || join(tmpdir(), `vd-live-${stamp}.jpg`);
-  // 临时流放同目录、换个后缀 —— 不能把 .h264 当目录用（第一版就拼错了）
-  const tmpIn = o.out
-    ? o.out.replace(/\.jpe?g$/i, '') + '.h264'
-    : join(tmpdir(), `vd-live-${stamp}.h264`);
-  try { writeFileSync(tmpIn, src); } catch (e) {
-    return { ok: false, hint: `写临时流失败：${e?.message || e}` };
+  const out = o.out
+    ? String(o.out)
+    : shots.makeFramePath({ now: stamp, kind: 'live', ext: 'jpg', displayId: o.displayId, pkg: o.pkg });
+  let tmpIn = '';
+  try {
+    mkdirSync(dirname(out), { recursive: true });
+    tmpIn = shots.makeTempPath('h264');
+    writeFileSync(tmpIn, src);
+  } catch (e) {
+    if (tmpIn) { try { unlinkSync(tmpIn); } catch { /* ignore */ } }
+    return { ok: false, hint: `写临时流/临时目录失败：${e?.message || e}` };
   }
 
   const args = ['-hide_banner', '-loglevel', 'error', '-f', 'h264', '-i', tmpIn];
   const w = Number(o.width) || 0;
   if (w > 0) args.push('-vf', `scale=${w}:-1:flags=bilinear`);
-  // -vsync 0 + 取最后一帧：保证拿到的是「最新的那一刻」，不是第一帧
-  /* **必须取最后一帧，不是第一帧**（2026-12-01 修，子代理实测发现）。
-   *
-   * 原写法 `-vsync 0 -frames:v 1000` 输出到单个 .jpg 时，
-   * image2 会只保留第一帧（后面的都写到同名文件被覆盖/丢弃）。
-   * 带帧号水印的测试流决定性验证：输出的是 FRAME 0，不是 FRAME 399。
-   *
-   * 修法：显式 select 最后一帧。直接用 `-update 1` 会更糟（实测 1600ms+，
-   * 它把每帧都编码一遍），必须用 select 只解一帧。
-   */
+  /* **必须取最后一帧，不是第一帧**（2026-12-01 修）。
+   * image2 输出到单个 .jpg 只保留第一帧；用 select 最后一帧 + -update 1。 */
   const wanted = Math.max(0, st.packets.length - 1);
   args.push('-vf', `select=eq(n\\,${wanted})`,
     '-fps_mode', 'passthrough', '-frames:v', '1', '-update', '1', '-y', out);
 
   return await new Promise((resolve) => {
+    let done = false;
     let err = '';
+    const finish = (res) => {
+      if (done) return;
+      done = true;
+      try { unlinkSync(tmpIn); } catch { /* ignore */ }
+      resolve(res);
+    };
     const p = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe'] });
     const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch { /* ignore */ } }, Number(o.timeoutMs) || 8000);
     p.stderr.on('data', (d) => { err += d; });
@@ -979,15 +974,15 @@ export async function grabJpeg(st, o = {}) {
       try {
         const sz = statSync(out).size;
         if (sz > 0) {
-          resolve({ ok: true, path: out, bytes: sz, ms: Date.now() - t0, tmpIn });
+          finish({ ok: true, path: out, bytes: sz, ms: Date.now() - t0 });
           return;
         }
       } catch { /* 没产出 */ }
-      resolve({ ok: false, hint: `解码没产出（ffmpeg: ${err.slice(0, 200) || '无输出'}）`, tmpIn });
+      finish({ ok: false, hint: `解码没产出（ffmpeg: ${err.slice(0, 200) || '无输出'}）` });
     });
     p.on('error', (e) => {
       clearTimeout(timer);
-      resolve({ ok: false, hint: `起不了 ffmpeg：${e?.message || e}` });
+      finish({ ok: false, hint: `起不了 ffmpeg：${e?.message || e}` });
     });
   });
 }

@@ -7,7 +7,8 @@ cd "$SCRIPT_DIR"
 
 SDK="$ROOT_DIR/tools/sdk"
 BT=/usr/lib/android-sdk/build-tools/debian
-ADB="adb -s ${DSH_ADB_TARGET:-127.0.0.1:5555}"
+ADB_TARGET="${DSH_ADB_TARGET:-${ADB_TARGET:-127.0.0.1:5555}}"
+ADB=(adb -s "$ADB_TARGET")
 
 [ -f "$SDK/android-30.jar" ] || { echo "缺 android-30.jar"; exit 1; }
 [ -f "$SDK/r8.jar" ] || { echo "缺 r8.jar"; exit 1; }
@@ -31,8 +32,8 @@ echo "✅ build/classes.dex $(stat -c%s build/classes.dex) 字节"
 cp build/classes.dex ../screen/assets/displayhost.dex
 echo "✅ 已同步 screen/assets/displayhost.dex $(stat -c%s ../screen/assets/displayhost.dex) 字节"
 
-echo "推到设备"
-"$ADB" shell "mkdir -p /data/local/tmp/dshhost" 2>/dev/null
-"$ADB" push build/classes.dex /data/local/tmp/dshhost/displayhost.dex 2>&1 | tail -1
-"$ADB" shell "chmod 644 /data/local/tmp/dshhost/displayhost.dex" 2>/dev/null
+echo "推到设备（$ADB_TARGET）"
+"${ADB[@]}" shell "mkdir -p /data/local/tmp/dshhost"
+"${ADB[@]}" push build/classes.dex /data/local/tmp/dshhost/displayhost.dex | tail -1
+"${ADB[@]}" shell "chmod 644 /data/local/tmp/dshhost/displayhost.dex"
 echo "✅ 已部署"

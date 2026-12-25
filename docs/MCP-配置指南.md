@@ -1,11 +1,21 @@
 # MCP 配置指南 —— 在 Claude Desktop / Cursor / Cline 里用后台屏
 
 > 不装 DSH 也能用。这个包自带一个 **零依赖的 MCP server**（`bin/mcp-server.mjs`），
-> 任何支持 stdio 传输的 MCP 客户端都能接上，接上之后就能调同一个包里的 42 个工具。
+> 任何支持 stdio 传输的 MCP 客户端都能接上，接上之后就能调同一个包里的 **47 个 MCP 工具**（工具规格共 49 个，隐藏 `vdisplay_stream` / `vdisplay_stream_stop` 两个推流工具）。`VD_TOOL_PROFILE=core` 只暴露 13 个核心工具，约省 53% schema。`vdisplay doctor` 是本地只读体检命令，**不增加 MCP 工具数**。
 
 **给你一个心理预期**：MCP 这一层**只负责协议转换**，不重复实现任何逻辑。
 它把 `tools/call` 转成给常驻守护进程（`vdisplayd`）的 HTTP 请求，
 所以工具行为和 DSH 插件里完全一致，不存在两套实现漂移。
+
+**配之前先跑体检**（只读，不会启动 daemon 或修改设备）：
+
+```bash
+DSH_ADB_TARGET=127.0.0.1:5555 node screen/bin/vdisplay.mjs doctor
+# 或 npm/全局安装后：vdisplay doctor
+# 机器可读：vdisplay doctor --json
+```
+
+doctor 会检查 Node、adb/设备、SDK≥31、`ADD_TRUSTED_DISPLAY`、ffmpeg/ffprobe/ImageMagick `convert`/python3+OCR、`assets/` 资源字节数、设备端 `com.dsh.overlay`、`/sdcard` 历史残留提示与 `VD_TOOL_PROFILE`，逐项给 ✅/⚠️/❌ 和修复命令。缺 OCR/ffmpeg 等只会标降级，不会崩溃。
 
 ---
 
@@ -29,7 +39,7 @@
 | # | 前提 | 怎么确认 |
 |---|---|---|
 | ① | **Node ≥ 22.19**（或 ≥ 24） | `node -v`，见 package.json 的 `engines` |
-| ② | **adb 装在**跑 MCP 客户端的**同一台机器**上，且能连上手机 | `adb devices` 里要有 `127.0.0.1:5555`，或设 `ADB_TARGET` |
+| ② | **adb 装在**跑 MCP 客户端的**同一台机器**上，且能连上手机 | `adb devices` 里要有 `127.0.0.1:5555`，或设 `DSH_ADB_TARGET` / `ADB_TARGET`（前者优先） |
 | ③ | 手机端 `com.android.shell` 有 `ADD_TRUSTED_DISPLAY` 权限 | 建屏时自己会查，没有会明确报错；Pixel 默认没有 |
 
 > **②是最容易翻车的**：MCP server 跑在电脑上，调的是**电脑上的 `adb`**，
@@ -69,7 +79,7 @@ printf '%s\n' \
   | node /path/to/ai-background-screen/screen/bin/mcp-server.mjs
 ```
 
-**预期输出**：两行 JSON（一行一个响应）。第二行的 `result.tools` 数组长度是 **42**。
+**预期输出**：两行 JSON（一行一个响应）。第二行的 `result.tools` 数组长度是 **47**（默认 `full`）；若环境设了 `VD_TOOL_PROFILE=core` 则是 **13**（约省 53% schema，工具规格仍 49）。
 
 **不需要 adb 也能看到这两行** —— `tools/list` 只读工具定义，不碰设备。
 拿不到这两行就是配置问题，跟手机无关。
@@ -337,7 +347,7 @@ v22.19 以下、或者 v23.x（`^22.19.0 || >=24.0.0` 不覆盖 23），
 
 **原因**：MCP server 用的 `adb` 不是你要的那个。
 它按这个顺序找：环境变量 `ADB_BIN` → `PATH` 里的 `adb`。
-目标设备地址按：`ADB_TARGET` → `$DSH_HOME/plugin-adb/state.json` 里的 port → `127.0.0.1:5555`。
+目标设备地址按：**`DSH_ADB_TARGET` → `ADB_TARGET` → `$DSH_HOME/plugin-adb/state.json` 里的 port → `127.0.0.1:5555`**（全项目统一此顺序：CLI、MCP、doctor、disphost、framesrv、build 脚本）。
 
 **排查**：
 
@@ -354,7 +364,7 @@ adb connect 127.0.0.1:5555
 **另一个同源故障：连了不止一台设备。**
 `adb devices` 里如果同时有 `127.0.0.1:5555` 和 `emulator-5554`，
 不带 `-s` 的 `adb shell` 会直接报 `adb: more than one device/emulator`。
-本插件的所有调用都强制带 `-s <ADB_TARGET>`，所以只要 `ADB_TARGET` 对就不会中招；
+本插件的所有调用都强制带 `-s <target>`，所以只要 `DSH_ADB_TARGET`/`ADB_TARGET` 对就不会中招；
 但**你手动排查时**必须自己带 `-s`：
 
 ```bash
@@ -413,7 +423,19 @@ MCP 的传输走的是单行 JSON-RPC，一张太大的 base64 会撑爆一帧�
 那两个不暴露是故意的：它们的消费者是 DSH Go 的「AI 画面」胶囊
 （原生插件去回环端口拉 MJPEG 流），别的宿主没有这个组件，暴露了只会让模型白调一次。
 
-**其余 42 个工具全部可用**，行为一致。工具名和签名直接照 DSH 那边写就行。
+**其余 47 个 MCP 工具全部可用**，行为一致。工具名和签名直接照 DSH 那边写就行。
+
+---
+
+## 八、0.9.5 关键变化（MCP/DSH 通用）
+
+- **体检**：`vdisplay doctor [--json]` 是 CLI 只读体检，不启动 daemon、不删文件、不改设备；不占用 MCP 工具数（仍 49 spec / 47 MCP / core 13）。
+- **空屏不自动恢复**：`vdisplay_start` 不传 `pkg` 保持空屏，不自动恢复上次 App，也不随机投 App；需要 App 请显式传 `pkg` 或调用 `vdisplay_launch`。
+- **截图存储隔离**：宿主侧 `~/.dsh/plugin-screen/shots/`（`frames/`、`bursts/`；`VD_SHOTS_DIR` 可覆盖，但拒绝 `/`、`/sdcard`、`/storage/emulated`）；设备端临时文件只写 `/data/local/tmp/dsh-shots/` 并在 `finally` 删除。自动清理：frames 24h / 200 张 / 80MB，bursts 7 天 / 300 组 / 200MB；`pinned:true` 跳过自动清理。`vdisplay_shot` 走 framesrv `/frame.jpg` 快路径时也强制校验 `/status.displayId` 与当前虚拟屏一致，不匹配/PNG/裁剪/失败自动回退 `screencap`。
+- **拟人模式与边界**：`vdisplay_input` `human: "auto" | "on" | "off"`；`auto` 下 L0/L1 快、L2+ 自动拟人；`on` 强制拟人；`off` 只关拟人，不绕过 L3/L4 `forbid`/`readOnly` 拦截。Android 注入协议边界：`isTrusted`、触点面积/真实设备属性、`deviceId` 等由系统控制，无法在应用层伪造；高风控仍需真机人工。Batch 1 固定等待缩短只影响 L0/L1 + `human:auto/off` + 未显式 `settleMs`，**L2+ 拟人节奏不压缩**。
+- **新浮窗外观**：14dp 圆角、2dp inset、2.5dp 描边；收起态 2 字短状态词（待机/操作/等待/完成/异常/重连），117px 宽不出省略号；working 提亮彗星流光；启动/端口 Toast 已移除。
+- **随包二进制**：`assets/` 内置 `displayhost.dex`、`framesrv.dex`、`scrcpy-server.jar`、`overlay/ai-overlay.apk`、`risk.json`，运行不需本机构建。
+- **Batch 1 实测**（红魔 NX809J / Android 16，仅 calculator2，CLI/daemon 端到端，L0）：`vdisplay_shot` 默认 540 JPEG **94.5ms**；`vdisplay_input` 无连拍 **453–601ms**、自动 9 格 **1.45s**；`vdisplay_start` 冷启 **9.33–11.46s**（受 DisplayHost `/create` 5–6.5s 波动影响）。`vdisplay_text` 仍走 PNG（720 JPEG 实测 12 行 vs PNG 17 行，未达 100% 一致故不启用快路径）。这些不是其它机型的保证值；L2+ 拟人节奏未被压缩。
 
 ---
 

@@ -3,7 +3,7 @@
 在手机上开一块**独立的虚拟屏**，App 跑在那块屏上，Agent 可以点击、滑动、输入、截图，你的主屏和键盘完全不受影响。不是镜像主屏 —— 是另一块真正独立的显示设备。
 
 ```bash
-# 从 npm 装（推荐，当前 0.6.0）
+# 从 npm 装（推荐，当前 0.9.5）
 dsh plugin --profile web add ai-background-screen
 
 # 或者从本地仓库装（要改源码时）
@@ -14,6 +14,24 @@ dsh plugin --profile web add ./screen
 
 本包的 npm 名就是 `ai-background-screen`（旧名 `offscreen-android` 已 deprecate，提示「已改名为
 ai-background-screen」）。装完**重启引擎**，工具才会出现。
+
+## 0.9.5 能力与实测速览
+
+- **工具规模**：工具规格 **49** 个；MCP 暴露 **47** 个（隐藏 `vdisplay_stream` / `vdisplay_stream_stop`）。`VD_TOOL_PROFILE=core` 只暴露 **13** 个高频工具，约省 **53%** schema；默认 `full` 为 47 个。CLI `vdisplay doctor` 是本地命令，**不增加 MCP 工具数**。
+- **一键体检**：`vdisplay doctor`（源码目录 `node screen/bin/vdisplay.mjs doctor`；支持 `--json`）只读检查 Node≥22.19/≥24、adb+目标设备、SDK≥31、`ADD_TRUSTED_DISPLAY`、ffmpeg/ffprobe/ImageMagick `convert`/python3+OCR、`assets/` 五件套字节数、设备端 `com.dsh.overlay` 版本、`/sdcard` 历史残留、`VD_TOOL_PROFILE`。缺依赖只提示降级与修复命令；不启动 daemon、不删文件、不改设备。
+- **空屏不自动恢复 App**：`vdisplay_start` 不传 `pkg` 时屏保持空屏；不自动恢复上次 App，也不随机投 App。`vdisplay_stop` 后不保留恢复清单。
+- **截图/拼图存储隔离**：宿主侧只写 `~/.dsh/plugin-screen/shots/`（`frames/`、`bursts/`；`VD_SHOTS_DIR` 可改但拒绝 `/`、`/sdcard`、`/storage/emulated`）；设备端临时图只写 `/data/local/tmp/dsh-shots/` 并在 `finally` 精确删除。自动清理：frames 24h/200 张/80MB、bursts 7 天/300 组/200MB；`pinned:true` 的截图/拼图跳过自动清理。
+- **拟人模式与边界**：`vdisplay_input` 的 `human` 支持 `"auto" | "on" | "off"`；`auto` 下 L0/L1 快路径、L2+ 自动拟人；`on` 强制拟人；`off` 只关闭拟人，不绕过 L3/L4 forbid/readOnly 拦截。Android 注入协议边界：**`isTrusted`、触点面积/真实设备属性、`deviceId` 等由系统控制，应用层无法伪造**；human 只改变节奏、轨迹、压力、耗时，高风控仍应真机人工。
+- **新浮窗**：统一 14dp 圆角、2dp inset、2.5dp 描边；收起态 2 字短状态词（待机/操作/等待/完成/异常/重连），117px 宽不出现省略号；working 为提亮青色彗星流光；手柄为右下角半透明弧线；已去掉启动/端口 Toast。
+- **随包资源**：`screen/assets/` 内置并随包发布 `displayhost.dex`、`framesrv.dex`、`scrcpy-server.jar`、`overlay/ai-overlay.apk`、`risk.json`（运行不需要构建）。
+- **ADB 目标**：统一 `DSH_ADB_TARGET` > `ADB_TARGET` > `$DSH_HOME/plugin-adb/state.json` port > `127.0.0.1:5555`。
+- **Batch 1 实测**（红魔 NX809J / Android 16 / API 36；仅 `com.android.calculator2`；CLI+daemon 端到端，L0 无风控）：
+  - `vdisplay_shot` 默认 540 JPEG：**94.5ms**（优化前 1464.5ms；framesrv `/frame.jpg` 快路径，`displayId` 严格匹配，失败/PNG/裁剪回退 screencap）
+  - `vdisplay_input` 无连拍：**453–601ms**（优化前 1280.7–1697.3ms）
+  - `vdisplay_input` 自动 9 格拼图：**1447.0ms**（优化前 3105.7ms）
+  - `vdisplay_start` 冷启：**9325.9–11455.4ms**（优化前 11881.9–13990.3ms，DisplayHost `/create` 本身有波动）
+  - `vdisplay_text` 首次/热/同帧：**1931 / 1073 / 396ms**（OCR 仍走 PNG；720 JPEG 准确率未达 100%，故意不启用）
+  - **L2+ 拟人节奏不被 Batch 1 压缩**；帧驱动等待只对 L0/L1 + `human:auto/off` + 未显式 `settleMs` 生效。
 
 ## 为什么不是镜像一块屏
 
@@ -46,20 +64,18 @@ adb -s 127.0.0.1:5555 shell echo ok
 > **为什么是 `127.0.0.1:5555`**：无线调试默认绑在 WiFi 网卡上，WiFi 一断就没。
 > 先跑一次 `adb tcpip 5555` 之后固定走回环，**关 WiFi、开飞行模式都不断**。
 
-如果 adb 连的是别的目标（模拟器、USB），设环境变量：
+如果 adb 连的是别的目标（模拟器、USB），设环境变量（优先级 `DSH_ADB_TARGET` > `ADB_TARGET`）：
 
 ```bash
-export ADB_TARGET=emulator-5554
+export DSH_ADB_TARGET=emulator-5554
+# 或兼容旧变量：export ADB_TARGET=emulator-5554
 ```
 
 > ⚠️ 插件**不会自动发现设备**。连不上时报 `device '127.0.0.1:5555' not found` —— 那就是没连上。
 
 ### ② 需要 `ADD_TRUSTED_DISPLAY` 权限
 
-需要 `com.android.shell` 拥有 `ADD_TRUSTED_DISPLAY` 权限。一部分机型有（Redmi/红魔/部分三星），没有的话虚拟屏会创建失败。
-
-
-需要 `com.android.shell` 拥有 `ADD_TRUSTED_DISPLAY` 权限。一部分机型有（这台 nubia 有），Pixel 和部分 Android 15 没有（见 scrcpy issue #5523）。插件启动时会先检查，没有就明确报错，不会硬撑。
+需要 `com.android.shell` 拥有 `ADD_TRUSTED_DISPLAY` 权限。一部分机型有（Redmi/红魔/部分三星），Pixel 和部分 Android 15 没有（见 scrcpy issue #5523）；没有时虚拟屏会创建失败。插件启动时会先检查，`vdisplay doctor` 也会提前告诉你；没有就明确报错，不会硬撑。实测机型：红魔 NX809J / Android 16。
 
 ## 命令行版本（给任何 agent 用，不限于 DSH）
 
@@ -72,11 +88,13 @@ vdisplay shot --out /tmp/wx.jpg         # 截图
 vdisplay input tap --nx 0.5 --ny 0.9    # 归一化坐标点击
 vdisplay status
 vdisplay stop
+vdisplay doctor                         # 只读上手体检（可加 --json）
 ```
 
 完整命令：
 
 ```
+vdisplay doctor [--json]              # 只读体检，不启动 daemon
 vdisplay start [--width 720] [--height 1280] [--dpi 320]
                [--orientation landscape|portrait] [--hwc auto|on|off]
                [--no-overlay] 不创建悬浮窗（只建屏）
@@ -95,7 +113,7 @@ vdisplay tool <工具名> ['<参数 JSON>']   调用完整工具集（--args '<j
 vdisplay daemon stop
 ```
 
-`vdisplay start` 不传包名时会自动挑一个不会打断用户的普通 App 投上（会排除系统桌面/被拒绝的包）；一个候选都投不上时空屏也合法，画面帧/内容两项标 ⏭ 跳过。
+`vdisplay start` 不传包名时保持空屏（不自动恢复、不随机投 App）；要跑 App 请传 `pkg` 或随后 `vdisplay tool vdisplay_launch`。空屏是合法状态，画面帧/内容两项会标 ⏭ 跳过。
 `--no-overlay` 是这块屏的持久无窗口模式；看门狗补推流用 `manageOverlay:false`，不会改这个模式，也不会新建或关闭已有悬浮窗。
 
 加 `--json` 输出机器可读的完整结果；加 `--client-id ID`（或环境变量 `VDISPLAY_CLIENT_ID`）区分不同 agent 的操作权身份。
@@ -127,7 +145,7 @@ vdisplay（CLI）──HTTP──> vdisplayd（常驻，持有虚拟屏）
 
 ## 工具（49 个）
 
-本包注册 **49 个工具**（按 `src/tool-spec.js` 实际导出的 spec 数；MCP 暴露其中 47 个，隐藏 2 个推流工具）。
+本包注册 **49 个工具**（按 `src/tool-spec.js` 实际导出的 spec 数；MCP 暴露其中 **47** 个，隐藏 2 个推流工具；`VD_TOOL_PROFILE=core` 暴露 13 个核心工具，约省 53% schema）。`vdisplay doctor` 是 CLI 只读命令，不计入 MCP 工具数。
 下表是最常用的 8 个，**完整清单和参数**见主仓库
 [README.md](https://github.com/JMINN0/ai-background-screen/blob/main/README.md) 第六节。
 
@@ -194,64 +212,38 @@ FLAG_OWN_CONTENT_ONLY + FLAG_OWN_FOCUS  → 能托管，内容独立
 
 ## 主屏保护
 
-`vdisplay_launch` 做三件事：
+`vdisplay_launch` 的当前行为：
 
-1. 投屏前 `am force-stop` 目标 App（否则它如果在主屏后台跑着，`am start --display` 只会把旧任务拉到前台，直接顶掉用户正在看的东西）
+1. 默认 `mode:"move"` **不 force-stop**，尽量搬已有任务保留进程/状态；如果目标包正在主屏前台，直接拒绝，不会把它从用户眼前搬走。只有显式 `mode:"fresh"` 才会 force-stop 后重启。
 2. 投完校验主屏焦点没变
-3. **只报告，不自动还原** —— 会告诉主屏焦点变没变，但不会主动去改你的主屏。
-   自动还原试过，在「用户自己切了 App」时会误判，反而去动用户的主屏，所以去掉了。
+3. **只报告，不自动还原** —— 会告诉主屏焦点变没变，但不会主动去改你的主屏。自动还原试过，在「用户自己切了 App」时会误判，反而去动用户的主屏，所以去掉了。
 
 第 2 步的判据只能读 **display 0 的 `mCurrentFocus`**：`dumpsys activity activities | grep topResumedActivity` 是全局的，虚拟屏上的 Activity 也会算进来，会误判。
 
 ## 已知限制
 
-### 3D 游戏：开了 HWC 就能跑，不开会黑屏
+### 3D 游戏与 HWC
 
-**能跑，前提是让硬件合成器（HWC）参与虚拟屏合成。**
+**当前版本不修改全局 `debug.sf.enable_hwc_vds`。** 早期文档写的“检测到 `vds_allow_hwc=1` 就自动置 1”已删除：
+该属性是全局 SurfaceFlinger 状态，普通 App 可读，且实测发现运行时修改对已启动的合成器不可靠。现在 `vdisplay_start` 的 `hwc` 参数只保留接口兼容/记录，`hwc:"off"` 也不写系统属性。
 
-实测 REDMAGIC NX809J（Adreno 8 Gen 3 / Android 16）：
-
-```
-厂商声明     vendor.display.vds_allow_hwc = 1     ← 硬件支持
-系统默认     debug.sf.enable_hwc_vds     = 0     ← 但出厂是关的
-置 1 之后    王者荣耀在虚拟屏正常渲染（启动页非黑屏，3D 场景初始化成功）
-```
-
-所以插件现在会自动处理（`vdisplay_start` 的 `hwc` 参数，默认 `"auto"`）：
-检测到 `vds_allow_hwc=1` 就打开 `debug.sf.enable_hwc_vds`，`vdisplay_stop` 时恢复原值。
-
-**没有 HWC 支持的设备仍然会黑屏。** 未开启时的实测记录（Minecraft，`com.mojang.minecraftpe`）：
-
-```
-vdisplay_start → vdisplay_launch：都报成功，landedOnVd=true
-进程存活，logcat 显示 LICENSED、app-foreground 正常
-但 vdisplay_shot 截出来是全黑，48 秒内画面只变化 1 次
-多次测试：8–15 秒间进程退出，不稳定
-```
-
-同一个游戏在真屏上：41 FPS、正常渲染 3D 画面。
-
-> 早期版本把这条写成"虚拟屏跑不了 3D 游戏"，那是**只测了默认配置**得出的结论，已修正。
-
-**HWC 的作用**：虚拟屏默认走 GPU 软件合成，SurfaceView 拿不到硬件叠加层，画面写不进去。
-HWC 参与后，硬件直接合成到虚拟屏的 buffer，3D 内容就能出图。
-
-**怎么判断自己的机器行不行**：
-
-```bash
-adb shell getprop vendor.display.vds_allow_hwc
-# 1 = 硬件支持，插件会自动开启
-# 0 或空 = 不支持，3D 游戏仍然黑屏
-```
-
-**轻量 App 从来不受影响**（微信、小红书、设置、浏览器、文档类都实测正常）。
-
-**风险提示**：`debug.sf.enable_hwc_vds` 是**全局** SurfaceFlinger 属性，会影响整台设备的合成策略。
-插件只在 `vds_allow_hwc=1` 时才动它，并在 `vdisplay_stop` 时恢复原值；
-它是 `debug.*` 属性，重启设备也会自动复原，不会留下永久改动。
+因此：轻量 App（计算器、设置、浏览器、微信等）正常；依赖 HWC 的 3D 游戏/SurfaceView 是否出图**取决于机型 ROM 的默认合成策略**，不做保证，可能黑屏。先运行 `vdisplay doctor` 确认 `ADD_TRUSTED_DISPLAY` 与 SDK；游戏黑屏时请优先用普通视图 App 验证虚拟屏链路，不要把 HWC 当作已自动开启。实测机型：红魔 NX809J（Android 16）。
 
 ### 其他
 
 - 没有 root。虚拟屏上的 App 仍然受 SELinux 约束，读不了别人的 `/data/data`。
 - 虚拟屏与插件进程同生共死：引擎重启，屏自动消失，任务里的 App 也会结束。
 - 每次 `start` 会多占约 0.28 核，用完记得 `vdisplay_stop`。
+
+## 构建与签名（仅在改原生组件时需要）
+
+运行时不需要构建，`screen/assets/` 已随包提供 `displayhost.dex`、`framesrv.dex`、`scrcpy-server.jar`、`overlay/ai-overlay.apk`、`risk.json`。
+
+```bash
+bash tools/fetch-sdk.sh
+DSH_OVERLAY_STORE_PASS='你的签名密钥口令' bash overlay/build.sh   # 默认只编译；--install 才装机
+bash displayhost/build.sh
+bash framesrv/build.sh
+```
+
+`overlay/build.sh` 不再内置任何默认口令：未设置 `DSH_OVERLAY_STORE_PASS`（兼容旧 `DSH_KS_PASS`）会直接报错退出，不会打印口令值。`*.jks*`、`*.keystore*`、`*.OLD-LEAKED*` 已被 `.gitignore` 排除，禁止入库。

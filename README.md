@@ -17,6 +17,7 @@
 - [这是什么](#这是什么)
 - [为什么会有这个项目](#为什么会有这个项目)
 - [它能做什么 / 不能做什么](#它能做什么--不能做什么)
+- [0.9.5 速览：实测、边界与体检](#095-速览实测边界与体检)
 - [三分钟上手](#三分钟上手)
 - [5 分钟跑通](#5-分钟跑通)
 - [它是怎么做到的](#它是怎么做到的)
@@ -104,10 +105,36 @@
 | 把微信/QQ 开两个**独立**实例 | 同进程，不是真分身 |
 | 在 iPhone 上 | 平台不同 |
 | 让虚拟屏上的 App 看到一个「正常的单屏环境」 | **虚拟屏对 App 可见，这是设计限制**，见 [风险](#️-风险必读) |
-| 完全拟人化操作 | `adb input` 没有 MOVE 轨迹、压力恒定，可被识别 |
+| 伪造系统输入属性 | `human` 模式能调整节奏/轨迹/压力，但系统持有的 `isTrusted`、触点面积/真实设备属性、`deviceId` 等无法伪造；高风控仍需真机人工 |
 
 完整清单（25 条）见 [`LIMITS.md`](LIMITS.md) —— **每条都写了「为什么做不到」和「怎么验证的」**，
 不是凭感觉写的。
+
+---
+
+## 0.9.5 速览：实测、边界与体检
+
+> 实测机型：红魔 NX809J（nubia），Android 16 / API 36；不同机型/系统版本结果会变。
+
+- **工具数**：工具规格 **49** 个（`src/tool-spec.js`）；MCP 暴露 **47** 个（隐藏 `vdisplay_stream` / `vdisplay_stream_stop` 两个推流工具）。`VD_TOOL_PROFILE=core` 只暴露 **13** 个高频工具，约省 **53%** schema；默认 `full` 47 个，不影响 DSH 插件工具数。
+- **先体检**：`DSH_ADB_TARGET=127.0.0.1:5555 node screen/bin/vdisplay.mjs doctor`（或安装后 `vdisplay doctor`）只读检查 Node、adb/设备、Android SDK≥31、`ADD_TRUSTED_DISPLAY`、ffmpeg/ffprobe/ImageMagick `convert`/python3+OCR、随包资源字节数、设备端 `com.dsh.overlay` 版本、`/sdcard` 历史残留提示、`VD_TOOL_PROFILE`；加 `--json` 输出纯 JSON。**它不启动 daemon、不删文件、不改设备。**
+- **空屏不自动恢复**：`vdisplay_start` 不传 `pkg` 时保持空屏，不会自动恢复或随机投上一次的 App；要跑 App 请显式传 `pkg` 或调用 `vdisplay_launch`。
+- **截图/拼图隔离**：宿主侧全部在 `~/.dsh/plugin-screen/shots/`（`frames/`、`bursts/`），可用 `VD_SHOTS_DIR` 改到别处，但拒绝 `/`、`/sdcard`、`/storage/emulated`；设备端临时图只在 `/data/local/tmp/dsh-shots/` 并由 `finally` 精确删除。自动清理：frames 保留 24h / 200 张 / 80MB，bursts 保留 7 天 / 300 组 / 200MB；单张/单次可传 `pinned:true` 跳过自动清理（仍需手动删）。
+- **拟人模式**：`vdisplay_input` 的 `human` 支持 `"auto" | "on" | "off"`。`auto` 下 L0/L1 走快路径、L2+ 自动拟人；`on` 强制拟人（含 L0/L1）；`off` 只关拟人不绕过 L3/L4 的 forbid/readOnly 拦截。**Android 注入协议边界**：应用层能改节奏、轨迹、压力、耗时，但不能伪造系统持有的 `isTrusted` 标记、触点面积/真实设备属性或 `deviceId` 等；高风控 App 仍需真机人工确认。Batch 1 的固定等待缩短只作用于 L0/L1 + `human:auto/off` + 未显式传 `settleMs`，**L2+ 拟人节奏不压缩**。
+- **新浮窗视觉**：所有状态统一 14dp 圆角/2dp inset、2.5dp 描边；收起态用 2 字短状态词（`待机/操作/等待/完成/异常/重连`）；working 为提亮后的彗星流光；去掉启动/连接端口 Toast，手柄改右下角半透明弧线。
+- **随包二进制**：`screen/assets/` 内置并同步 `displayhost.dex`、`framesrv.dex`、`scrcpy-server.jar`、`overlay/ai-overlay.apk`、`risk.json`；运行不依赖本机构建。构建用 `displayhost/build.sh` / `framesrv/build.sh` 同步到 assets；`overlay/build.sh` 只编译不装，`--install` 才装机。
+- **ADB 目标环境变量**：全项目统一 **`DSH_ADB_TARGET` 优先，`ADB_TARGET` 次之**，再退 `$DSH_HOME/plugin-adb/state.json` 里的 port，最后 `127.0.0.1:5555`（CLI、MCP、doctor、disphost、framesrv、build 脚本同口径）。
+- **Batch 1 实测性能**（同机本机、仅 `com.android.calculator2`，CLI/daemon 端到端；tool 无风控 L0）：
+
+| 场景 | 优化前 | Batch 1 后 |
+|---|---:|---:|
+| `vdisplay_shot` 默认 540 JPEG | 1464.5ms | **94.5ms**（framesrv `/frame.jpg` 快路径；displayId 不匹配/PNG/裁剪回退 screencap） |
+| `vdisplay_input` tap 无连拍 | 1697.3ms | **600.8ms**（连续热调用 453.0ms） |
+| `vdisplay_input` tap 自动 9 格拼图 | 3105.7ms | **1447.0ms** |
+| `vdisplay_text` 首次/热/同帧缓存 | 2845.9 / 1310.7 / 1879.2ms | **1931.0 / 1073.3 / 395.6ms**（OCR 仍走 PNG，保准确率） |
+| `vdisplay_start` 冷启（带浮窗 / 无浮窗） | 13990.3ms* / 11881.9ms | **11455.4ms / 9325.9ms** |
+
+> *基线带浮窗那轮自检遇到 `Surface: shown=false` 失败，不是干净对照；冷启受 DisplayHost `/create`（约 5–6.5s）和设备状态波动影响。Batch 1 没有把 `vdisplay_text` 切到 720 JPEG：实测 PNG 17 行、JPEG 仅 12 行（多出 `区`/`K` 等噪声），未达到 100% 一致，故保留 `screencap`。
 
 ---
 
@@ -124,6 +151,11 @@ adb devices                                 # 要有 127.0.0.1:5555
 
 # 第一次配置（手机需开无线调试，只配一次）
 adb connect 127.0.0.1:5555
+
+# 装插件前/后先体检（只读，不启动 daemon、不修改设备）
+node screen/bin/vdisplay.mjs doctor
+# 或 npm/全局安装后：vdisplay doctor
+# 机器可读：vdisplay doctor --json
 ```
 
 > **为什么是 `127.0.0.1`**：无线调试默认绑在 WiFi 网卡上，WiFi 一断就没了。
@@ -147,9 +179,8 @@ dsh plugin --profile web add ./screen
 
 **装完必须重启引擎**才生效（MCP 工具是启动时加载的）。
 
-> **运行时不需要构建。** `screen/assets/` 里的 scrcpy-server.jar、framesrv.dex、
-> ai-overlay.apk 都已经提交在仓库里，装完就能用。
-> 只有要改悬浮窗 / 取帧服务时才需要构建，见 [构建](#构建)。
+> **运行时不需要构建。** `screen/assets/` 里的 `displayhost.dex`、`framesrv.dex`、`scrcpy-server.jar`、`overlay/ai-overlay.apk`、`risk.json` 都已随包提交/发布，装完就能用。
+> 只有要改悬浮窗 / DisplayHost / 取帧服务时才需要构建，见 [构建](#构建)。
 
 ### 跑起来
 
@@ -173,17 +204,17 @@ vdisplay_stop
 命令行形态（不装 DSH 也能用）：
 
 ```bash
+node screen/bin/vdisplay.mjs doctor
 node screen/bin/vdisplay.mjs start
 node screen/bin/vdisplay.mjs status
 node screen/bin/vdisplay.mjs shot --width 400 --out /tmp/a.jpg
 node screen/bin/vdisplay.mjs stop
 ```
 
-### 自检
+### 自检与体检
 
-**没有单独的 `selfcheck` 命令** —— 五项自检是 `start` 的一部分，建完屏当场跑、
-不过就自动修一次再复检，结果写在 `start` 的输出里。所以别去找别的命令，
-看 `start` 那一段输出就够了（逐项含义见下面的[清单](#第一次建屏失败自检项逐项含义)）。
+- **建屏后的运行时自检**仍是 `start` 的一部分：建完屏当场跑、不过就修一次再复检，结果写在 `start` 输出里（逐项含义见下面的[清单](#第一次建屏失败自检项逐项含义)）。
+- **装前/排障的独立体检**是只读 CLI：`vdisplay doctor`（源码目录用 `node screen/bin/vdisplay.mjs doctor`，支持 `--json`）。它检查 Node、adb/目标设备、SDK≥31、`ADD_TRUSTED_DISPLAY`、外部工具、随包资源、悬浮窗安装、历史残留截图和 `VD_TOOL_PROFILE`，输出 `✅/⚠️/❌` 与修复命令；**不启动 daemon，不改设备，不删文件**。
 
 ### 用 Claude Desktop / Cursor / Cline（不装 DSH）
 
@@ -514,6 +545,13 @@ adb -s 127.0.0.1:5555 shell dumpsys SurfaceFlinger --display-id | grep "Virtual 
 
 浮窗是**独立 APK**（`com.dsh.overlay`），用 `TYPE_APPLICATION_OVERLAY` 盖在主屏上。
 
+### 0.9.5 外观与状态
+
+- 所有状态统一 **14dp 圆角 + 2dp inset + 2.5dp 描边**；手柄是右下角半透明弧线，命中区 40dp。
+- 收起态只显示 2 字短状态词（待机/操作/等待/完成/异常/重连），字号按 117px 宽度自适应，不出省略号。
+- `working` 是提亮后的青色彗星流光（底轨+光晕+亮尾迹），和静态待机明显区分；状态颜色/运动仍是双编码。
+- 去掉启动/连接的端口 Toast；首次提示和状态显示在标签/日志里，不再弹一串端口号。
+
 ### 为什么是独立 APK
 
 浮窗要在用户主屏上画东西，但插件进程跑在 proot 里，拿不到 Android 的
@@ -601,7 +639,7 @@ readFileSync 读设备路径 → proot 里 ENOENT，静默失败
 
 **④ 一个没用的属性造成了最大的暴露面**
 
-为了 3D 游戏在虚拟屏渲染，代码每次建屏都 `setprop debug.sf.enable_hwc_vds 1`。
+早期版本为了 3D 游戏在虚拟屏渲染，每次建屏都 `setprop debug.sf.enable_hwc_vds 1`（2026-11-24 已彻底删除）。
 
 实测发现两件事：
 - **它没用**：SurfaceFlinger 已运行 17 天没重启，这个属性只在 SF 启动时读一次
@@ -648,8 +686,8 @@ AOSP 的 present-UID 例外会让它照样能枚举到那块屏。
 
 ### 其他风险
 
-- **会杀掉目标 App 的主屏实例**：`vdisplay_launch` 投屏前会 `am force-stop`。
-  如果你主屏正开着那个 App，它会被杀（正在编辑的内容可能丢失）。
+- **会杀掉目标 App 的主屏实例**：`vdisplay_launch` 默认 `mode:"move"` 不 force-stop，尽量保留进程/状态；只有显式 `mode:"fresh"` 才 `am force-stop`。
+  如果目标就是主屏当前前台 App 会被拒绝；`fresh` 仍可能杀掉主屏同包实例（正在编辑的内容可能丢失），不要对用户主屏正在用的 App 用 `fresh`。
 - **全局属性**：本项目已不修改任何系统属性，但历史上的版本会改
   `debug.sf.enable_hwc_vds`（重启设备自动恢复）。
 - **`FLAG_SECURE`**：银行类 App 截不到图，会明确报错。
@@ -679,20 +717,18 @@ AOSP 的 present-UID 例外会让它照样能枚举到那块屏。
 # ① 下载构建依赖（两个 jar 共 37MB，不在 git 里）
 bash tools/fetch-sdk.sh
 
-# ② 重编悬浮窗 APK
+# ② 重编悬浮窗 APK（只编译，不安装；需要口令环境变量）
+export DSH_OVERLAY_STORE_PASS='你的签名密钥口令'   # 不要写进脚本/仓库/日志
 bash overlay/build.sh
 
-# ③ 重编取帧 dex
+# ③ 重编 DisplayHost / framesrv dex（默认也会同步到 screen/assets 并推到设备）
+bash displayhost/build.sh
 bash framesrv/build.sh
 ```
 
-**签名密钥**：`overlay/build/dsh-release.jks` **不会被提交**（在 `.gitignore` 里）。
-首次构建会自动生成一个开发用的；发布前务必换成自己的：
-
-```bash
-export DSH_KS_PASS='你的密码'
-bash overlay/build.sh
-```
+**签名密钥**：`overlay/build/dsh-release.jks` **不会被提交**（`.gitignore` 覆盖 `*.jks*` / `*.keystore` / `*.OLD-LEAKED*`）。
+脚本不再内置任何默认口令：未设置 `DSH_OVERLAY_STORE_PASS`（兼容旧 `DSH_KS_PASS`）会直接报错退出；
+命令行传参请在安全环境执行，输出/日志不会打印口令。`overlay/build.sh` 默认只编译不装，显式 `--install` 才会安装 APK。
 
 > ⚠️ **历史密钥已泄露**：2026-11-24 之前的版本把这个 `.jks` 提交进过 git
 > （提交 `d5d46ca`），密码也明写在脚本里。已经换掉并生成新密钥，

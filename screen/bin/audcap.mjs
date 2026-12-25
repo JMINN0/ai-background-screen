@@ -38,7 +38,7 @@ const arg = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i
 const seconds = Number(arg('seconds', 10));
 const outPath = arg('out', '/tmp/cap.wav');
 const raws = arg('raw', '');          // 只存裸 PCM 的路径（可选）
-const target = process.env.ADB_TARGET || '127.0.0.1:5555';
+const target = process.env.DSH_ADB_TARGET || process.env.ADB_TARGET || '127.0.0.1:5555';
 const port = Number(arg('port', 0)) || (28500 + Math.floor(Math.random() * 300));
 const scid = (1 + Math.floor(Math.random() * 0x7ffffffe)).toString(16).padStart(8, '0');
 

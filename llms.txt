@@ -1,7 +1,7 @@
 # AI 虚拟屏 — 让 AI 在另一块屏上操作手机，你的手机还是你的
 
 > 仓库：https://github.com/JMINN0/ai-background-screen
-> npm 包名与 bundle id 都是 `ai-background-screen`（当前 `0.9.4`，`latest`）。
+> npm 包名与 bundle id 都是 `ai-background-screen`（当前 `0.9.5`，`latest`）。
 > 旧包名 `offscreen-android`（`0.1.2`）已 deprecate，提示「已改名为 ai-background-screen」。
 > 配套的 adb 插件：`android-adb-direct`（`0.2.0`）。
 
@@ -30,7 +30,7 @@ SurfaceFlinger 图层、独立的窗口栈、独立的输入焦点。物理屏�
   `INTERNAL_SYSTEM_WINDOW` 等签名级权限；这些权限通过 `app_process` 的 shell 身份继承
 - **取帧**：`ImageReader` 直接读虚拟屏 Surface（探针实测 67fps；MJPEG 出流 44.8fps），比 screencap（~143ms/次）快一个数量级
 - **输入注入**：scrcpy 控制通道 `INJECT_TOUCH_EVENT`，支持多点触控（action 必须发基础值 0/1/2，
-  索引由服务端自己移位拼接 —— 客户端自己编码会被截断）
+  索引由服务端自己移位拼接 —— 客户端自己编码会被截断）；`vdisplay_input` 支持 `human: "auto" | "on" | "off"`（auto 下 L0/L1 快、L2+ 自动拟人；`off` 只关拟人，不绕过 L3/L4 forbid/readOnly）。**Android 系统边界**：应用层可调节奏/轨迹/压力，但不能伪造 `isTrusted`、触点面积/真实设备属性或 `deviceId`；高风控仍需真机人工。
 - **实时预览**：`TYPE_APPLICATION_OVERLAY` 悬浮窗 + MJPEG（帧间隔中位 17ms）
 - **点击可视化**：水滴波纹动画（扩散圆环 + 焦点圆点，900ms 淡出），画在推流/悬浮窗的 JPEG 帧里。
   **AI 自己用 `vdisplay_shot` 截的图走 `screencap`，不带任何标记**，不是同一条管线
@@ -43,18 +43,29 @@ SurfaceFlinger 图层、独立的窗口栈、独立的输入焦点。物理屏�
 - 截屏、找文字（OCR）、模板匹配、点击、滑动、输入、长按
 - 浏览器通过 CDP 直接操控（不点屏幕，零打扰）
 - 不依赖 DSH Go：`screen/bin/mcp-server.mjs` 是独立 MCP server（stdio），
-  暴露 47 个工具（49 个减掉 2 个只给 DSH Go 胶囊用的推流工具），可直接接 Claude Desktop / Cursor 这类宿主
+  暴露 **47 个 MCP 工具**（工具规格 49 个减去 `vdisplay_stream` / `vdisplay_stream_stop` 两个 DSH Go 推流工具）；`VD_TOOL_PROFILE=core` 只暴露 **13** 个高频工具，约省 **53%** schema。可直接接 Claude Desktop / Cursor 这类宿主
+- **上手体检**：`vdisplay doctor [--json]` 只读检查 Node、adb/设备、SDK≥31、`ADD_TRUSTED_DISPLAY`、外部依赖、随包资源、设备端浮窗、`/sdcard` 历史残留和 profile；不启动 daemon、不删文件。
+- **空屏不自动恢复**：`vdisplay_start` 不传 `pkg` 时保持空屏，不自动恢复/随机投 App；要 App 请显式传 `pkg` 或调 `vdisplay_launch`。
 
 ## 不能做什么（重要）
 
 - **不能操作 `FLAG_SECURE` 的窗口**（银行、支付、部分视频 App）—— 截图全黑，这是 Android 硬边界
 - **不能给同一个 App 开两个实例**（`singleTask` 的限制），要开两个微信只能多用户
-- **不能完全拟人化**（`adb input` 注入的事件没有 MOVE、压力恒定），有风控的 App 需要真实输入
+- **不能伪造系统输入属性**（`isTrusted`、触点面积/真实设备属性、`deviceId` 归 Android 管）；`human` 模式只能调整应用层节奏/轨迹/压力/耗时，高风控 App 仍需真机人工确认
 
 ## 快速开始
 
-**运行时不需要构建。** `screen/assets/` 里的 `scrcpy-server.jar`、`framesrv.dex`、
-`overlay/ai-overlay.apk`、`injector/inject.dex` 都已经提交进仓库，插件起来就能用。
+**运行时不需要构建。** `screen/assets/` 里的 `displayhost.dex`、`framesrv.dex`、`scrcpy-server.jar`、`overlay/ai-overlay.apk`、`risk.json` 都随包提供，插件起来就能用。
+
+先做只读体检（不启动 daemon、不改设备）：
+
+```bash
+DSH_ADB_TARGET=127.0.0.1:5555 node screen/bin/vdisplay.mjs doctor
+# 或安装后：vdisplay doctor
+# JSON：vdisplay doctor --json
+```
+
+全项目 ADB 目标口径：**`DSH_ADB_TARGET` > `ADB_TARGET`** > `$DSH_HOME/plugin-adb/state.json` port > `127.0.0.1:5555`。
 
 ```bash
 # 1. 手机开启「无线调试」，配对后连回环（配对细节见 android-adb-direct 的 README）
@@ -78,18 +89,27 @@ dsh plugin --profile web add ./screen
 # 下载两个编译期 jar（android-30.jar + r8.jar，共 37MB，不在 git 里）
 bash tools/fetch-sdk.sh
 
-bash overlay/build.sh      # 重编悬浮窗 APK → screen/assets/overlay/ai-overlay.apk
-bash framesrv/build.sh     # 重编取帧服务 dex → screen/assets/framesrv.dex
+DSH_OVERLAY_STORE_PASS='你的口令' bash overlay/build.sh   # 只编译；--install 才装机。脚本不内置默认口令，未设会报错且不打印口令
+bash displayhost/build.sh  # 重编 → screen/assets/displayhost.dex
+bash framesrv/build.sh     # 重编 → screen/assets/framesrv.dex
 ```
 
 ## 给用户看的视觉反馈
 
 浮窗**边框**会显示 AI 的状态（不是手机主屏的边）：
 
+- 0.9.5 浮窗：统一 14dp 圆角 / 2dp inset / 2.5dp 描边；收起态用 2 字短状态词（待机/操作/等待/完成/异常/重连）且在 117px 宽不出省略号；working 为提亮青色彗星流光（底轨+光晕+尾迹）；启动/端口 Toast 已移除。
 - 自动：调 input/launch/tap_* → 青色环绕；建屏成功 → 绿色横扫；操作停下 8 秒 → 闪绿再收
 - 手动（只有三种）：`vdisplay_edge {state:"warning"|"error"|"critical", reason:"..."}`
 - 你设的 warning/error/critical 有闩锁，自动状态不会覆盖它
 - **颜色 + 运动双编码**：色盲也能分辨
+
+## 截图/拼图隔离与清理
+
+- 宿主侧只写 `~/.dsh/plugin-screen/shots/`（`frames/`、`bursts/`；`VD_SHOTS_DIR` 可改，但拒绝 `/`、`/sdcard`、`/storage/emulated`）。
+- 设备端临时图只在 `/data/local/tmp/dsh-shots/`，用 `finally` 精确删除；不写相册/`/sdcard`。
+- 自动清理：frames 保留 24h / 200 张 / 80MB；bursts 保留 7 天 / 300 组 / 200MB。单张/单次可传 `pinned: true` 跳过自动清理。
+- `/sdcard` 根目录历史残留 `dsh-*.png` / `vd-timeline-*.png` 由 `vdisplay doctor` 只提示数量与手动清理命令，**不自动删除**。
 
 详细说明见 AGENTS.md 的「边缘光效」一节。
 
@@ -112,6 +132,18 @@ bash framesrv/build.sh     # 重编取帧服务 dex → screen/assets/framesrv.d
 | 单帧编码 | ~10-20ms | 400px 宽 JPEG q70 |
 | OpenCV 模板匹配 | 5.7ms | 8 尺度金字塔，Pyramid + refine |
 
+### 0.9.5 Batch 1 性能（红魔 NX809J / Android 16，仅 calculator2，CLI/daemon L0）
+
+| 场景 | 优化前 | Batch 1 后 |
+|---|---:|---:|
+| `vdisplay_shot` 默认 540 JPEG | 1464.5ms | **94.5ms**（framesrv `/frame.jpg`；displayId 严格匹配，PNG/裁剪/失败回退 screencap） |
+| `vdisplay_input` 无连拍 | 1697.3ms | **600.8ms**（热调用 453.0ms） |
+| `vdisplay_input` 自动 9 格 | 3105.7ms | **1447.0ms** |
+| `vdisplay_text` 首次/热/同帧 | 2845.9 / 1310.7 / 1879.2ms | **1931.0 / 1073.3 / 395.6ms**（OCR 仍用 PNG；720 JPEG 准确率未达 100%） |
+| `vdisplay_start` 冷启（带浮窗/无浮窗） | 13990.3ms* / 11881.9ms | **11455.4ms / 9325.9ms** |
+
+> 实测非其它机型保证值；冷启受 DisplayHost `/create`（约 5–6.5s）影响。**L2+ 拟人节奏不被 Batch 1 压缩**。
+
 ## 适用人群
 
 - 想让 AI 挂机但不想被抢屏幕的人
@@ -121,6 +153,6 @@ bash framesrv/build.sh     # 重编取帧服务 dex → screen/assets/framesrv.d
 
 ## 许可证与状态
 
-- 状态：**实验性（v0.9.4）**，核心链路已跑通，但有多项功能是半成品
+- 状态：**实验性（v0.9.5）**，核心链路已跑通并实测，但多机型/发布态仍在完善；实测红魔 NX809J / Android 16
 - 平台：Android 12+（实测 Android 16 / 红魔 NX809J）
 - 许可证：见 [LICENSE](LICENSE)

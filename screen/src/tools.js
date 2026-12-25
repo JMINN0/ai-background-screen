@@ -5,6 +5,8 @@ import * as timeline from './timeline.js';
 import { adbTarget } from './target.js';
 import { diag } from './diaglog.mjs';
 import { wantsOverlay, setMode } from './screens-mode.js';
+import * as shots from './shots.js';
+import { spawn as spawnProc } from 'node:child_process';
 
 export async function modes() {
   return {
@@ -56,6 +58,68 @@ async function topFocusCheck(ourDisplayId, maxWaitMs = 6000) {
     await vd.sleep(250);
   } while (Date.now() - t0 < maxWaitMs);
   return { id, own: id === our };
+}
+
+
+/**
+ * 冷启后等内容就绪：每 100ms 取一次 framesrv/stream 的 /frame.jpg，用 ImageMagick convert 解成
+ * 32x32 灰度算平均亮度/标准差；非全黑即返回（最小 250ms，最大 1500ms）。
+ * 只用于减少固定盲等，不替代 selfCheck 的真实亮度/黑屏检测；convert 不可用时退化为保守等待。
+ */
+function grayStatsFromJpeg(buf) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (v) => { if (!settled) { settled = true; resolve(v); } };
+    let p;
+    try {
+      p = spawnProc('convert', ['jpg:-', '-resize', '32x32!', '-colorspace', 'Gray', '-depth', '8', 'gray:-'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    } catch { return done(null); }
+    const chunks = []; let total = 0;
+    const timer = setTimeout(() => { try { p.kill('SIGKILL'); } catch {} done(null); }, 600);
+    p.on('error', () => { clearTimeout(timer); done(null); });
+    p.stdout.on('data', (d) => { chunks.push(d); total += d.length; });
+    p.on('close', () => {
+      clearTimeout(timer);
+      if (total < 1024) return done(null);
+      const raw = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+      let sum = 0, sum2 = 0;
+      for (let i = 0; i < 1024; i += 1) { const v = raw[i]; sum += v; sum2 += v * v; }
+      const m = sum / 1024;
+      const v = Math.sqrt(Math.max(0, sum2 / 1024 - m * m));
+      done({ bright: Math.round(m), contrast: Math.round(v) });
+    });
+    try { p.stdin.on('error', () => {}); p.stdin.end(buf); } catch { clearTimeout(timer); done(null); }
+  });
+}
+
+async function waitForFirstContent(displayId, { minMs = 250, maxMs = 1500, stepMs = 100 } = {}) {
+  const t0 = Date.now();
+  const port = Number(screenPorts.get(Number(displayId)) || 0);
+  if (!port) { await new Promise((r) => setTimeout(r, Math.max(0, minMs))); return { ok: false, ms: Date.now() - t0, why: 'no-port' }; }
+  let decodedAny = false;
+  while (true) {
+    const elapsed = Date.now() - t0;
+    if (elapsed < minMs) { await new Promise((r) => setTimeout(r, Math.min(50, minMs - elapsed))); continue; }
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/frame.jpg`, { signal: AbortSignal.timeout(450) });
+      if (r.ok) {
+        const b = Buffer.from(await r.arrayBuffer());
+        if (b.length >= 1000 && b[0] === 0xff && b[1] === 0xd8) {
+          /* 全黑启动帧通常 4–5KB；先跳过明显空帧，避免每次盲解 150ms。 */
+          if (b.length >= 6000 || !decodedAny || elapsed >= 900) {
+            decodedAny = true;
+            const st = await grayStatsFromJpeg(b);
+            if (st && st.bright > 8 && st.contrast > 6) {
+              return { ok: true, ms: Date.now() - t0, ...st };
+            }
+          }
+        }
+      }
+    } catch { /* 未就绪就下一轮 */ }
+    const now = Date.now();
+    if (now - t0 >= maxMs) return { ok: false, ms: now - t0 };
+    await new Promise((r) => setTimeout(r, Math.min(stepMs, Math.max(0, maxMs - (Date.now() - t0)))));
+  }
 }
 
 export async function start(args) {
@@ -253,8 +317,9 @@ async function _start(args) {
           parts.push('⚠️ 投屏失败：' + String(lr?.text || '').split('\n')[0]);
         } else {
           parts.push('已把 ' + castPkg + ' 投到这块屏：' + String(lr?.text || '').split('\n')[0]);
-          // 给它一点时间渲染出第一帧，自检才有东西可查
-          await new Promise((res) => setTimeout(res, 1200));
+          // 给它一点时间渲染出第一帧；改为内容就绪轮询（最小250ms/最大1500ms），
+          // 不再固定盲等 1200ms；selfCheck 仍会真实检测黑屏，不掩盖故障。
+          await waitForFirstContent(r.displayId, { minMs: 250, maxMs: 1500, stepMs: 100 });
         }
       } catch (e) {
         parts.push('⚠️ 投屏失败：' + String(e?.message || e).slice(0, 60));
@@ -303,6 +368,8 @@ async function _start(args) {
       /* 总评必须把「未测」说出来，不能把没量到的当成通过。 */
       /* **清掉僵尸窗口。** 用户在 2026-11-22 报过「最小化了怎么又开一个」——
        * 反复建屏会留下端口已经失效的旧窗口。按当前有效端口白名单清理。 */
+      const _otherScreens = [...screenPorts.keys()].some((k) => Number(k) !== Number(r.displayId));
+      if (_otherScreens) {
       try {
         const valid = [...screenPorts.values()].filter((x) => x > 0);
         if (sc.port) valid.push(sc.port);
@@ -331,9 +398,10 @@ async function _start(args) {
           }
         }
       } catch { /* 清理失败不影响建屏结果 */ }
+      }
 
       const unm = sc.unmeasured || 0;
-      const skippedCount = sc.checks.filter((c) => c.skipped).length;
+      const skipped = sc.checks.filter((c) => c.skipped);
       if (sc.ok) {
       /* **建屏成功 = 一次任务完成 → 自动亮绿色。**
        * 用户要求「任务完成后来个提示完成了」，而且不用 AI 管这个颜色。
@@ -341,8 +409,19 @@ async function _start(args) {
       if (sc.ok) {
         try { void vd.flushAutoEdge('done')?.catch?.(() => {}); } catch { /* 光效失败不影响结果 */ }
       }
-        if (skippedCount > 0) {
-          parts.push('创建完成（屏幕还没有 App：' + skippedCount + ' 项画面检查已跳过；需要时用 vdisplay_launch 投一个 App）');
+        if (skipped.length > 0) {
+          const names = skipped.map((c) => c.name).join('、');
+          const nonOverlay = skipped.filter((c) => !/悬浮窗/.test(c.name));
+          const overlaySkipped = skipped.some((c) => /悬浮窗/.test(c.name));
+          if (!castPkg && nonOverlay.length) {
+            parts.push('创建完成（屏幕还没有 App：' + nonOverlay.map((c) => c.name).join('、')
+              + ' 已跳过' + (overlaySkipped ? '；悬浮窗可见也已跳过（无窗口模式）' : '')
+              + '；需要时用 vdisplay_launch 投一个 App）');
+          } else if (overlaySkipped && !nonOverlay.length) {
+            parts.push('创建完成（无窗口模式/headless：' + names + ' 已跳过；AI 仍可正常看屏）');
+          } else {
+            parts.push('创建完成（已跳过：' + names + '）');
+          }
         } else {
           parts.push(unm ? ('创建完成并自检通过 ✅（但有 ' + unm + ' 项没量到，见 ⚠️）')
                          : '创建完成并自检通过 ✅');
@@ -467,7 +546,8 @@ export async function autoRepair(checks, ctx = {}) {
           }
         } catch { /* 旧资源清不掉不影响重建 */ }
 
-        const r = await vd.start({});
+        /* 自检发现屏异常后的重建属于异常恢复，必须走深检，不能命中短 TTL 快路径。 */
+        const r = await vd.start({ forceCheck: true });
         if (r?.ok) {
           /* **重建后 displayId 变了，必须把新的带回去。**
            * 2026-11-22 复核抓到：原来自检复检仍用调用方传进来的旧 displayId，
@@ -788,6 +868,7 @@ export async function selfCheck(args = {}) {
   let bright = -1;
   let contrast = -1;   // 标准差：判断「是不是一片纯色」
   if (jpgLen > 1000) {
+    let tmp = '';
     try {
       const { execFile } = await import('node:child_process');
       const { promisify } = await import('node:util');
@@ -806,14 +887,33 @@ export async function selfCheck(args = {}) {
        * 亮度可能量到另一块屏的帧。
        */
       const py = 'import sys\nfrom PIL import Image\nim=Image.open(sys.argv[1]).convert("L").resize((32,32))\nd=list(im.getdata())\nn=len(d)\nm=sum(d)/n\nv=(sum((x-m)**2 for x in d)/n)**0.5\nprint(int(m), int(v))\n';
-      const tmp = '/tmp/dsh-selfcheck-' + process.pid + '.jpg';
+      tmp = shots.makeFramePath({ kind: 'probe', ext: 'jpg', pkg: 'selfcheck' });
       await run('bash', ['-c', 'curl -s --noproxy \'*\' -m 6 -o ' + tmp + ' http://127.0.0.1:' + port + '/frame.jpg'], { timeout: 10000 });
       const out = await run('python3', ['-c', py, tmp], { timeout: 15000 });
       const parts = String(out.stdout).trim().split(/\s+/);
       bright = Number(parts[0]);
       contrast = Number(parts[1]);
-      try { await run('rm', ['-f', tmp], { timeout: 3000 }); } catch { /* ignore */ }
     } catch { /* 算不出来就跳过这一项，不误判 */ }
+    finally {
+      if (tmp) {
+        try {
+          const { unlinkSync } = await import('node:fs');
+          const { resolve, relative, isAbsolute } = await import('node:path');
+          const root = resolve(String(shots.framesDir()));
+          const abs = resolve(tmp);
+          const rel = relative(root, abs);
+          if (!rel || rel.startsWith('..') || isAbsolute(rel)) {
+            console.error('[dsh-screen] 自检探针图不在管理目录内，拒绝删除：' + tmp);
+          } else {
+            unlinkSync(abs);
+          }
+        } catch (e) {
+          if (e?.code !== 'ENOENT') {
+            console.error('[dsh-screen] 清理自检探针图失败：' + String(e?.message || e).slice(0, 200));
+          }
+        }
+      }
+    }
   }
   /* **量不了就说量不了，不能算通过。**
    *
@@ -850,9 +950,13 @@ export async function selfCheck(args = {}) {
    *   窗口存在 → 位置在屏幕可见范围内 → 屏上是预期的那个 App。
    * 只数窗口数量是假阳性：窗口存在但被拖到屏幕外、或尺寸算成 0，照样会数到。
    */
+  const overlayWanted = wantId == null ? true : wantsOverlay(Number(wantId));
   let winCount = 0;
   let winVisible = false;
   let winEvidence = '';
+  if (!overlayWanted) {
+    pushSkipped('悬浮窗可见', '无窗口模式（headless），不检查悬浮窗');
+  } else {
   try {
     const { execFile } = await import('node:child_process');
     const { promisify } = await import('node:util');
@@ -916,6 +1020,7 @@ export async function selfCheck(args = {}) {
     if (winCount === 0) winVisible = false;
   } catch { winEvidence = '查询失败'; }
   push('悬浮窗可见', winVisible, winEvidence);
+  }
 
   /* ⑥ **屏上的 App 是不是我们投的那个。**
    *
@@ -1393,9 +1498,11 @@ export async function input(args) {
    * 现在：一次算好，所有 return 都带上；判断用 pkg 比对。
    */
   let _riskWarn = '';
+  let _preStatus = null;
   try {
     const cur = vd.getRiskAssessment ? vd.getRiskAssessment() : null;
-    const st0 = await vd.status().catch(() => null);
+    _preStatus = await vd.status().catch(() => null);
+    const st0 = _preStatus;
     /* 与 vd.js 用同一个解析：两套正则曾对同一条 dumpsys 给出不同包名，
      * 一个说「没评估」、另一个照常执行（2026-12-05 查到的多因之一）。 */
     const onScreenPkg = vd.parseFocusPkg ? vd.parseFocusPkg(st0 && st0.focusedApp) : '';
@@ -1440,7 +1547,9 @@ export async function input(args) {
   if ((args?.x != null || args?.y != null) && _lastShotImgW > 0) {
     try {
       const _sx = Number(args.x), _sy = Number(args.y);
-      const _dw = Number((await vd.status()).width) || 0;
+      let _dw = 0;
+      try { if (_preStatus && Number(_preStatus.displayId) === Number(vd.getActive?.()?.displayId)) _dw = Number(_preStatus.width) || 0; } catch {}
+      if (!_dw) _dw = Number((await vd.status()).width) || 0;
       const _looksLikeImagePx = _dw > _lastShotImgW
         && (Number.isFinite(_sx) ? _sx <= _lastShotImgW : true)
         && (Number.isFinite(_sy) ? _sy <= _lastShotImgH : true);
@@ -1454,7 +1563,7 @@ export async function input(args) {
     } catch { /* 查不到就不提醒 */ }
   }
 
-  const r = await vd.input(kind, args || {});
+  const r = await vd.input(kind, { ...(args || {}), ...(_preStatus ? { __preStatus: _preStatus } : {}) });
 
   /* **记下这次动作**（2026-12-01 加；2026-12-03 移到连拍之前）。
    * vdisplay_burst / 自动连拍要用它画落点十字、写标签、定位「操作时刻」。
@@ -1490,7 +1599,14 @@ export async function input(args) {
      * 代价：它内部先等 700ms 让点击后的帧进入缓冲，再解码 9 帧（约 350ms），比单张截图慢。
      * 连拍失败（解码器起不来 / 没有视频流 / 抓帧失败）就退回单张截图 —— 这一步不能什么都不返回。
      */
-    const burst = await burstCapture({});
+    const _burstCtx = {};
+    if (r.frameSettled === true) _burstCtx.__alreadySettled = true;
+    if (r.displayId != null) _burstCtx.__displayId = r.displayId;
+    else if (_preStatus && _preStatus.displayId != null) _burstCtx.__displayId = _preStatus.displayId;
+    let _fi0 = null;
+    try { if (_preStatus?.focusedApp && vd.parseFocusInfo) _fi0 = vd.parseFocusInfo(_preStatus.focusedApp); } catch { /* ignore */ }
+    _burstCtx.__focusInfo = _fi0 && _fi0.pkg ? _fi0 : { pkg: '', activity: '' };
+    const burst = await burstCapture(_burstCtx);
     if (burst.ok && burst.degraded && burst.path) {
       /* 降级成单帧：没有 9 格的字段，照实说，别打印 undefined。 */
       shotInfo = '\n' + String(burst.text || '');
@@ -1505,7 +1621,7 @@ export async function input(args) {
        * 418 是 token 甜点：42px 网格下 418 宽 = 10x22 格 = 220 token；
        * 540 宽 = 13x29 格 = 377 token（多 71%）。实测 418 宽文字仍可读。
        */
-      const shot = await vd.shot('/tmp', { width: Number(args?.width) || 418 });
+      const shot = await vd.shot(undefined, { width: Number(args?.width) || 418 });
       if (shot.ok) {
         shotInfo = shot.unchanged
           ? `\n画面：${shot.path}（和上次一样，可直接复用）`
@@ -1549,9 +1665,8 @@ export async function input(args) {
      * 抛异常被 catch 吞掉，整段永远不执行。
      */
     if (r.ok !== false) {
-      /* 查当前屏上是不是设置 App */
-      const _st2 = await vd.status().catch(() => null);
-      const _d = _st2?.displayId || r.displayId;
+      /* 查当前屏上是不是设置 App；displayId 复用本轮结果，不再重复 vd.status()。 */
+      const _d = r.displayId || _preStatus?.displayId;
       if (_d) {
         const _top = await vd.shell(
           `dumpsys activity activities 2>/dev/null | sed -n '/Display #${_d}/,/Display #/p' | grep -m1 topResumedActivity`
@@ -1590,6 +1705,7 @@ export async function input(args) {
    * 虚拟屏往往一点没变（changed=false），走的是下面那条提前 return。
    * 第一版把它写在了最后的正常 return 上，最该提示的场景反而不提示。
    */
+  const _degradeTip = r.degradeWarning ? ('\n' + String(r.degradeWarning)) : '';
   const _mainTip = (() => {
     try {
       if (r.mainChanged !== true) return "";
@@ -1601,7 +1717,7 @@ export async function input(args) {
     } catch { return ""; }
   })();
 
-  if (r.changed === false && r.hint) return { text: `${r.hint}\n（display=${r.displayId}，${kind} 已发出）${shotInfo}` + _riskWarn + _l3Warn  + _mainTip };
+  if (r.changed === false && r.hint) return { text: `${r.hint}\n（display=${r.displayId}，${kind} 已发出）${shotInfo}` + _riskWarn + _l3Warn  + _mainTip + _degradeTip };
   /* **被拦截 ≠ 注入失败。**
    *
    * 2026-11-28 审查指出：blocked 走 ok:false 那条分支会被显示成
@@ -1656,6 +1772,7 @@ export async function input(args) {
       const t = r.tactic;
       if (!t || !t.level) return "";
       const parts = ["风控 " + t.level];
+      if (t.humanMode) parts.push("human=" + t.humanMode + (t.human ? "（拟人）" : "（快）"));
       if (t.waitedMs > 0) parts.push("等待 " + Math.round(t.waitedMs) + "ms");
       if (t.size > 0) parts.push("落点散布 " + t.size);
       return "\n[" + parts.join(" · ") + "]";
@@ -1717,7 +1834,7 @@ export async function input(args) {
     }
   }
 
-  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _changedText + _thenInfo + _globalWarn + _coordWarn };
+  return { text: `已在 display=${r.displayId} 注入 ${kind}${tail}${shotInfo}` + _riskWarn + _tac + _l3Warn  + _mainTip + _degradeTip + _changedText + _thenInfo + _globalWarn + _coordWarn };
 }
 
 export async function shot(args) {
@@ -1749,7 +1866,7 @@ export async function shot(args) {
     const reqW = Number(args?.width) || 0;
     const defaultW = region ? Math.min(540, Math.max(240, Math.round(Number(region.w) || 540))) : 540;
     const outW = reqW || defaultW;
-    const r = await vd.shot(String(args?.dir || '/tmp'), {
+    const r = await vd.shot((args?.dir ? String(args.dir) : undefined), {
       width: outW,
       format: args?.format === 'png' ? 'png' : 'jpeg',
       cropPx,
@@ -1829,7 +1946,7 @@ export async function shot(args) {
 
 export async function mainShot(args) {
   const focus = await vd.mainFocus();
-  const r = await vd.mainShot(String(args?.dir || '/tmp'), {
+  const r = await vd.mainShot((args?.dir ? String(args.dir) : undefined), {
     width: Number(args?.width) || 540,
     format: args?.format === 'png' ? 'png' : 'jpeg',
   });
@@ -2217,13 +2334,16 @@ export async function verifyOverlayVisible(port) {
       };
     }
 
-    // ③ 截主屏看那个矩形有没有内容
+    // ③ 截主屏看那个矩形有没有内容（手机端临时图放 /data/local/tmp/dsh-shots，不经过相册）
     let bright = -1;
+    let tmp = '';
+    let remoteVerify = '';
     try {
-      const tmp = '/tmp/dsh-verify-overlay-' + process.pid + '.png';
-      await run('adb', ['-s', target, 'shell', 'screencap -p /sdcard/dsh-verify.png'],
+      tmp = shots.makeFramePath({ kind: 'probe', ext: 'png', pkg: 'verify' });
+      remoteVerify = shots.remotePath(shots.remoteName('verify', 'png'));
+      await run('adb', ['-s', target, 'shell', `${shots.remoteMkdirCmd()}; screencap -p ${remoteVerify}`],
         { timeout: 12000 });
-      await run('adb', ['-s', target, 'pull', '/sdcard/dsh-verify.png', tmp],
+      await run('adb', ['-s', target, 'pull', remoteVerify, tmp],
         { timeout: 15000 });
       const py = [
         'import sys',
@@ -2241,8 +2361,13 @@ export async function verifyOverlayVisible(port) {
         String(x0), String(y0), String(w0), String(h0)], { timeout: 15000 });
       const pp = String(out.stdout || '').trim().split(/\s+/);
       if (pp.length >= 1) bright = Number(pp[0]);
-      try { await run('rm', ['-f', tmp], { timeout: 3000 }); } catch { /* ignore */ }
     } catch { /* 截图失败不当作故障，只在证据里说明 */ }
+    finally {
+      if (remoteVerify) {
+        try { await run('adb', ['-s', target, 'shell', `rm -f ${remoteVerify}`], { timeout: 5000 }); } catch { /* ignore */ }
+      }
+      if (tmp) { try { await run('rm', ['-f', tmp], { timeout: 3000 }); } catch { /* ignore */ } }
+    }
 
     if (bright >= 0) {
       if (bright > 3) {
@@ -2738,6 +2863,8 @@ export async function streamStart(args) {
     r = await stream.start({ sfId: s.sfId, displayId: s.displayId, fps, width, focusedApp: focus });
     if (!r.ok) return { text: `推流启动失败：${r.hint}` };
     try { screenPorts.set(Number(s.displayId), r.port); } catch { /* ignore */ }
+    /* 慢路径同样把实际推流端口给边缘/状态文件，避免边光效路由落空。 */
+    try { vd.setFramesrvPort(r.port); } catch { /* ignore */ }
   } else {
     // **登记外部后端**，让 stream.js 的 writeState 也报 framesrv 的端口
     try { stream.setExternalBackend(fast.port, 'imagereader'); } catch { /* ignore */ }
@@ -2937,7 +3064,7 @@ export async function text(args) {
   const fresh = args?.fresh === true;
 
   // 拿一张原生分辨率的截图（OCR 要在原生尺度上跑，缩小会丢小字）
-  const shot = await vd.shot(String(args?.dir || '/tmp'), {
+  const shot = await vd.shot((args?.dir ? String(args.dir) : undefined), {
     width: Math.min(1080, Math.max(360, st.width || 720)),
     format: 'png',
   });
@@ -3015,7 +3142,7 @@ export async function findText(args) {
   const st = await vd.status();
   if (!st.running) return { ok: false, text: '虚拟屏没在运行。先 vdisplay_start。' };
   const ocr = await import('./ocr.js');
-  const shot = await vd.shot(String(args?.dir || '/tmp'), {
+  const shot = await vd.shot((args?.dir ? String(args.dir) : undefined), {
     width: Math.min(1080, Math.max(360, st.width || 720)), format: 'png',
   });
   if (!shot.ok) return { ok: false, text: `截图失败：${shot.hint}` };
@@ -3590,7 +3717,7 @@ async function grabFullPng() {
   if (!st || !st.displayId) {
     return { ok: false, hint: '虚拟屏没在运行。先 vdisplay_start 建屏，再调这个工具。' };
   }
-  const shot = await vd.shot('/tmp', { width: 1080, format: 'png' });
+  const shot = await vd.shot(undefined, { width: 1080, format: 'png' });
   if (!shot.ok) return { ok: false, hint: `截图失败：${shot.hint}` };
   return { ok: true, path: shot.path, width: shot.width, height: shot.height };
 }
@@ -4810,17 +4937,19 @@ let _lastShotImgH = 0;
 async function burstFallbackShot(reason, args) {
   try {
     const s = await shot({
-      dir: '/tmp',
       width: Number(args?.width) || 418,
       ...(args?.region ? { region: args.region } : {}),
     });
     const txt = String(s?.text || '');
     /* 截图也可能失败（例如 adb 掉线）。别把失败包成 ok:true 骗调用方。 */
-    if (!txt || txt.startsWith('截图失败') || !txt.includes('/tmp/')) {
+    if (!s?.path || !txt || txt.startsWith('截图失败')) {
       return { text: `9 格拼图不可用（${reason}），单张截图也失败：${txt.slice(0, 120)}`, ok: false, fallback: 'vdisplay_shot' };
     }
+    const pinnedNote = args?.pinned === true
+      ? '\n（已降级为单张截图，未写入拼图元数据，pinned 未生效）'
+      : '';
     return {
-      text: `（9 格拼图不可用：${reason}；已自动降级为单张截图，这是静止的单帧，没有操作前后对比）\n` + txt,
+      text: `（9 格拼图不可用：${reason}；已自动降级为单张截图，这是静止的单帧，没有操作前后对比）${pinnedNote}\n` + txt,
       ok: true,
       path: s?.path,
       fallback: 'vdisplay_shot',
@@ -4845,22 +4974,19 @@ export async function burstCapture(args) {
    */
   const o = args || {};
   try {
-    /* **必须先启动解码器**，不然没有视频缓冲可用 */
-    const live = await vd.startLive({ quality: Number(args?.quality) || 5 });
-    if (!live || live.ok === false) {
-      return await burstFallbackShot('视频解码器起不来：' + String(live?.hint || '未知原因'), args);
-    }
     const videoMod = await import('./video.js');
-    /* **优先用 DisplayHost 的 H.265 流**（2026-12-02 加）。
+    /* **优先用 DisplayHost 的 H.265 流**（2026-12-02 加，2026-12-23 延后 startLive）。
      *
      * 新架构下屏是 DisplayHost 建的，它的编码器一直在跑，
      * 直接取 /stream.h265 比走 scrcpy 的 videoReader 更直接，
-     * 而且不依赖 scrcpy 进程。
+     * 而且不依赖 scrcpy 进程——没必要在走 H.265 前白起一次 H.264 解码器。
      *
-     * 降级：DisplayHost 不可用（老架构 / 已退出）时才用 videoReader。
+     * 降级：DisplayHost 不可用或取流失败时，再启动 H.264 live 解码器回退。
      */
     let st = null;
     let _srcKind = 'h264';
+    let _curDisplay = Number(vd.getActive?.()?.displayId) || 0;
+    let _focusInfo = vd.getFocusInfo ? vd.getFocusInfo() : { pkg: '', activity: '' };
     try {
       const dh = await import('./disphost.js');
       const running = await dh.isRunning();
@@ -4874,11 +5000,26 @@ export async function burstCapture(args) {
          * 现在：先等 700ms（约 2-6 帧），让点击后的画面进入缓冲。
          * 代价 0.7 秒，换来完整的「前/中/后」三段。
          */
-        const _waitMs = Number(o.settleMs) || 700;
+        /* 自动连拍时 input 已经做过帧驱动等待（且画面已变化），这里只补一小段让 post 帧进缓冲；
+         * 单独 vdisplay_burst 仍保留 700ms 安全默认。 */
+        const _waitMs = Number(o.settleMs) || (o.__alreadySettled === true ? 220 : 700);
         if (_waitMs > 0) await new Promise((r2) => setTimeout(r2, _waitMs));
         /* **必须把当前屏号传下去**（2026-12-09）：不传时宿主会拒绝，
-         * 传错时返回 409 —— 这是防止把用户主屏当虚拟屏返回给 AI 的关键。 */
-        const _curDisplay = Number((await vd.status().catch(() => null))?.displayId) || 0;
+         * 传错时返回 409 —— 这是防止把用户主屏当虚拟屏返回给 AI 的关键。
+         * 顺带复用这次 status 的 focusedApp 写元数据，不再额外跑 adb。 */
+        /* 调用方（tools.input）已经把这轮 displayId/焦点传进来时不再额外跑 status；
+         * 单独 vdisplay_burst 仍实时查一次。 */
+        if (o.__focusInfo && typeof o.__focusInfo === 'object') {
+          if (o.__displayId != null) _curDisplay = Number(o.__displayId) || _curDisplay;
+          if (o.__focusInfo.pkg) _focusInfo = { pkg: o.__focusInfo.pkg, activity: o.__focusInfo.activity || '' };
+        } else {
+          const _stVd = await vd.status().catch(() => null);
+          _curDisplay = Number(_stVd?.displayId) || _curDisplay;
+          if (_stVd?.focusedApp && vd.parseFocusInfo) {
+            const _fi = vd.parseFocusInfo(_stVd.focusedApp);
+            if (_fi.pkg) _focusInfo = _fi;
+          }
+        }
         const r = await dh.streamH265(4000, null, _curDisplay);   // 取最近 4 秒
         if (r.ok && r.buf && r.buf.length > 100) {
           st = r.buf;
@@ -4895,6 +5036,10 @@ export async function burstCapture(args) {
       + ' srcKind=' + _srcKind);
 
     if (!st) {
+      const live = await vd.startLive({ quality: Number(args?.quality) || 5 });
+      if (!live || live.ok === false) {
+        return await burstFallbackShot('视频解码器起不来：' + String(live?.hint || '未知原因'), args);
+      }
       st = vd.videoReader();
       _srcKind = 'h264';
     }
@@ -4904,8 +5049,12 @@ export async function burstCapture(args) {
 
     const cols = Number(o.cols) || 3;
     const rows = Number(o.rows) || 3;
-    /* 默认 198：用户反馈 138 太糊，500 token 预算下 198 最合适 */
-    const cellWidth = Number(o.cellWidth) || Number(o.width) || 198;
+    /* 默认竖屏 198（用户反馈 138 太糊，500 token 预算下最合适）；
+     * 横屏 cellHeight 只有竖屏的一半不到，改用 320 让标注和文字读得清。 */
+    const _aw = Number(vd.getActive?.()?.width) || 0;
+    const _ah = Number(vd.getActive?.()?.height) || 0;
+    const _landscape = _aw > 0 && _ah > 0 && _aw > _ah;
+    const cellWidth = Number(o.cellWidth) || Number(o.width) || (_landscape ? 320 : 198);
 
     /* 动作信息：要么调用方显式给，要么从上一次 input 自动继承 */
     let action = o.action || null;
@@ -4926,6 +5075,13 @@ export async function burstCapture(args) {
        * 必须从活动上下文拿真实尺寸（上一版写成 st.width，等于没改）。 */
       width: _srcKind === 'h265' ? (Number(vd.getActive()?.width) || 720) : undefined,
       height: _srcKind === 'h265' ? (Number(vd.getActive()?.height) || 1592) : undefined,
+      displayId: _curDisplay,
+      pkg: _focusInfo.pkg || '',
+      activity: _focusInfo.activity || '',
+      label: o.label != null ? String(o.label) : (action?.label || ''),
+      sourceKind: _srcKind,
+      pinned: o.pinned === true,
+      ...(o.out ? { out: String(o.out) } : {}),
     });
     if (!r.ok) {
       return await burstFallbackShot(`抓帧失败：${r.hint || '未知'}`, args);
@@ -4938,13 +5094,13 @@ export async function burstCapture(args) {
       `覆盖最近约 ${(ms / 1000).toFixed(1)} 秒（${r.frames} 个包，${Math.round(r.fps)} fps）`,
       '',
       '**怎么读这张图**：',
-      '· 每格左上角 = 相对「操作时刻」的毫秒数（负数是操作前）',
-      '· 每格右上角 = 阶段（点击前/点击中/点击后）+ 序号',
+      '· 每格下方标签左侧 = 相对「操作时刻」的有符号毫秒数（负数是操作前，正数是操作后）',
+      '· 每格下方标签右侧 = 阶段（BEFORE=点击前 / NOW=点击中 / AFTER=点击后）',
       '· 格子边框颜色也区分阶段：蓝=前 黄=中 绿=后',
       '· 红色十字 = 点了哪里；青色→红色虚线 = 滑动轨迹',
-      '· 底部标签 = 这次做了什么',
+      '· 标签均独立在画面下方，不遮挡 App 内容',
       '',
-      '用 read_image 打开看。默认 cellWidth=198（约 594×1386 ≈ 495 token）；要更清楚传 210（约 525 token），更省可传 168。',
+      '用 read_image 打开看。默认竖屏 cellWidth=198、横屏=320（约 500 token 上下）；要更清楚可传 210（竖屏），更省可传 168。',
     ];
     if (!action) {
       lines.push('', '（这次没有动作信息，所以图上没有轨迹标记。'
@@ -4954,6 +5110,8 @@ export async function burstCapture(args) {
       text: lines.join('\n'),
       ok: true,
       path: r.path,
+      ...(r.metaPath ? { metaPath: r.metaPath } : {}),
+      ...(Array.isArray(r.cellOffsetsMs) ? { cellOffsetsMs: r.cellOffsetsMs } : {}),
       cells: r.cells,
       canvasW: r.canvasW,
       canvasH: r.canvasH,
@@ -5014,7 +5172,7 @@ export async function screenRelease(args) {
 
 export async function liveShot(args) {
   const r = await vd.liveShot({
-    dir: String(args?.dir || '/tmp'),
+    dir: (args?.dir ? String(args.dir) : undefined),
     width: Number(args?.width) || 0,
   });
   if (!r.ok) {
@@ -5100,7 +5258,7 @@ export async function roi(args) {
  * A 正常 / B? 疑似受保护 / C 整屏黑 / A? 误报纠正
  */
 export async function probeSecure(args) {
-  const r = await vd.probeSecure({ dir: String(args?.dir || '/tmp') });
+  const r = await vd.probeSecure({ dir: (args?.dir ? String(args.dir) : undefined) });
   if (!r.ok) return { text: `黑屏探针失败：${r.hint || '未知'}`, ok: false, hint: r.hint };
   return {
     // **text 必填**（out() 的 schema 要求），少了模型拿到空结果

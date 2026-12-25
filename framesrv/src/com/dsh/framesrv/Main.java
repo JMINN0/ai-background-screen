@@ -67,6 +67,9 @@ public class Main {
     static volatile int outWidth = 400;
     static volatile int srcW = 720, srcH = 1592;   // volatile：/status 在连接线程里读
 
+    static final int MAX_HTTP_CONCURRENCY = 32;
+    static final AtomicInteger ACTIVE_HTTP = new AtomicInteger(0);
+
     static ImageReader reader;
     static VirtualDisplay vd;
     static volatile byte[] latest = null;
@@ -657,7 +660,7 @@ public class Main {
 
         // ===== HTTP 服务器 =====
         try {
-            final ServerSocket ss = new ServerSocket(port, 8, java.net.InetAddress.getByName("127.0.0.1"));
+            final ServerSocket ss = new ServerSocket(port, 32, java.net.InetAddress.getByName("127.0.0.1"));
             System.out.println("HTTP_OK port=" + port);
             new Thread(new Runnable() {
                 public void run() {
@@ -669,7 +672,28 @@ public class Main {
                             // Nagle 会把小包攒着等 ACK，加上对端延迟确认，
                             // 单帧能多出 40-200ms —— 用户实测「延迟很多」就是这个。
                             try { s.setTcpNoDelay(true); } catch (Throwable t0) { }
-                            new Thread(new Runnable() { public void run() { handle(s); } }).start();
+                            if (ACTIVE_HTTP.incrementAndGet() > MAX_HTTP_CONCURRENCY) {
+                                ACTIVE_HTTP.decrementAndGet();
+                                try {
+                                    s.setSoTimeout(2000);
+                                    OutputStream os = s.getOutputStream();
+                                    os.write("HTTP/1.1 503 Busy\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".getBytes());
+                                    os.flush();
+                                } catch (Throwable ignore) { }
+                                try { s.close(); } catch (Throwable ignore) { }
+                                continue;
+                            }
+                            try {
+                                new Thread(new Runnable() {
+                                    public void run() {
+                                        try { handle(s); }
+                                        finally { ACTIVE_HTTP.decrementAndGet(); }
+                                    }
+                                }).start();
+                            } catch (Throwable spawnErr) {
+                                ACTIVE_HTTP.decrementAndGet();
+                                try { s.close(); } catch (Throwable ignore) { }
+                            }
                         } catch (Throwable t) { return; }
                     }
                 }
@@ -996,7 +1020,7 @@ public class Main {
                 // 之后一直收推送。120 秒后 lastFetchAt 过期 → running 变 false
                 // → 悬浮窗自己 stopSelf 退出（实机玩 MC 时踩到的）。
                 boolean alive = !mjpegClients.isEmpty()
-                        || (System.currentTimeMillis() - lastFetchAt) < IDLE_EXIT_MS;
+                        || (System.currentTimeMillis() - Math.max(lastFetchAt, createdAt)) < IDLE_EXIT_MS;
                 // **屏没了就直接退出**，别再吐冻结的最后一帧
                 if (displayState() == DISP_DEAD) {
                     System.out.println("DISPLAY_GONE display=" + displayId);

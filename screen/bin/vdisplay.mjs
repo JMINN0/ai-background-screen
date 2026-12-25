@@ -251,7 +251,7 @@ async function call(action, args = {}, clientId = 'cli') {
         }
         if (action === 'mainShot') {
           const vd = await import('../src/vd.js');
-          return await vd.mainShot(args?.dir || '/tmp');
+          return await vd.mainShot(args?.dir);
         }
         if (action === 'shot' || action === 'text') {
           return { ok: false, hint: `命令「${action}」需要运行中的 daemon；当前没有 daemon。为避免抢占其它宿主的屏，不会自动拉起 daemon。` };
@@ -299,6 +299,7 @@ const USAGE = `vdisplay —— 操作一块用户看不见的虚拟屏
   vdisplay launch <包名> [Activity]
   vdisplay shot [--out 路径] [--width 540] [--format jpeg|png]
                  [--rx 0 --ry 1200 --rw 720 --rh 392] 只看一块并放大
+  vdisplay doctor [--json]      上手体检（只读，不启动 daemon，不修改设备）
   vdisplay text [--minconf 0.45] [--maxlines 80] [--fresh]
                 读屏文字（OCR），带 nx/ny 坐标，0 图片 token
   vdisplay main-shot [--out 路径]
@@ -490,6 +491,15 @@ async function main() {
     const st = await readDaemon();
     const alive = st ? await ping(st.port) : false;
     console.log(alive ? `守护进程在跑：pid ${st.pid}，端口 ${st.port}` : '守护进程没在跑。');
+    return;
+  }
+
+  if (cmd === 'doctor') {
+    const { runDoctor, renderDoctor } = await import('../src/doctor.js');
+    const report = await runDoctor({ env: process.env });
+    if (wantJson) process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    else process.stdout.write(`${renderDoctor(report)}\n`);
+    if (!report.ok) process.exitCode = 1;
     return;
   }
 

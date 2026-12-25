@@ -49,6 +49,8 @@ import { homedir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { adbTarget } from './target.js';
+import * as shots from './shots.js';
+import * as human from './human.js';
 
 const pexec = promisify(execFile);
 const ADB = process.env.ADB_BIN || 'adb';
@@ -148,6 +150,13 @@ export async function adb(args, timeout = 30000) {
   } catch (e) {
     const out = typeof e.stdout === 'string' ? e.stdout : '';
     const err = typeof e.stderr === 'string' && e.stderr ? e.stderr : String(e.message || e);
+    /* 只有真正的 adb/传输错误才清快缓存；grep 无匹配等正常非零退出不能误杀。
+     * 例如 `... | grep x` 没命中会 exit 1 且 stderr 为空。 */
+    const _emsg = `${err}\n${out}\n${String(e?.message || '')}`;
+    if (e?.code === 'ENOENT' || e?.killed || e?.signal
+        || /device\s+\S+\s+not found|device offline|unauthorized|no devices\/emulators found|protocol fault|cannot connect to daemon|failed to connect|connection refused|broken pipe|ECONN|ETIMEDOUT|timed out|\badb: error:/i.test(_emsg)) {
+      invalidateFastReuse('adb-error');
+    }
     return { ok: false, out, err };
   }
 }
@@ -580,45 +589,6 @@ function clearPersistedStateUnlocked() {
  *
  * forget() 当时清了 region，stop() 没清，两处不一致本身就是 bug 的温床。
  */
-/**
- * 清理 /tmp 里过期的截图。
- *
- * **为什么必须有**：每次截图写一个 vd-<时间戳>.png（720×1592 约 1-1.5MB），
- * 从不删除。`/tmp` 在 proot 里是 tmpfs —— 占的是内存。
- * 几十次视觉调用后就是几十上百 MB 常驻，用户只看到"内存怎么越来越少"。
- *
- * 策略：每次截图后顺手清一次，只留最近 20 个、且删除超过 10 分钟的。
- * 同步操作很快（一个目录枚举 + 若干 unlink），不影响截图延迟。
- */
-let lastJanitorAt = 0;
-function cleanShotDir(dir = '/tmp') {
-  const now = Date.now();
-  if (now - lastJanitorAt < 30_000) return;   // 最多 30 秒清一次
-  lastJanitorAt = now;
-  try {
-    const names = readdirSync(dir).filter((f) => /^(vd|main)-\d+\.png$/.test(f));
-    if (names.length <= 20) {
-      // 数量不多时只删超龄的
-      for (const f of names) {
-        try {
-          const st2 = statSync(`${dir}/${f}`);
-          if (now - st2.mtimeMs > 600_000) rmSync(`${dir}/${f}`, { force: true });
-        } catch { /* ignore */ }
-      }
-      return;
-    }
-    // 按名字里的时间戳排序（就是生成顺序），删最老的
-    const sorted = names.slice().sort((a, b) => {
-      const ta = Number((a.match(/(\d+)\.png$/) || [])[1] || 0);
-      const tb = Number((b.match(/(\d+)\.png$/) || [])[1] || 0);
-      return ta - tb;
-    });
-    for (const f of sorted.slice(0, sorted.length - 20)) {
-      try { rmSync(`${dir}/${f}`, { force: true }); } catch { /* ignore */ }
-    }
-  } catch { /* 清理失败不影响截图 */ }
-}
-
 function resetShotBasis() {
   state.lastShotHash = null;
   state.lastShotPath = null;
@@ -659,6 +629,9 @@ function makeState() {
   lastShotH: 0,
   lastShotRegion: null,
   lastShotCacheKey: null,
+  lastPkg: '',
+  lastActivity: '',
+  lastFocus: '',
   logPath: null,
   lastInputAt: 0,
   framesrvPort: null,
@@ -695,7 +668,12 @@ function makeState() {
   // hwcPrev 记的是开启前的原值，hwcChanged 表示这次是不是我们改的——只恢复自己改过的。
   hwcPrev: null,
   hwcChanged: false,
-    lastSizeCheckAt: 0,
+  lastSizeCheckAt: 0,
+  lastSizeDisplayId: null,
+  /* 短 TTL 复用缓存：10 秒内已验证屏与编码器仍活着，避免每次 input/shot/text 重复全套 dumpsys。
+   * stop()/forget()/markLost()/adb 失败/显式 forceCheck 立即失效。 */
+  fastReuseAt: 0,
+  fastReuseMeta: null,
 };
 }
 
@@ -824,6 +802,7 @@ export async function restartEncoder() {
   if (_restarting) return _restarting;
   _restarting = (async () => {
   let _videoMod = null;
+  invalidateFastReuse('restartEncoder');
   const did = Number(state.displayId);
   if (!did) return { ok: false, why: '没有屏，无从重启编码器' };
 
@@ -936,9 +915,61 @@ export async function restartEncoder() {
   return _restarting;
 }
 
-export async function start({ width = 0, height = 0, dpi = 320, systemDecorations = false, orientation = 'auto', hwc = 'auto', maxFps = 60, imePolicy = 'hide' } = {}) {
-  // 记下调用方有没有显式传尺寸 —— square 分支靠它决定用默认值还是尊重传入值
+const FAST_REUSE_TTL_MS = 10_000;
+
+/** 清掉短 TTL 快速复用缓存。任何 stop/错误/丢屏都必须调用。 */
+function invalidateFastReuse(reason = '') {
+  try {
+    if (state.fastReuseAt || state.fastReuseMeta) {
+      state.fastReuseAt = 0;
+      state.fastReuseMeta = null;
+    }
+  } catch { /* ignore */ }
+}
+
+function _rememberFastReuse(meta) {
+  try {
+    state.fastReuseAt = Date.now();
+    state.fastReuseMeta = meta && typeof meta === 'object' ? { ...meta } : null;
+  } catch { /* ignore */ }
+}
+
+/** 仅在活跃屏、短 TTL 内且请求配置兼容时返回缓存结果；任何不确定都返回 null 走深检。 */
+function _tryFastReuse(o = {}) {
+  try {
+    if (!state || !state.displayId || !state.fastReuseAt || !state.fastReuseMeta) return null;
+    if (o.forceCheck === true || o.fresh === true || state.needsRecovery) return null;
+    if (Date.now() - state.fastReuseAt > FAST_REUSE_TTL_MS) { invalidateFastReuse('ttl'); return null; }
+    const m = state.fastReuseMeta;
+    if (!m.ok || Number(m.displayId) !== Number(state.displayId) || !m.controlChannel) return null;
+    if (!Array.isArray(state.sockets) || state.sockets.length < 2) return null;
+    if (o.width || o.height) return null;           // 显式尺寸走原来的复用/配置不一致检查
+    if (Number(o.dpi || 320) !== Number(state.dpi || 320)) return null;
+    if (o.systemDecorations !== undefined && Boolean(o.systemDecorations) !== Boolean(state.systemDecorations)) return null;
+    if (o.hwc !== undefined && o.hwc !== 'auto' && String(o.hwc) !== String(state.hwc)) return null;
+    if (Number(o.maxFps ?? 60) !== Number(state.maxFps ?? 60)) return null;
+    if (String(o.imePolicy || 'hide') !== String(state.imePolicy || 'hide')) return null;
+    const ori = o.orientation || 'auto';
+    if (ori === 'landscape' && !(state.width > state.height)) return null;
+    if (ori === 'portrait' && !(state.height > state.width)) return null;
+    if (ori === 'square' && state.width !== state.height) return null;
+    return {
+      controlChannel: true, ok: true, displayId: state.displayId, sfId: state.sfId, reused: true,
+      width: state.width, height: state.height,
+      canHost: !!m.canHost, flags: m.flags || '', hwc: !!m.hwc,
+      configMismatch: null, fastReuse: true,
+    };
+  } catch { return null; }
+}
+
+export async function start({ width = 0, height = 0, dpi = 320, systemDecorations = false, orientation = 'auto', hwc = 'auto', maxFps = 60, imePolicy = 'hide', forceCheck = false, fresh = false } = {}) {
   const explicitSize = width > 0 && height > 0;
+  /* 10 秒内验证过的活跃屏直接复用缓存，跳过 wm size/僵尸扫描/alive/dhStatus/fl/fsync/ps。
+   * forceCheck/fresh 或参数不匹配时走原来的深检路径。 */
+  const _fast = _tryFastReuse({ width, height, dpi, systemDecorations, orientation, hwc, maxFps, imePolicy, forceCheck, fresh });
+  if (_fast) return _fast;
+  invalidateFastReuse('deep-start');
+  try { shots.maybePruneShots(); } catch { /* 清理失败不影响建屏 */ }
 
   // **尺寸自动探测**：不传 width/height 时按物理屏比例生成同比例的虚拟屏。
   // 虚拟屏是合成的（scrcpy new_display），跟物理屏大小无关，但比例会影响 App 的
@@ -1173,6 +1204,12 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
         };
       }
 
+    const _flagsStr = (fl.match(/FLAG_[A-Z_]+/g) || []).join(' ');
+    const _canHostR = (/FLAG_OWN_CONTENT_ONLY/.test(fl) && /FLAG_OWN_FOCUS/.test(fl))
+      || Boolean(state.launchedPkgs && state.launchedPkgs.length);
+    const _hwcR = (await shell('getprop debug.sf.enable_hwc_vds').catch(() => '')).trim() === '1';
+    _rememberFastReuse({ ok: true, displayId: state.displayId, controlChannel: ctrlOk,
+      canHost: _canHostR, flags: _flagsStr, hwc: _hwcR });
     return {
         controlChannel: ctrlOk,
         ok: true, displayId: state.displayId, sfId: state.sfId, reused: true,
@@ -1190,12 +1227,9 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
          * 没有的话不武断说"不能"，而是看屏上有没有正在跑的任务。**
          * 有任务 = 能托管（这是最直接的证据）。
          */
-        canHost: (/FLAG_OWN_CONTENT_ONLY/.test(fl) && /FLAG_OWN_FOCUS/.test(fl))
-          || Boolean(state.launchedPkgs && state.launchedPkgs.length),
-        flags: (fl.match(/FLAG_[A-Z_]+/g) || []).join(' '),
-        // 复用分支以前不返回 hwc，调用方只能当'未开启'，于是一个 HWC 开着的屏
-        // 会被报成'3D 游戏会黑屏'；实际开没开要看真实属性，不是猜。
-        hwc: (await shell('getprop debug.sf.enable_hwc_vds').catch(() => '')).trim() === '1',
+        canHost: _canHostR,
+        flags: _flagsStr,
+        hwc: _hwcR,
         // 配置和请求不一致时明确告诉调用方，不要假装按请求建了
         configMismatch: diff.length ? diff.join('；') : null,
       };
@@ -1204,6 +1238,12 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     // 或者是调用方明确要换配置。清干净重来，别继续报"已就绪"骗调用方。
     forget('旧屏已失效，重建');
   }
+
+  /* 新屏（或失效后重建）不继承旧 App 的焦点缓存；复用分支保留现有缓存，
+   * 避免 shot() 复用屏时把刚拿到的包名清成 unknown。stop() 也会清一次。 */
+  state.lastPkg = '';
+  state.lastActivity = '';
+  state.lastFocus = '';
 
   const jar = await ensureJar();
   if (!jar.ok) return { ok: false, hint: jar.hint };
@@ -1777,6 +1817,11 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     savePersistedState();
   }
 
+  const _flagsNew = (flags.match(/FLAG_[A-Z_]+/g) || []).join(' ');
+  const _hwcNew = state.hwcChanged || state.hwcPrev === '1';
+  _rememberFastReuse({ ok: true, displayId: state.displayId,
+    controlChannel: Boolean(state.sockets && state.sockets.length >= 2),
+    canHost, flags: _flagsNew, hwc: _hwcNew });
   return {
     ok: true,
       /* **把恢复结果带出去**（2026-12-04 加）：tools.start() 要用它决定
@@ -1787,9 +1832,9 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
     sfId: state.sfId,
     canHost,
     width: state.width, height: state.height,
-    flags: (flags.match(/FLAG_[A-Z_]+/g) || []).join(' '),
+    flags: _flagsNew,
     // HWC 是否生效：true 表示这次的屏有硬件合成，3D 游戏能正常渲染
-    hwc: state.hwcChanged || state.hwcPrev === '1',
+    hwc: _hwcNew,
   };
 }
 
@@ -1806,7 +1851,8 @@ export async function start({ width = 0, height = 0, dpi = 320, systemDecoration
  */
 export function restoreHwcSync() {
   if (!state.hwcChanged) return false;
-  let target = process.env.ADB_TARGET || '127.0.0.1:5555';
+  let target = String(process.env.DSH_ADB_TARGET || '').trim()
+    || String(process.env.ADB_TARGET || '').trim() || '127.0.0.1:5555';
   try {
     const dir = process.env.DSH_ADB_STATE_DIR
       || join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'plugin-adb');
@@ -1828,6 +1874,8 @@ export function restoreHwcSync() {
 
 /** 销毁虚拟屏。 */
 export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) {
+  invalidateFastReuse('stop');
+  state.lastSizeCheckAt = 0; state.lastSizeDisplayId = null;
   const pkgList = [...(state.launchedPkgs || [])];
   const killed = [];
   /* **先立墓碑，再拆屏**（2026-12-04 对抗审查 H3）。
@@ -1845,46 +1893,28 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
     for (const pkg of pkgList) {
       // 硬保护：这些包杀了会直接影响用户（DSH 就是当前 App 本身）
       if (/^(io\.github\.ccch1mneyyy\.dsh_app|moe\.shizuku\.)/.test(pkg)) continue;
-      /* **App 已经跑在这块屏上时不要 force-stop。**
+      /* **用户正在主屏用的 App 不杀。**
        *
-       * 2026-11-21 事故：隔壁「热成像助手」对话反馈「调用一会摄像头就没了」。
-       * 查 logcat 是 com.jminno.thermal 每 2 分钟被 Force stopping 一次 ——
-       * 因为它每轮迭代都调 vdisplay_launch 想「刷新」屏，而这里无条件 force-stop，
-       * 把正在开相机的进程杀了。相机客户端跟着 cameraserver 一起断。
-       *
-       * force-stop 的初衷是防止「App 已在主屏后台 → am start --display 只把主屏任务
-       * 拉过来」那个坑。但如果它已经在那块虚拟屏上跑着，这个担心不成立，
-       * 直接 reuse 反而更安全（也保住了它的相机/连接/进度）。
-       */
-      const _onVd = await shell(`dumpsys window displays 2>/dev/null | grep -A30 "mDisplayId=${state.displayId}" | grep -c "${pkg}"`);
-      const _alreadyThere = Number(String(_onVd).trim()) > 0;
-      if (!_alreadyThere) {
-        /* **绝不动用户正在主屏用的 App**（2026-12-02 修，用户实测踩到）。
-           *
-           * 用户现象：「在 YouTube 看视频时，视频莫名变成官方最小化窗口」。
-           *
-           * 根因：`am force-stop <pkg>` 是**整包级**的 ——
-           * 一个 App 只有一个进程，主屏和虚拟屏共享它。
-           * 所以清理虚拟屏上的 App 时，会把主屏上正在看的那份一起杀掉，
-           * 系统于是把视频转成 PiP 小窗（YouTube 的行为），
-           * 或者干脆退回桌面。
-           *
-           * 修法：先查主屏当前前台，如果是同一个包，**跳过 force-stop**。
-           * 代价是虚拟屏上残留那个 App —— 但比骚扰用户好得多。
-           */
-        let _mainPkgNow = '';
-        try { _mainPkgNow = String(await mainFocus() || '').split('/')[0].trim(); } catch { /* ignore */ }
-        if (_mainPkgNow && _mainPkgNow === pkg) {
-          console.error(`[vd] 跳过 force-stop ${pkg} —— 用户正在主屏用它`);
-        } else {
-          await shell(`am force-stop ${pkg}`);
-          await sleep(600);
-          /* **只有真的执行了 force-stop 才算 killed**（2026-12-04）。
-           * 原来无论跳过与否都 push，于是「用户正在主屏用、故意没杀」的 App
-           * 也被报成 killed，和 stillRunning 自相矛盾。 */
-          killed.push(pkg);
-        }
+       * `am force-stop <pkg>` 是整包级的：主屏和虚拟屏共享进程，
+       * 用户在主屏看视频/剪视频时杀掉会把他的界面一起打没。
+       * 先查主屏当前前台，同一个包就跳过；否则这里已经是在销毁虚拟屏，
+       * 必须真杀，不能再因为 App 正跑在这块虚拟屏上而跳过（2026-12-25 修，
+       * 盲测里 forceStopApps:true 仍留下计算器）。 */
+      let _mainPkgNow = '';
+      try { _mainPkgNow = String(await mainFocus() || '').split('/')[0].trim(); } catch { /* ignore */ }
+      if (_mainPkgNow && _mainPkgNow === pkg) {
+        console.error(`[vd] 跳过 force-stop ${pkg} —— 用户正在主屏用它`);
+        continue;
       }
+      await shell(`am force-stop ${pkg}`);
+      await sleep(600);
+      /* force-stop 后进程可能还要一小会儿才退；短暂轮询，避免把残留误报成没杀。 */
+      for (let i = 0; i < 4; i++) {
+        const pid = await shell(`pidof ${pkg} 2>/dev/null || true`);
+        if (!String(pid || '').trim()) break;
+        await sleep(200);
+      }
+      killed.push(pkg);
     }
   }
   // 逐个包判断：以前只要有一个命中就把整个列表都报成"还在跑"（复核实测）。
@@ -2030,6 +2060,7 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
    *（2026-12-05 实测：daemon 停屏后 screens.json 里的旧条目还在）。 */
   if (closedDisplayId != null) { deleteMode(Number(closedDisplayId)).catch(() => {}); }
   state.displayId = null; state.sfId = null; state.scid = null; state.port = null;
+  state.lastPkg = ''; state.lastActivity = ''; state.lastFocus = '';
   resetShotBasis();             // **8 个字段一次清全**（原来只清 3 个，region 会漏）
   /* **关屏后不记住任何 App**（2026-12-20 主人反馈）：
    * 旧逻辑会把 launchedPkgs 存进 lastScreenPkgs，下次建屏时全部自动恢复；
@@ -2060,6 +2091,7 @@ export async function stop({ forceStopApps = false, ownPortOnly = false } = {}) 
   } catch { /* 没有墓碑或已坏，没关系 */ }
   /* 屏都销毁了，下一块屏是全新的会话，L3 警告应该重新算。 */
   try { clearL3Warned(); } catch { /* 不影响销毁 */ }
+  try { shots.maybePruneShots(); } catch { /* 清理失败不影响停屏 */ }
   return {
     ok: true,
     displayId: closedDisplayId,
@@ -2206,9 +2238,11 @@ async function refreshSfId(force = false) {
 async function refreshRealSize(force = false) {
   if (!state.displayId) return false;
   const now = Date.now();
-  if (!force && state.lastSizeCheckAt && (now - state.lastSizeCheckAt) < 2000) {
-    return false;   // 2 秒内查过了，直接用缓存值
+  if (!force && state.lastSizeDisplayId === state.displayId
+      && state.lastSizeCheckAt && (now - state.lastSizeCheckAt) < 10_000) {
+    return false;   // 同一块屏 10 秒内查过，直接用缓存值；切屏/stop 会清
   }
+  state.lastSizeDisplayId = state.displayId;
   state.lastSizeCheckAt = now;
   try {
     const out = await shell(`dumpsys window displays 2>/dev/null | grep -A2 "mDisplayId=${state.displayId} " | head -3`);
@@ -2257,6 +2291,8 @@ async function alive() {
 
 /** 状态不一致时，把内存状态清干净，免得后面每个工具都报假消息。 */
 function forget(reason) {
+  invalidateFastReuse('forget');
+  state.lastSizeCheckAt = 0; state.lastSizeDisplayId = null;
   // **清 hwcPrev 之前必须先恢复 HWC。** 上一版只清了记录，没恢复实际属性：
   // 重建时 getprop 还是 '1'，于是 hwcPrev 又被记成 '1'，stop 再写回 1，
   // 全局 debug.sf.enable_hwc_vds 就残到重启，原始值 '0' 永远丢了。
@@ -2371,6 +2407,10 @@ export async function status() {
    */
   const _rawErr = /^Command failed|^error:|^adb: error/i.test(String(rawApp || '').trim());
   const app = _rawErr ? '' : String(rawApp || '');
+  if (app) {
+    const _fi = parseFocusInfo(app);
+    if (_fi.pkg) { state.lastPkg = _fi.pkg; state.lastActivity = _fi.activity; state.lastFocus = app.trim(); }
+  }
   return {
     running: await alive(),
     displayId: state.displayId,
@@ -2444,6 +2484,7 @@ export async function displayHasContent(displayId) {
  * 而不是继续对着一个不存在的 displayId 操作。
  */
 export async function markLost() {
+  invalidateFastReuse('markLost');
   const lost = state.displayId;
   /* 别的进程正在主动关屏 → 这不是意外丢失（2026-12-04 对抗审查 H3）。
    * 墓碑 5 分钟内有效：进程中途崩掉也不会永久挡住真正的恢复。 */
@@ -2834,6 +2875,10 @@ export async function launch(pkg, activity, mode = 'move', uri = '') {
   globalThis.__vdMark && globalThis.__vdMark('launch:focus-polled');
   /* **必须定义**：替换 sleep(2000) 时这行被误删了，导致 launch 抛 ReferenceError。 */
   const landedOnVd = String(onVd || '').includes(pkg);
+  {
+    const _fi = parseFocusInfo(onVd);
+    if (_fi.pkg) { state.lastPkg = _fi.pkg; state.lastActivity = _fi.activity; state.lastFocus = String(onVd || '').trim(); }
+  }
 
   // 校验主屏
   const mainAfter = await mainFocus();
@@ -2989,8 +3034,8 @@ function sendControlRaw() {
 
 function sendControl(buf) {
   const ctl = state.sockets?.[1];
-  if (!ctl || ctl.destroyed) return false;
-  try { ctl.write(buf); return true; } catch { return false; }
+  if (!ctl || ctl.destroyed) { invalidateFastReuse('control-socket'); return false; }
+  try { ctl.write(buf); return true; } catch { invalidateFastReuse('control-write'); return false; }
 }
 
 let clipSequence = 0;
@@ -3031,7 +3076,7 @@ export function setClipboard(text) {
  *   · 要一张确定准确的定帧 → shot
  *
  * @param {object} [o]
- * @param {string} [o.dir='/tmp']  输出目录
+ * @param {string} [o.dir]  输出目录（默认 shots/frames）
  * @param {number} [o.width=0]     缩放宽度，0=原生
  * @returns {Promise<{ok:boolean, path?:string, width?:number, height?:number, ms?:number, fps?:number, hint?:string}>}
  */
@@ -3060,9 +3105,12 @@ export async function liveShot(o = {}) {
     };
   }
 
-  const dir = String(o.dir || '/tmp').replace(/\/+$/, '') || '/tmp';
   const stamp = Date.now();
-  const out = `${dir}/vd-live-${stamp}.jpg`;
+  const out = shots.makeFramePath({
+    dir: o.dir ? String(o.dir) : undefined,
+    now: stamp, kind: 'live', ext: 'jpg',
+    displayId: state.displayId, pkg: state.lastPkg,
+  });
 
   // **有常驻解码器就直接读内存**，实测远低于 1ms；没有才回退到按需解 GOP（约 240ms）
   const cached = mod.latestJpeg(rd);
@@ -3084,7 +3132,7 @@ export async function liveShot(o = {}) {
     };
   }
 
-  const r = await mod.grabJpeg(rd, { out, width: Number(o.width) || 0 });
+  const r = await mod.grabJpeg(rd, { out, width: Number(o.width) || 0, displayId: state.displayId, pkg: state.lastPkg });
   if (!r.ok) return { ok: false, hint: r.hint };
   return {
     ok: true,
@@ -3327,7 +3375,7 @@ export async function probeSecure(o = {}) {
   const st = state.videoReader;
 
   // 先拿一张全尺寸帧做像素级统计（不走 OCR，快）
-  const shotR = await shot(o.dir || '/tmp', { width: 360 });
+  const shotR = await shot(o.dir, { width: 360 });
   if (!shotR.ok) return { ok: false, verdict: '?', hint: `截图失败：${shotR.hint}` };
 
   const { execFile } = await import('node:child_process');
@@ -3612,7 +3660,7 @@ async function riskForbidOf(pkg) {
 }
 
 /** 把 forbid 映射成「这次 intent 是否被禁止」。 */
-function isForbidden(forbid, readOnly, intent) {
+export function isForbidden(forbid, readOnly, intent) {
   const list = Array.isArray(forbid) ? forbid : [];
   if (list.includes('all')) return 'all';
   const want = String(intent || '').toLowerCase();
@@ -3666,6 +3714,16 @@ let _riskAssessment = null;
 export function parseFocusPkg(s) {
   const m = String(s || '').match(/u\d+\s+([\w.]+)\//);
   return m ? m[1] : '';
+}
+
+/** 从 mCurrentFocus/mFocusedApp 文本解析当前 pkg + activity（只读缓存，不额外 adb）。 */
+export function parseFocusInfo(s) {
+  const m = String(s || '').match(/u\d+\s+([\w.]+)\/([\w.$]+)/);
+  return m ? { pkg: m[1] || '', activity: m[2] || '' } : { pkg: '', activity: '' };
+}
+
+export function getFocusInfo() {
+  return { pkg: state.lastPkg || '', activity: state.lastActivity || '' };
 }
 
 /** 风控评估落盘：进程重启后等级不该归零（2026-12-05）。 */
@@ -3768,6 +3826,44 @@ export function getRiskAssessment() {
   return _riskAssessment ? { ..._riskAssessment } : null;
 }
 
+/** 供浮窗状态条用的短 App 名：优先 risk.json 的中文 name，否则包名末段。 */
+let _riskAppNames = null;
+async function shortAppName(pkg) {
+  const p = String(pkg || '').trim();
+  if (!p) return '未知';
+  try {
+    if (!_riskAppNames) {
+      const { readFile } = await import('node:fs/promises');
+      const { fileURLToPath } = await import('node:url');
+      const { dirname, join } = await import('node:path');
+      const here = dirname(fileURLToPath(import.meta.url));
+      const map = new Map();
+      for (const rel of ['../assets/risk.json', '../docs/risk.json', '../../docs/risk.json']) {
+        try {
+          const d = JSON.parse(await readFile(join(here, rel), 'utf8'));
+          for (const [k, v] of Object.entries((d && d.apps) || {})) {
+            if (v && v.name) map.set(k, String(v.name).replace(/\s+/g, '').slice(0, 8));
+          }
+          if (map.size) break;
+        } catch { /* 试下一个 */ }
+      }
+      _riskAppNames = map;
+    }
+    const nm = _riskAppNames.get(p);
+    if (nm) return nm;
+  } catch { /* fallback */ }
+  return String(p.split('.').filter(Boolean).pop() || '未知').slice(0, 10);
+}
+
+/** 操作方式 → 浮窗状态条中文状态词；done/异常由浮窗自己按边缘状态覆盖。 */
+function opStateWord(op) {
+  const s = String(op || '');
+  if (/^等待/.test(s)) return '等待';
+  if (/^注入|^操作/.test(s)) return '操作中';
+  if (/推流中断|重连/.test(s)) return '重连';
+  return '待机';
+}
+
 /** 算出后台屏上当前 App 的风控等级，并写进浮窗读的那个文件。
  *
  *  为什么只写 `L2` 两个字符：用户 2026-11-21 说浮窗底部那行
@@ -3798,9 +3894,11 @@ export async function syncRiskLevel() {
        * 浮窗就在「风控 中」和「风控 中 · 注入·tap · 屏699」之间来回切，
        * 宽度差四倍 → 每次重新居中 → 用户看到的就是「字自己跳来跳去」。
        * 状态字符串长度必须稳定，否则再怎么调字号都没用。 */
-      const _cope = _riskCache.op || '待机';
+      const _opAgeC = Date.now() - (_riskCache.opAt || 0);
+      const _cope = (_opAgeC < 3000 && _riskCache.op) ? _riskCache.op : '待机';
       const _cdn = state.displayId ? String(state.displayId) : '-';
-      markOpMode(_riskCache.lv + '|' + _cope + '|' + _cdn);
+      const _app = await shortAppName(_riskCache.pkg || '');
+      markOpMode(_riskCache.lv + '|' + _cope + '|' + _cdn + '|' + _app + '|' + opStateWord(_cope));
       return _riskCache.lv;
     }
     const st = await status();
@@ -3902,7 +4000,8 @@ export async function syncRiskLevel() {
     const _opAge = Date.now() - (_riskCache.opAt || 0);
     const _op = (_opAge < 3000 && _riskCache.op) ? _riskCache.op : '待机';
     const _dn = state.displayId ? String(state.displayId) : '-';
-    markOpMode(lv + '|' + _op + '|' + _dn);
+    const _app = await shortAppName(pkg);
+    markOpMode(lv + '|' + _op + '|' + _dn + '|' + _app + '|' + opStateWord(_op));
     /* **必须保留 op**：原来这里只存 {at,pkg,lv}，把声明里的 op 丢了（见文件上方
      * `let _riskCache = { at: 0, pkg: '', lv: '', op: '待机' }`），
      * 于是 `_riskCache.op || '待机'` 永远是「待机」，浮窗从来不显示真正的操作方式。 */
@@ -4292,10 +4391,10 @@ function _setOpNow(op) {
  *  「要不要为显示多做 adb 往返」：返回 false 时 input() 走原来的路，
  *  一次额外 I/O 都不加（L0、L5 是 [0,0]，永远 false）。
  */
-function _willWait(ta, level) {
+function _willWait(ta, level, humanMode) {
   try {
-    const p = ta.planFor(level);
-    return !!(p.useThink || (Array.isArray(p.intervalMs) && p.intervalMs[1] > 0));
+    const p = ta.planFor(level, humanMode);
+    return !!(p.human && (p.useThink || (Array.isArray(p.intervalMs) && p.intervalMs[1] > 0)));
   } catch { return false; }
 }
 
@@ -4332,6 +4431,9 @@ export async function input(kind, a = {}) {
    * 等级就白评了。代价是 L2..L4 每次操作多等 0.5~9 秒，这是有意的。
    */
   let tactic = null;
+  let humanMode = 'auto';
+  let fastSettle = false;
+  let mechanicalFallback = false;
   /* 「这一下是不是 L3 上的第一次」—— 置位后由 withL3() 挂进返回值。
    * **必须在 try 之前、函数顶层声明**：放进 try 里面的话，
    * 后面那些不在 try 里的 withL3() 会拿不到它（TDZ / ReferenceError）——
@@ -4349,6 +4451,7 @@ export async function input(kind, a = {}) {
     : r);
   try {
     const ta = await import('./tactics.js');
+    humanMode = ta.normHumanMode(a && a.human);
     /* **等级必须和当前屏上的 App 对上，否则会「用 A 的等级操作 B」。**
      *
      * 2026-11-28 审查抓到：_riskAssessment 是全局单值，只存最后一个包。
@@ -4372,7 +4475,15 @@ export async function input(kind, a = {}) {
      */
     let onPkg = '';
     try {
-      const st0 = await status();
+      /* 同一轮调用里 tools.input 已验证过当前屏/焦点，5ms 内复用；displayId 不符或缺失仍重新取。 */
+      const _preSt = a && a.__preStatus;
+      let st0 = null;
+      if (_preSt && Number(_preSt.displayId) === Number(state.displayId)
+          && String(_preSt.focusedApp || '').trim()) {
+        st0 = _preSt;
+      } else {
+        st0 = await status();
+      }
       onPkg = parseFocusPkg(st0 && st0.focusedApp);
     } catch { onPkg = ''; }
     if (riskRaw && riskRaw.level && riskRaw.pkg && riskRaw.pkg === onPkg) {
@@ -4431,42 +4542,21 @@ export async function input(kind, a = {}) {
       });
     }
 
-    tactic = ta.planFor(riskLevel);
-    if (kind === 'tap' || kind === 'swipe') {
-      /* **等待期间让浮窗显示「等待·」，不要显示「注入·」。**
-       *
-       * L2 每次点前要等 1.6 秒（thinkDelay，随机 0.7~9 秒）。这段时间浮窗
-       * 原来一直写着「注入·tap」，用户看到的是 AI「发呆」——
-       * 他以为卡住了，看不到这是风控要求的等待。
-       *
-       * 写进「操作方式」那一段（`等级|操作方式|屏号` 的第二段），
-       * **不新增第四段**：浮窗 readStatus() 只解析前三段，多余的直接丢。
-       *
-       * 0 毫秒的等级（L0）一个字节都不写，不为显示多花一次往返。
-       * 写文件不 await，那次 adb 往返和下面的等待并行，等待时长不变。
-       */
-      if (_willWait(ta, tactic.level)) {
+    tactic = ta.planFor(riskLevel, humanMode);
+    try { fastSettle = typeof ta.canFrameSettle === 'function' && ta.canFrameSettle(riskLevel, humanMode, a); } catch { fastSettle = false; }
+    if (tactic) {
+      /* 等待期间显示「等待·」，结束后切回「注入·」。L0/L1 auto 与 human:off 的
+       * tactic 没有等待；L2+（或 human:on）的所有输入类型都按同一份计划等待。 */
+      if (_willWait(ta, tactic.level, humanMode)) {
         _setOpNow('等待·' + kind);
         try {
-          tactic.waitedMs = await ta.waitFor(tactic.level);
+          tactic.waitedMs = await ta.waitFor(tactic.level, humanMode);
         } finally {
-          /* 等待出错也要切回来，否则浮窗永远停在「等待·」。 */
           _setOpNow('注入·' + kind);
         }
       } else {
-        /* **不等待的等级也要写操作方式**（2026-11-30 用户实测抓到）。
-         *
-         * 用户的抱怨：「操作时显示待机」。
-         *
-         * 根因：`_setOpNow` 只在 `_willWait` 为真时调用。
-         * L0（计算器、设置这类）不等待，于是走 else 分支，
-         * 什么都不写 —— 浮窗永远显示「待机」。
-         *
-         * 现在不等待也写一次。代价：每次 L0 点击多一次
-         * 文件写入（非阻塞，和注入并行）。换来的是浮窗能反映真实状态。
-         */
         _setOpNow('注入·' + kind);
-        tactic.waitedMs = await ta.waitFor(tactic.level);
+        tactic.waitedMs = 0;
       }
     }
 
@@ -4502,7 +4592,7 @@ export async function input(kind, a = {}) {
     } catch { tactic = null; }
   }
   /** 把「用了什么手段」挂进返回值；只挂 tap / swipe。 */
-  const withTactic = (r) => (tactic && (kind === 'tap' || kind === 'swipe') ? { ...r, tactic } : r);
+  const withTactic = (r) => (tactic ? { ...r, tactic } : r);
   /*
    * **L3 警告要挂在每一个出口上。**
    *
@@ -4515,6 +4605,13 @@ export async function input(kind, a = {}) {
 
   const d = state.displayId;
   let cmd;
+  let outOverride = null;
+  async function humanClearInput() {
+    await shell(`cmd input -d ${d} keycombination 113 29`);
+    await sleep(Math.max(40, Math.round(human.keyDwellDelay() * 0.6)));
+    await shell(`input -d ${d} keyevent 67`);
+    await sleep(human.keyFlightDelay());
+  }
   // 归一化坐标：给 nx/ny（0..1）就按当前屏尺寸换算，省得调用方猜坐标系。
   // 实测白点率 一定比例 的主因不是点不准，是模型不知道屏多大、坐标系对不上。
   // 三种坐标写法，优先级从高到低：
@@ -4615,13 +4712,19 @@ export async function input(kind, a = {}) {
    * **不影响精确性**：所有档位的最大偏移都小于典型按钮的 1/4，
    * 落点仍在目标控件内。想完全精确就传 jitter:0。
    */
+  const _hasExplicitJitter = a.jitter !== undefined && a.jitter !== null && a.jitter !== false;
   const _jitterRatio = (() => {
+    if (!_hasExplicitJitter) {
+      /* auto 快路径不乱抖；L2+ human 用 size 散布 + tactic.jitter 微抖，不能再叠加
+       * ±3% 屏宽抖动（否则容易冲出控件）。调用方显式传 jitter 时才按百分比叠加。 */
+      return 0;
+    }
     const j = a.jitter;
     if (j === 0 || j === 'none' || j === false) return 0;
-    if (typeof j === 'number') return Math.max(0, Math.min(0.05, j));   // 上限 5%
+    if (typeof j === 'number') return Math.max(0, Math.min(0.05, j));
     const named = { small: 0.015, medium: 0.03, large: 0.05 };
     if (typeof j === 'string' && named[j] !== undefined) return named[j];
-    return 0.03;   // 默认 medium
+    return 0.03;
   })();
 
   /* 每个点的抖动偏移在本次 input 内固定（同一次点击只抖一次，
@@ -4667,36 +4770,56 @@ export async function input(kind, a = {}) {
   // （ReferenceError: Cannot access 'verify' before initialization，实测踩到）。
   const verify = a.verify !== false;
   const tick = verify ? frameTick() : null;
+  const _settleBaseTick = fastSettle ? frameTick() : null;
 
   if (kind === 'tap') {
     // **优先走 scrcpy 控制通道**：能给真实压力、能插 MOVE、延迟也低。
     // 只有控制通道不可用（老 server / socket 断了）才退回 adb input。
     const inj = await import('./inject.js');
     const useCtl = sendControlRaw() !== null;
+    const tapHuman = !!(tactic && tactic.human);
     if (useCtl) {
       const sw = state.width; const sh = state.height;
-      const { bufs } = inj.buildTap({
+      const holdMs = Number(a.holdMs) || (tapHuman ? (60 + Math.random() * 90) : (35 + Math.random() * 25));
+      const moves = tapHuman ? (2 + Math.floor(Math.random() * 3)) : 1;
+      const built = inj.buildTap({
         x: toX(), y: toY(), screenW: sw, screenH: sh,
-        holdMs: Number(a.holdMs) || (60 + Math.random() * 90),
-        moves: 2 + Math.floor(Math.random() * 3),
-        // 风控手段：size=0 时 buildTap 走原路径（精确中心，和以前一致）
+        holdMs, moves,
+        // 风控手段：size=0 时 buildTap 走原路径（精确中心）
         size: tactic ? tactic.size : 0,
         overshoot: tactic ? tactic.overshoot : 0,
+        ...(tactic && tactic.jitter != null ? { jitter: tactic.jitter } : {}),
       });
+      const bufs = built.bufs;
+      const totalMs = Math.max(20, Number(built.totalMs) || holdMs);
       let sent = 0;
+      const t0 = Date.now();
       for (let k = 0; k < bufs.length; k += 1) {
         if (!sendControl(bufs[k])) break;
         sent += 1;
-        if (k < bufs.length - 1) await sleep(8 + Math.random() * 14);
+        if (k < bufs.length - 1) {
+          const slots = Math.max(1, bufs.length - 1);
+          let targetElapsed;
+          if (tapHuman) {
+            const base = totalMs * (k + 1) / slots;
+            const jitter = (Math.random() - 0.5) * (totalMs * 0.12 / slots);
+            targetElapsed = (k === slots - 1)
+              ? totalMs
+              : Math.min(totalMs, Math.max((k + 1) * 4, base + jitter));
+          } else {
+            targetElapsed = totalMs * (k + 1) / slots;
+          }
+          const wait = targetElapsed - (Date.now() - t0);
+          if (wait > 0) await sleep(wait);
+        }
       }
       if (sent === bufs.length) {
         state.lastInjectVia = 'scrcpy-control';
         cmd = null;   // 已经注入完，不再走 adb
       } else {
+        mechanicalFallback = true;
         cmd = `input -d ${d} tap ${toX()} ${toY()}`;
-          /* **部分失败必须补一帧 UP，否则设备侧手指停在按下状态。**
-           * 2026-11-23 审查抓到：循环里任一帧发失败就 break，DOWN 已发、UP 没发
-           * → 指针永久按下；再叠一个 adb tap，轻则双击，重则 UI 卡在长按状态。 */
+          /* **部分失败必须补一帧 UP，否则设备侧手指停在按下状态。** */
           if (sent > 0) {
             try {
               sendControl(inj.buildTouch({ action: inj.ACTION.UP, pointerId: -1,
@@ -4707,6 +4830,7 @@ export async function input(kind, a = {}) {
         state.lastInjectVia = 'adb-input-fallback';
       }
     } else {
+      mechanicalFallback = true;
       cmd = `input -d ${d} tap ${toX()} ${toY()}`;
       state.lastInjectVia = 'adb-input';
     }
@@ -4731,6 +4855,7 @@ export async function input(kind, a = {}) {
       jitter: a.jitter != null ? Number(a.jitter) : 2,
       driftX: Number(a.driftX) || 0,
       driftY: Number(a.driftY) || 0,
+      human: !!(tactic && tactic.human),
     });
     // 按 buildHold 算出的间隔逐帧送出去
     let sentH = 0;
@@ -4750,6 +4875,7 @@ export async function input(kind, a = {}) {
             pressure: 1, actionButton: 0, buttons: 0 }));
         } catch { /* ignore */ }
       }
+    if (sentH > 0 && sentH < h.bufs.length) mechanicalFallback = true;
     return withL3({ ok: sentH > 0, displayId: d, out: `hold ${sentH} 帧（${h.bufs.length - 2} 个 MOVE @60Hz, ${h.totalMs}ms）`, changed: null });
   } else if (kind === 'pinch') {
     /* ═══ 双指缩放（2026-12-03 加，用户要求）═══
@@ -4802,8 +4928,9 @@ export async function input(kind, a = {}) {
       p1DriftY: p1End.y - p1Start.y,
       screenW: Number(state.width) || 720,
       screenH: Number(state.height) || 1592,
-      ms: Number(a.ms) || 420,
+      ms: Number(a.ms) || ((tactic && tactic.human) ? Math.round(360 + Math.random() * 180) : 420),
       releaseP1: true,
+      human: !!(tactic && tactic.human),
     });
 
     let sentP = 0;
@@ -4812,6 +4939,7 @@ export async function input(kind, a = {}) {
       sentP += 1;
       if (k < mtP.delays.length) await sleep(mtP.delays[k]);
     }
+    if (sentP > 0 && sentP < mtP.bufs.length) mechanicalFallback = true;
     return withL3({
       ok: sentP > 0,
       displayId: d,
@@ -4846,6 +4974,7 @@ export async function input(kind, a = {}) {
       p1DriftX: Number(a.driftX) || 0,
       p1DriftY: Number(a.driftY) || 0,
       releaseP1: a.releaseP1 !== false,
+      human: !!(tactic && tactic.human),
     });
     let sent = 0;
     for (let k = 0; k < mt.bufs.length; k += 1) {
@@ -4853,35 +4982,31 @@ export async function input(kind, a = {}) {
       sent += 1;
       if (k < mt.delays.length) await sleep(mt.delays[k]);
     }
+    if (sent > 0 && sent < mt.bufs.length) mechanicalFallback = true;
     return withL3({ ok: sent > 0, displayId: d, out: `multitouch ${sent} 帧（双指 ${mt.totalMs}ms）`, changed: null });
   } else if (kind === 'swipe') {
-    // **四个坐标都要映射，起点也不能漏。** 上一版起点读的是 a.x（用户给的是 x1），
-    // 于是恒为 0；另外 y1/x2/y2 只乘比例没加 region 偏移。
+    // **四个坐标都要映射，起点也不能漏。**
     const sx = mapX('nx1', 'x1'); const sy = mapY('ny1', 'y1');
     const ex = mapX('nx2', 'x2'); const ey = mapY('ny2', 'y2');
     if (sx === null || sy === null || ex === null || ey === null) {
       return withL3({ ok: false, hint: 'swipe 需要完整坐标：x1/y1/x2/y2（或 nx1/ny1/nx2/ny2）。' +
         ' 拒绝用 0 当默认值 —— 那会从屏幕最左边划出去，在开了手势导航的屏上可能把 App 划走。' });
     }
-    // 同上：优先控制通道。**swipe 的收益更大** ——
-    // `adb input swipe` 的 MOVE 是严格等距线性的，行为统计一眼能看出来；
-    // 走控制通道可以按缓动曲线走、叠加垂直抖动、压力沿轨迹变化。
+    const swipeHuman = !!(tactic && tactic.human);
     const inj2 = await import('./inject.js');
+    const swipeMs = Number(a.ms) || (swipeHuman ? Math.round(260 + Math.random() * 220) : 300);
     if (sendControlRaw() !== null) {
       const swp = inj2.buildSwipe({
         x1: sx, y1: sy, x2: ex, y2: ey,
         screenW: state.width, screenH: state.height,
-        ms: Number(a.ms) || 300,
-        steps: Number(a.steps) || 14,
-        /* **滑动弯曲不能跟落点散布走**（2026-12-06 审查指出）。
-         * size 是「点击落点散布」，L3 下只有 32，除以 8 得到 4px 弯曲 ——
-         * 对一条 200px 的滑动来说就是直线，而直线在注入层注释里被点名
-         * 「一眼能看出来」。真人滑动的横向偏移与路径长度相关，与点击散布无关。
-         * 取路径长度的 12%（夹在 6..30px），与 human.js 对直线度的要求一致。 */
+        ms: swipeMs,
+        ...(a.steps != null ? { steps: Number(a.steps) } : {}),
+        // 弯曲保持按路径长度算；human 模式下 buildSwipe 另加安全微偏与 overshoot。
         bend: (() => {
           const len = Math.hypot(ex - sx, ey - sy);
           return Math.max(6, Math.min(30, Math.round(len * 0.12)));
         })(),
+        human: swipeHuman,
       });
       let sentAll = true;
       for (let k = 0; k < swp.bufs.length; k += 1) {
@@ -4892,16 +5017,16 @@ export async function input(kind, a = {}) {
       if (sentAll) {
         state.lastInjectVia = 'scrcpy-control';
         cmd = null;
+      } else {
+        mechanicalFallback = true;
       }
+    } else {
+      mechanicalFallback = true;
     }
     // **只有控制通道没发成功才回退到 adb。**
-    // 原来这行是无条件执行的，于是控制通道发完之后又被 adb 覆盖了一遍 ——
-    // 每次滑动实际滑两下（翻页翻两页）。tap 分支没这个问题，对比上面 tap 的写法。
-    //
-    // 用显式布尔判断而不是 `cmd !== null`：`let cmd;` 的初值是 undefined，
-    // `undefined !== null` 为真，靠这个特性"碰巧对"是脆的，改成看得懂的写法。
     if (cmd === undefined) {
-      cmd = `input -d ${d} swipe ${sx} ${sy} ${ex} ${ey} ${Number(a.ms) || 300}`;
+      cmd = `input -d ${d} swipe ${sx} ${sy} ${ex} ${ey} ${swipeMs}`;
+      state.lastInjectVia = 'adb-input';
     }
   }
   else if (kind === 'text') {
@@ -4912,7 +5037,24 @@ export async function input(kind, a = {}) {
       return withL3({ ok: false, hint: 'input text 只支持 ASCII。中文等非 ASCII 字符请改用 kind:"paste"（需先让剪贴板里有内容）。' });
     }
     if (!/^[\w\s.,:/@#%&*()\-+=?!']{0,400}$/.test(txt)) return withL3({ ok: false, hint: 'text 含不支持的字符' });
-    cmd = `input -d ${d} text "${txt.replace(/["\\$`]/g, '')}"`;
+    const textHuman = !!(tactic && tactic.human);
+    if (textHuman) {
+      if (a.clearBefore === true) await humanClearInput();
+      for (const ch of txt) {
+        const safeCh = String(ch).replace(/["\\$`]/g, '');
+        if (safeCh) await shell(`input -d ${d} text "${safeCh}"`);
+        await sleep(human.keyDwellDelay());
+        await sleep(human.keyFlightDelay());
+      }
+      cmd = null;
+      outOverride = '已按 human 逐字输入（含按键时延）';
+    } else {
+      // Ctrl+A + DEL：仅对支持全选的标准输入框有效（如搜索框），实测比连发 DEL 更稳更快。
+      const clearPrefix = a.clearBefore === true
+        ? `cmd input -d ${d} keycombination 113 29 && sleep 0.08 && input -d ${d} keyevent 67 && sleep 0.08 && `
+        : '';
+      cmd = `${clearPrefix}input -d ${d} text "${txt.replace(/["\\$`]/g, '')}"`;
+    }
   } else if (kind === 'key') {
     const rawKey = String(a.key || '').replace(/[^A-Z0-9_]/g, '').toUpperCase();
     /* **虚拟屏上的 HOME 要特殊处理**（2026-12-11 真机验证 + 事故复盘）。
@@ -4952,11 +5094,20 @@ export async function input(kind, a = {}) {
     //  不带 text → 发 KEYCODE_PASTE，粘设备剪贴板里现有的内容。
     //
     // 注意：剪贴板是系统全局的，写它就是覆盖用户自己的剪贴板内容。
+    const pasteHuman = !!(tactic && tactic.human);
+    if (a.clearBefore === true) {
+      if (pasteHuman) {
+        await humanClearInput();
+      } else {
+        await shell(`cmd input -d ${d} keycombination 113 29 && sleep 0.08 && input -d ${d} keyevent 67`);
+        await sleep(120);
+      }
+    }
     if (a.text !== undefined && a.text !== null && String(a.text) !== '') {
       if (!setClipboard(String(a.text))) {
         return withL3({ ok: false, hint: '写剪贴板失败（控制通道没连上）。可以改用 kind:"text"（仅 ASCII）。' });
       }
-      await sleep(300);   // SET_CLIPBOARD 已经连带粘贴，等它生效即可
+      await sleep(pasteHuman ? Math.round(260 + Math.random() * 240) : 300);   // SET_CLIPBOARD 连带粘贴，human 模式随机等待
       cmd = null;         // 不再补 keyevent
     } else {
       cmd = `input -d ${d} keyevent 279`;   // KEYCODE_PASTE：粘现有剪贴板
@@ -4990,7 +5141,9 @@ export async function input(kind, a = {}) {
    * frameTick() 用它判断画面有没有变化。
    * 只在这一处发一次 HTTP，比每次 screencap 便宜得多。
    */
-  if (state.byHost) {
+  /* 只有 tick 需要 dh-enc / 无 tick 兜底时才刷新 DisplayHost 帧数；
+   * videoReader.frames/packets 已实时更新，跳过这次 HTTP+curl 往返。 */
+  if (verify && state.byHost && (!tick || tick.kind === 'dh-enc' || tick.kind === 'none')) {
     try {
       const _dh = await import('./disphost.js');
       const _st = await _dh.status();
@@ -5014,16 +5167,45 @@ export async function input(kind, a = {}) {
    *
    * 现在：只有 kind === "paste" 且确实写了，才提这句话。
    */
+  const keyHuman = !!(tactic && tactic.human) && kind === 'key';
+  if (keyHuman) await sleep(Math.min(360, Math.round(human.keyFlightDelay())));
   let out;
   if (cmd) {
     out = await shell(cmd);
+  } else if (outOverride) {
+    out = outOverride;
   } else if (kind === 'paste' && a.text) {
     out = '已写入剪贴板并粘贴。注意：这会覆盖设备上原有的剪贴板内容';
   } else {
     out = '已注入';
   }
+  if (keyHuman) await sleep(human.keyDwellDelay());
 
-  await sleep(Number(a.settleMs) || 500);
+  let _frameSettled = false;
+  if (fastSettle) {
+    /* L0/L1 + human auto/off + 调用方未显式 settleMs：改为帧驱动短等。
+     * 最短 80ms；有帧变化后稳定约 120ms 即返回；上限 500ms，避免慢 UI 漏检。
+     * L2+、human:on 或显式 settleMs 仍走原来的固定等待，绝不压缩拟人节奏。 */
+    const _pre = _settleBaseTick;
+    if (_pre && _pre.kind && _pre.kind !== 'none') {
+      const _t0 = Date.now();
+      const _minMs = 80, _stableMs = 120, _stepMs = 40, _capMs = 500;
+      await sleep(_minMs);
+      let _changedAt = 0;
+      while (Date.now() - _t0 < _capMs) {
+        const _cur = frameTick();
+        if (!_changedAt && _cur.kind === _pre.kind && _cur.v !== _pre.v) _changedAt = Date.now();
+        if (_changedAt && Date.now() - _changedAt >= _stableMs) { _frameSettled = true; break; }
+        const _left = _capMs - (Date.now() - _t0);
+        if (_left <= 0) break;
+        await sleep(Math.min(_stepMs, _left));
+      }
+    } else {
+      await sleep(Number(a.settleMs) || 500);
+    }
+  } else {
+    await sleep(Number(a.settleMs) || 500);
+  }
   let changed = null;
   let probe = 'none';
   // **不能只认 'packets'。**
@@ -5130,10 +5312,17 @@ export async function input(kind, a = {}) {
     };
   } catch { /* 记录失败不影响注入本身 */ }
 
+  const _degradeWarn = (mechanicalFallback && tactic
+    && (tactic.human || /^L[234]$/.test(String(tactic.level || ''))))
+    ? '⚠️ 控制通道不可用，已降级为机械 adb input：轨迹/压力/弯曲/overshoot 拟人能力未生效'
+    : '';
   return withL3(withTactic({
     /* **把实际用的手段带给上层**：tools.js 会转成可读文本给 AI。
      * 没有它，AI 不知道这次用的是什么参数，也没法向用户解释为什么慢。 */
     tactic,
+    ...(fastSettle ? { frameSettled: _frameSettled, settleMode: 'frame' } : {}),
+    ...(mechanicalFallback ? { degradedMechanical: true } : {}),
+    ...(_degradeWarn ? { degradeWarning: _degradeWarn } : {}),
     ok: changed !== false,          // 轮询完还是没变，才算这次操作大概率没生效
     displayId: d,
     mainFocusAfter: _mainNow,
@@ -5178,9 +5367,146 @@ export async function input(kind, a = {}) {
  * 调用方就不用再 read_image 了。为什么值得做：一张 720x1280 截图约 1.1k tokens
  * 且永久留在上下文里，长任务翻几屏就把上下文吃满了（实测 15 屏 → 上下文 203k→243k）。
  */
-export async function shot(dir = '/tmp', { width = 540, format = 'jpeg', cropPx = 0, region = null } = {}) {
+
+/** 从 JPEG 字节里读尺寸（SOF0/SOF2 等）；读不到返回 null。 */
+export function parseJpegSize(buf) {
+  try {
+    if (!Buffer.isBuffer(buf) || buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i += 1; continue; }
+      const m = buf[i + 1];
+      if (m === 0xff) { i += 1; continue; }
+      if (m === 0xd8 || m === 0xd9 || (m >= 0xd0 && m <= 0xd7)) { i += 2; continue; }
+      if (m === 0xda) break;
+      const len = buf.readUInt16BE(i + 2);
+      if (len < 2 || i + 2 + len > buf.length) break;
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+        const h = buf.readUInt16BE(i + 5);
+        const w = buf.readUInt16BE(i + 7);
+        return w > 0 && h > 0 ? { w, h } : null;
+      }
+      i += 2 + len;
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+/**
+ * 从 framesrv 取一帧 JPEG（只做本机 HTTP）。
+ * 铁律：/status.displayId 必须严格等于 expectedDisplayId，否则返回失败交给上层回退。
+ * `width` 与当前编码宽不同时调 /width?w= 并尽量恢复原宽度。
+ */
+export async function fetchFramesrvFrame(port, expectedDisplayId, { width = 0, timeoutMs = 1200 } = {}) {
+  const p = Number(port) || 0;
+  const exp = Number(expectedDisplayId) || 0;
+  if (!p || p < 1 || p > 65535 || !exp) return { ok: false, why: 'no-port-or-display' };
+  const base = `http://127.0.0.1:${p}`;
+  const to = (ms) => AbortSignal.timeout(Math.max(150, ms));
+  let st;
+  try {
+    const r = await fetch(base + '/status', { signal: to(timeoutMs) });
+    if (!r.ok) return { ok: false, why: 'status-http-' + r.status };
+    st = await r.json();
+  } catch { return { ok: false, why: 'status-error' }; }
+  if (!st || st.running !== true) return { ok: false, why: 'not-running' };
+  if (Number(st.displayId) !== exp) return { ok: false, why: 'displayId-mismatch' };
+  const origW = Number(st.width) || 0;
+  const wantW = Number(width) || origW || 540;
+  if (wantW < 240 || wantW > 1440) return { ok: false, why: 'width-out-of-range' };
+  let changed = false;
+  try {
+    if (wantW !== origW) {
+      const rw = await fetch(base + `/width?w=${wantW}`, { signal: to(timeoutMs) });
+      const txt = await rw.text().catch(() => '');
+      if (!rw.ok || !/w=\d+/.test(txt)) return { ok: false, why: 'width-http-' + rw.status };
+      changed = true;
+      await sleep(35);
+    }
+    for (let i = 0; i < 3; i += 1) {
+      let r, buf;
+      try {
+        r = await fetch(base + '/frame.jpg', { signal: to(timeoutMs) });
+        if (!r.ok) return { ok: false, why: 'frame-http-' + r.status };
+        buf = Buffer.from(await r.arrayBuffer());
+      } catch { return { ok: false, why: 'frame-error' }; }
+      if (buf.length < 1000 || buf[0] !== 0xff || buf[1] !== 0xd8 || buf[2] !== 0xff) {
+        await sleep(30);
+        continue;
+      }
+      const dim = parseJpegSize(buf);
+      if (!dim) { await sleep(30); continue; }
+      if (wantW && dim.w !== wantW) { await sleep(35); continue; }
+      return { ok: true, buf, width: dim.w, height: dim.h, displayId: exp, origWidth: origW };
+    }
+    return { ok: false, why: 'frame-invalid' };
+  } finally {
+    if (changed) {
+      try { await fetch(base + `/width?w=${origW}`, { signal: to(600) }); } catch { /* 恢复宽度失败不影响这次已取到的帧 */ }
+    }
+  }
+}
+
+export async function shot(dir, { width = 540, format = 'jpeg', cropPx = 0, region = null } = {}) {
   const s = await start();
   if (!s.ok) return { ok: false, hint: s.hint };
+
+  // ═══ framesrv 快路径（只读内存 JPEG）══════════════════════════════════
+  // 仅当无裁剪/无 region、要 JPEG，且 framesrv /status 的 displayId 严格匹配当前屏时才用。
+  // 任何失败（端口没登记、ID 不一致、超时、非 JPEG、写盘失败）都返回 null，无缝回退 adb screencap。
+  const _tryFramesrvShot = async () => {
+    if (format !== 'jpeg' || region || (Number(cropPx) || 0) > 0) return null;
+    const fp = Number(state.framesrvPort) || 0;
+    if (!fp) return null;
+    const wantW = Number(width) || 540;
+    const fr = await fetchFramesrvFrame(fp, state.displayId, { width: wantW, timeoutMs: 1000 });
+    if (!fr.ok || !fr.buf) return null;
+    const { createHash } = await import('node:crypto');
+    const { writeFile, unlink } = await import('node:fs/promises');
+    const hash = createHash('sha1').update(fr.buf).digest('hex');
+    const cacheKey = `${hash}|${width}|${format}|0|-`;
+    if (cacheKey === state.lastShotCacheKey && state.lastShotPath
+        && state.lastShotPath !== '' && existsSync(state.lastShotPath)) {
+      state.lastShotW = state.width; state.lastShotH = state.height;
+      state.lastShotImgWidth = fr.width || wantW;
+      state.lastShotImgHeight = fr.height || Math.round((fr.width || wantW) * state.height / Math.max(1, state.width));
+      state.lastShotRegion = null;
+      return {
+        ok: true, path: state.lastShotPath, displayId: state.displayId, unchanged: true,
+        hash: state.lastShotHash, width: state.width, height: state.height,
+        imageWidth: state.lastShotImgWidth, imageHeight: state.lastShotImgHeight,
+        croppedBottom: 0, regionUsed: null,
+        hint: '画面和上次截图完全一样，复用上次那张',
+      };
+    }
+    const stamp = Date.now();
+    const local = shots.makeFramePath({
+      dir: dir ? String(dir) : undefined, now: stamp, kind: 'shot', ext: 'jpg',
+      displayId: state.displayId, pkg: state.lastPkg,
+    });
+    try { await writeFile(local, fr.buf); } catch { return null; }
+    const imgW = Number(fr.width) || wantW;
+    const imgH = Number(fr.height) || Math.round(imgW * state.height / Math.max(1, state.width));
+    state.lastShotHash = hash;
+    state.lastShotCacheKey = cacheKey;
+    state.lastShotRegion = null;
+    state.lastShotPath = local;
+    state.lastShotImgWidth = imgW;
+    state.lastShotImgHeight = imgH;
+    state.lastShotW = state.width;
+    state.lastShotH = state.height;
+    return {
+      ok: true, path: local, displayId: state.displayId, unchanged: false, hash,
+      width: state.width, height: state.height, imageWidth: imgW, imageHeight: imgH,
+      croppedBottom: 0, regionUsed: null,
+      hint: `这张图是 ${imgW} 宽，显示逻辑尺寸 ${state.width}x${state.height}。`
+        + 'x/y 是设备像素，不是这张图里的像素（图被缩放过）；从图上量的坐标请先除以图宽/图高换成 nx/ny。',
+    };
+  };
+  try {
+    const fastShot = await _tryFramesrvShot();
+    if (fastShot) return fastShot;
+  } catch { /* 快路径失败走原 screencap */ }
 
   // **截图前先刷新 SF id**：转屏会让 SurfaceFlinger 重建虚拟屏并换新 id，
   // 拿旧 id 去 screencap 会报 "Display Id is not valid"（或静默截到别的屏）。
@@ -5189,27 +5515,36 @@ export async function shot(dir = '/tmp', { width = 540, format = 'jpeg', cropPx 
 
   // 只截一次：以前先用 exec-out 算哈希、再 screencap 存文件，同一帧截了两次，
   // 复杂画面每张多花约 0.5 秒。现在截一次、哈希从本地文件算。
+  // 手机端临时图放 /data/local/tmp/dsh-shots（MediaStore 不扫），pull 完 finally 精确删除。
   const stamp = Date.now();
-  const local = `${dir}/vd-${stamp}.png`;
-  const remotePng = `/sdcard/dsh-vd-${stamp}.png`;
-  const cap = await shell(`screencap -p -d ${state.sfId} ${remotePng}`);
-  if (/Failed|invalid/i.test(cap)) {
-    // 可能刚好卡在转屏瞬间：强制重新解析（不沿用旧值）再试一次
-    const fresh = await resolveScrcpySfId();
-    if (fresh) state.sfId = fresh;
-    const cap2 = await shell(`screencap -p -d ${state.sfId} ${remotePng}`);
-    if (/Failed|invalid/i.test(cap2)) {
-      return {
-        ok: false,
-        hint: `截图失败：${cap2}\n当前缓存的 SF id=${state.sfId}，重新解析${fresh ? '得到 ' + fresh : '失败（没有 scrcpy 屏，或同时存在多块分不清）'}。`
-          + '\n可能虚拟屏已被销毁。可以先 vdisplay_status 确认，再 vdisplay_start 重建。',
-      };
+  const local = shots.makeFramePath({
+    dir: dir ? String(dir) : undefined, now: stamp, kind: 'shot', ext: 'png',
+    displayId: state.displayId, pkg: state.lastPkg,
+  });
+  let remotePng = '';
+  let pull = null;
+  try {
+    await shell(shots.remoteMkdirCmd());
+    remotePng = shots.remotePath(shots.remoteName('vd', 'png'));
+    const cap = await shell(`screencap -p -d ${state.sfId} ${remotePng}`);
+    if (/Failed|invalid/i.test(cap)) {
+      // 可能刚好卡在转屏瞬间：强制重新解析（不沿用旧值）再试一次
+      const fresh = await resolveScrcpySfId();
+      if (fresh) state.sfId = fresh;
+      const cap2 = await shell(`screencap -p -d ${state.sfId} ${remotePng}`);
+      if (/Failed|invalid/i.test(cap2)) {
+        return {
+          ok: false,
+          hint: `截图失败：${cap2}\n当前缓存的 SF id=${state.sfId}，重新解析${fresh ? '得到 ' + fresh : '失败（没有 scrcpy 屏，或同时存在多块分不清）'}。`
+            + '\n可能虚拟屏已被销毁。可以先 vdisplay_status 确认，再 vdisplay_start 重建。',
+        };
+      }
     }
+    pull = await adb(['pull', remotePng, local], 60000);
+  } finally {
+    if (remotePng) { try { await shell(`rm -f ${remotePng}`); } catch { /* 尽量清理临时图 */ } }
   }
-
-  const pull = await adb(['pull', remotePng, local], 60000);
-  await shell(`rm -f ${remotePng}`);
-  if (!pull.ok) return { ok: false, hint: `拉取失败：${pull.err}` };
+  if (!pull?.ok) return { ok: false, hint: `拉取失败：${pull?.err || 'adb pull 无结果'}` };
 
   const { readFile: readBin } = await import('node:fs/promises');
   const { createHash } = await import('node:crypto');
@@ -5226,6 +5561,7 @@ export async function shot(dir = '/tmp', { width = 540, format = 'jpeg', cropPx 
       if (w > 0 && h > 0 && (w !== state.width || h !== state.height)) {
         state.width = w;
         state.height = h;
+        state.lastSizeCheckAt = 0; state.lastSizeDisplayId = null;
         state.lastShotHash = null;    // 尺寸变了，旧的去重基准作废
         state.lastShotPath = null;
         state.lastShotImgWidth = 0;   // 旧的图片宽度也作废，否则坐标换算倍率会错
@@ -5237,7 +5573,7 @@ export async function shot(dir = '/tmp', { width = 540, format = 'jpeg', cropPx 
     // 裁剪功能坏了。现在 hash + 参数全一致才复用。
     const regionKey = region ? `${region.x},${region.y},${region.w},${region.h}` : "-";
     const cacheKey = `${hash}|${width}|${format}|${Math.round(cropPx)}|${regionKey}`;
-    if (cacheKey === state.lastShotCacheKey && state.lastShotPath && state.lastShotPath !== local) {
+    if (cacheKey === state.lastShotCacheKey && state.lastShotPath && state.lastShotPath !== local && existsSync(state.lastShotPath)) {
       try {
         const { unlink } = await import('node:fs/promises');
         await unlink(local);
@@ -5368,6 +5704,11 @@ export async function shot(dir = '/tmp', { width = 540, format = 'jpeg', cropPx 
     const parts = out2.split(',').map(Number);
     if (parts.length === 2 && parts[1] > 0) state.lastShotImgHeight = parts[1];
   } catch { state.lastShotImgHeight = state.height; }
+  /* 转换成功产出 jpg/裁剪 png 后，本次的原始 PNG 只是中间产物，删掉避免双份占空间。
+   * 缓存命中路径已在上面自己 unlink(local)；finalPath === local 时（转换失败）保留。 */
+  if (finalPath !== local) {
+    try { const { unlink } = await import('node:fs/promises'); await unlink(local); } catch { /* ignore */ }
+  }
   return {
     ok: true, path: finalPath, displayId: state.displayId, unchanged: false,
     hash,   // 必须返回：vdisplay_text 拿它做 OCR 缓存键，不然缓存永远不命中，每次白等 1.6 秒
@@ -5399,15 +5740,24 @@ export async function shot(dir = '/tmp', { width = 540, format = 'jpeg', cropPx 
 }
 
 /** 主屏截图（只读，不打扰）。 */
-export async function mainShot(dir = '/tmp', { width = 540, format = 'jpeg' } = {}) {
-  await mkdir(dir, { recursive: true });
+export async function mainShot(dir, { width = 540, format = 'jpeg' } = {}) {
   const stamp = Date.now();
-  const remote = `/sdcard/dsh-main-${stamp}.png`;
-  await shell(`screencap -p ${remote}`);
-  const local = join(dir, `main-${stamp}.png`);
-  const pull = await adb(['pull', remote, local], 60000);
-  await shell(`rm -f ${remote}`);
-  if (!pull.ok) return { ok: false, hint: pull.err };
+  const local = shots.makeFramePath({
+    dir: dir ? String(dir) : undefined, now: stamp, kind: 'main', ext: 'png',
+    displayId: 0, pkg: 'main',
+  });
+  await mkdir(dirname(local), { recursive: true });
+  let remote = '';
+  let pull = null;
+  try {
+    await shell(shots.remoteMkdirCmd());
+    remote = shots.remotePath(shots.remoteName('main', 'png'));
+    await shell(`screencap -p ${remote}`);
+    pull = await adb(['pull', remote, local], 60000);
+  } finally {
+    if (remote) { try { await shell(`rm -f ${remote}`); } catch { /* 尽量清理临时图 */ } }
+  }
+  if (!pull?.ok) return { ok: false, hint: pull?.err || 'adb pull 无结果' };
 
   // **参数必须真的生效。** tool-spec 承诺"width 默认 540，省约 44% token""format jpeg 默认"，
   // 但实现一直只回原生 PNG（1.1MP+，token 是承诺的 3-5 倍），长任务里很吃上下文。
@@ -5423,7 +5773,7 @@ export async function mainShot(dir = '/tmp', { width = 540, format = 'jpeg' } = 
     finalW = srcW;
     const targetW = Math.max(240, Math.min(1080, Number(width) || 540));
     const ext = format === 'png' ? 'png' : 'jpg';
-    const out = local.replace(/\.png$/, `-s.${ext}`);
+    const out = local.replace(/\.png$/, `.${ext}`);
     const vf = `scale=${targetW}:-1:flags=lanczos`;
     const args = ['-y', '-loglevel', 'error', '-i', local, '-vf', vf];
     if (format !== 'png') args.push('-q:v', '4');
@@ -5432,7 +5782,9 @@ export async function mainShot(dir = '/tmp', { width = 540, format = 'jpeg' } = 
     finalPath = out;
     finalW = targetW;
   } catch { /* ffmpeg 不可用就回原生 PNG，把真实宽度报出去 */ }
-
+  if (finalPath !== local) {
+    try { const { unlink } = await import('node:fs/promises'); await unlink(local); } catch { /* ignore */ }
+  }
   return { ok: true, path: finalPath, imageWidth: finalW };
 }
 

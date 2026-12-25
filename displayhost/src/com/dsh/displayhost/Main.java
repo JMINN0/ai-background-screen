@@ -1,10 +1,7 @@
 package com.dsh.displayhost;
 
-import android.graphics.PixelFormat;
 import android.hardware.display.DisplayManager;
 import android.hardware.display.VirtualDisplay;
-import android.media.Image;
-import android.media.ImageReader;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.content.Context;
@@ -18,8 +15,10 @@ import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.util.LinkedHashSet;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * **DisplayHost —— 独立持有虚拟屏的守护进程。**
@@ -57,21 +56,21 @@ import java.util.Set;
  *   GET  /quit              退出进程
  */
 public final class Main {
+    private static final int MAX_HTTP_CONCURRENCY = 16;
+    private static final int HTTP_SO_TIMEOUT_MS = 10_000;
+    private static final AtomicInteger ACTIVE_HTTP = new AtomicInteger(0);
+
     private static volatile VirtualDisplay vd;
-    private static volatile ImageReader reader;
     private static volatile int displayId = -1;
     private static volatile int width = 0, height = 0;
     private static volatile long frameCount = 0;
-    private static volatile boolean draining = false;
     private static ScDisplay scdRef = null;
     private static Surface surfaceRef = null;
     private static VirtualDisplay vdRef2 = null;
     private static HandlerThread createThread = null;
     private static Handler createHandler = null;
     private static Encoder encRef = null;
-    private static Decoder decRef = null;
     private static android.graphics.SurfaceTexture stRef = null;
-    private static HandlerThread frameThread;
 
     public static void main(String[] args) {
         int port = 38890;
@@ -263,58 +262,6 @@ public final class Main {
              */
             System.out.println("HOST_ENC_READY codec=hevc surface=" + (enc.surface() != null));
 
-            /* **解码器必须等屏建好之后才起**（2026-12-02 修时序）。
-             *
-             * 时序：编码器 → 屏 → App 画面进编码器 → 才产生 CSD(SPS/PPS) → 解码器才能配置
-             * 所以不能在 enc.start() 之后立刻起解码器（那时 CSD 还不存在）。
-             *
-             * 这里异步起：建屏立刻返回（快），解码器在后台等 CSD 然后自己启动。
-             */
-            final int fw2 = w, fh2 = h;
-            Thread decThread = new Thread(new Runnable() {
-                @Override public void run() {
-                    try {
-                        /* 等 CSD 出现（最多 15 秒） */
-                        for (int i = 0; i < 150; i++) {
-                            Encoder e = encRef;
-                            if (e != null && e.csd() != null) break;
-                            Thread.sleep(100);
-                        }
-                        Encoder e = encRef;
-                        if (e == null || e.csd() == null) {
-                            System.out.println("HOST_DEC_FAIL 等不到 CSD");
-                            return;
-                        }
-                        Decoder dec = new Decoder();
-                        Decoder.setSources(
-                            new Decoder.PacketSource() {
-                                @Override public byte[] poll(long ms) throws InterruptedException {
-                                    Encoder ee = encRef;
-                                    return ee == null ? null : ee.pollPacket(ms);
-                                }
-                            },
-                            new Decoder.CsdSource() {
-                                @Override public java.nio.ByteBuffer get() {
-                                    Encoder ee = encRef;
-                                    return ee == null ? null : ee.csd();
-                                }
-                            });
-                        String decErr = dec.start(fw2, fh2);
-                        if (decErr != null) {
-                            System.out.println("HOST_DEC_FAIL " + decErr);
-                        } else {
-                            decRef = dec;
-                            System.out.println("HOST_DEC_OK hevc->rgba async");
-                        }
-                    } catch (Throwable t) {
-                        System.out.println("HOST_DEC_FAIL " + t);
-                    }
-                }
-            }, "dec-init");
-            decThread.setDaemon(true);
-            decThread.start();
-
-
             encRef = enc;
             width = w;
             height = h;
@@ -333,28 +280,8 @@ public final class Main {
     }
 
 
-    /** 持续读帧，否则 ImageReader 缓冲满了屏不更新。 */
-    private static void startDrain() {
-        if (draining) return;
-        draining = true;
-        frameThread = new HandlerThread("drain");
-        frameThread.start();
-        final Handler fh = new Handler(frameThread.getLooper());
-        reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
-            @Override public void onImageAvailable(ImageReader r) {
-                try {
-                    Image img = r.acquireLatestImage();
-                    if (img != null) img.close();
-                    frameCount++;
-                } catch (Throwable t) { /* ignore */ }
-            }
-        }, fh);
-    }
-
     /** 销毁当前屏。 */
     private static synchronized void doDestroy() {
-        try { if (reader != null) { reader.setOnImageAvailableListener(null, null); reader.close(); } }
-        catch (Throwable t) { }
         try { if (vdRef2 != null) { vdRef2.release(); } } catch (Throwable t) { }
         vdRef2 = null;
         try { if (surfaceRef != null) { surfaceRef.release(); } } catch (Throwable t) { }
@@ -364,12 +291,9 @@ public final class Main {
          * 原来只停了 VirtualDisplay，编码器还在空转（实测：屏没了但
          * encFrames 一直涨、进程不退，白占 CPU 和内存）。
          */
-        try { if (decRef != null) { decRef.stop(); } } catch (Throwable t) { }
-        decRef = null;
         try { if (encRef != null) { encRef.stop(); } } catch (Throwable t) { }
         encRef = null;
-        reader = null; vd = null; displayId = -1; width = 0; height = 0; frameCount = 0;
-        draining = false;
+        vd = null; displayId = -1; width = 0; height = 0; frameCount = 0;
     }
 
     private static String statusJson() {
@@ -389,7 +313,8 @@ public final class Main {
                 + ",\"encBytes\":" + encBytes
                 + ",\"hasKeyFrame\":" + hasKey
                 + ",\"codec\":\"hevc\""
-                + ",\"decFrames\":" + (decRef != null ? decRef.frames() : 0)
+                + ",\"decFrames\":0"
+                + ",\"encFailed\":" + (encRef != null && encRef.isFailed())
                 + ",\"ringPackets\":" + (encRef != null ? encRef.ringCount() : 0)
                 + ",\"ringSpanMs\":" + (encRef != null ? encRef.ringSpanMs() : 0)
                 /* **ready 必须包含编码器状态**（2026-12-02 修）。
@@ -441,7 +366,7 @@ public final class Main {
      */
     private static ServerSocket bindHttp(int port) {
         try {
-            ServerSocket ss = new ServerSocket(port, 8, InetAddress.getByName("127.0.0.1"));
+            ServerSocket ss = new ServerSocket(port, 32, InetAddress.getByName("127.0.0.1"));
             /* 把实际绑定到的地址打出来：日志说成功但外部看不到时，
              * 要靠这一行区分「绑到别的地址」和「外部查询方式不对」。 */
             System.out.println("HOST_BOUND " + ss.getLocalSocketAddress()
@@ -459,9 +384,23 @@ public final class Main {
                 try {
                     while (true) {
                         final Socket s = ss.accept();
-                        new Thread(new Runnable() {
-                            @Override public void run() { handle(s); }
-                        }).start();
+                        if (ACTIVE_HTTP.incrementAndGet() > MAX_HTTP_CONCURRENCY) {
+                            ACTIVE_HTTP.decrementAndGet();
+                            sendBusyAndClose(s);
+                            continue;
+                        }
+                        try {
+                            new Thread(new Runnable() {
+                                @Override public void run() {
+                                    try { handle(s); }
+                                    finally { ACTIVE_HTTP.decrementAndGet(); }
+                                }
+                            }, "host-http").start();
+                        } catch (Throwable startErr) {
+                            ACTIVE_HTTP.decrementAndGet();
+                            System.out.println("HOST_HTTP_SPAWN_FAIL " + startErr);
+                            try { s.close(); } catch (Throwable ignore) { }
+                        }
                     }
                 } catch (Throwable t) {
                     System.out.println("HOST_FAIL http: " + t);
@@ -470,11 +409,30 @@ public final class Main {
         }).start();
     }
 
-    private static void handle(Socket s) {
+    private static void sendBusyAndClose(Socket s) {
         try {
+            s.setSoTimeout(2000);
+            byte[] busy = "{\"ok\":false,\"error\":\"too many concurrent requests\"}".getBytes("UTF-8");
+            OutputStream out = s.getOutputStream();
+            out.write(("HTTP/1.1 503 Service Unavailable\r\n"
+                    + "Content-Type: application/json\r\n"
+                    + "Content-Length: " + busy.length + "\r\n"
+                    + "Connection: close\r\n\r\n").getBytes("UTF-8"));
+            out.write(busy);
+            out.flush();
+        } catch (Throwable ignore) {
+        } finally {
+            try { s.close(); } catch (Throwable ignore) { }
+        }
+    }
+
+    private static void handle(Socket s) {
+        boolean shouldExit = false;
+        try {
+            s.setSoTimeout(HTTP_SO_TIMEOUT_MS);
             BufferedReader br = new BufferedReader(new InputStreamReader(s.getInputStream(), "UTF-8"));
             String line = br.readLine();
-            if (line == null) { s.close(); return; }
+            if (line == null) return;
             String body;
             int code = 200;
             String path = line.split(" ").length > 1 ? line.split(" ")[1] : "/";
@@ -545,8 +503,7 @@ public final class Main {
                     os.write(hdr.getBytes("UTF-8"));
                     os.write(raw);
                     os.flush();
-                    s.close();
-                    return;   // 已经手写响应，不走下面统一逻辑
+                    return;   // 已经手写响应，finally 负责 close
                 }
                 }   // end else (display 校验通过)
             } else if (path.startsWith("/destroy")) {
@@ -554,6 +511,7 @@ public final class Main {
                 body = "{\"ok\":true,\"destroyed\":true}";
             } else if (path.startsWith("/quit")) {
                 body = "{\"ok\":true,\"bye\":true}";
+                shouldExit = true;
             } else {
                 body = "{\"ok\":false,\"error\":\"unknown path\"}"; code = 404;
             }
@@ -566,14 +524,16 @@ public final class Main {
                     + "Connection: close\r\n\r\n").getBytes("UTF-8"));
             out.write(bytes);
             out.flush();
-            s.close();
-
-            if (path.startsWith("/quit")) {
+        } catch (SocketTimeoutException te) {
+            System.out.println("HOST_HTTP_TIMEOUT");
+        } catch (Throwable t) {
+            System.out.println("HOST_HTTP_ERR " + t.getClass().getSimpleName());
+        } finally {
+            try { s.close(); } catch (Throwable t2) { }
+            if (shouldExit) {
                 doDestroy();
                 System.exit(0);
             }
-        } catch (Throwable t) {
-            try { s.close(); } catch (Throwable t2) { }
         }
     }
 
