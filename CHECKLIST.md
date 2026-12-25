@@ -3,6 +3,15 @@
 > 用户要求：全部搞定 + 交叉验证 + 对抗挑刺，确认了才推送。
 > 压缩上下文后按这份重建。
 
+## 2026-12-25（0.9.6 升版与兼容说明准备，待发布）
+
+- [x] `30804d7` 的 6 项修复：`mcp-server.mjs` 的 `serverInfo.version` 动态读 `package.json`（兜底 `0.0.0`）；隐藏浮窗建议从 `com.android.settings` 改为 `com.android.calculator2` / `com.android.calendar`；`tool-spec.js`/`ProbeActivity.java` 的 `hwc` 描述/过期注释修正（不再自动写 `debug.sf.enable_hwc_vds`，3D 出画取决于 ROM 默认合成）；`vdisplay_open` 仅额外放行精确 `about:blank`（仍拒 `file://`/`javascript:`/`content:`）；`vdisplay_launch` 支持白名单校验+转义的 `extras`；`overlay/build.sh --install` 失败只报错退出、不自动 uninstall `com.dsh.overlay`
+- [x] 升版：`screen/package.json`、`screen/dsh.plugin.json` 0.9.5 → **0.9.6**；根 `package.json` 保持 private 0.1.0
+- [x] 文档同步：`README.md`、`screen/README.md`、`README.en.md`、`llms.txt`、`HANDOFF.md`、`CHECKLIST.md` 补 0.9.6 条目
+- [x] 实测兼容结论（红魔 NX809J / Android 16）：`com.mojang.minecraftpe`（L0 单人）在 `debug.sf.enable_hwc_vds=0` 默认合成、横屏 1592×720 下直接渲染 3D 标题画面约 **60.2 FPS**（ANGLE/Vulkan 1.4.295，0 EGL/Vulkan 报错），冷启约 **10.31s**、截图约 **56ms**；其他 3D 游戏不保证；带 `libanogs`/`libnesec`/`libtersafe` 的联机反作弊网游仍不建议跑在虚拟屏
+- [x] 验证：`cd screen && node --test test/*.test.mjs` **41/41**（`serverInfo.version` 随 package.json 变 0.9.6）；`node --check`、`git diff --check`；`npm pack --dry-run` 0.9.6 / 54 文件 / 无 `.jks`/`.OLD-LEAKED`
+- [ ] 待发布：本轮未 commit/push/publish；`.github/workflows/ci.yml` 原样保留
+
 ## 2026-12-25（0.9.5 发布）
 
 - [x] 新增只读体检 `vdisplay doctor`（`screen/src/doctor.js` + `bin/vdisplay.mjs` + `test/doctor.test.mjs`，支持 `--json`，不启动 daemon、不改设备、不删文件；不增加 MCP 工具数，仍 49 spec / 47 MCP）

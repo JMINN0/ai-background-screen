@@ -17,6 +17,7 @@
 - [这是什么](#这是什么)
 - [为什么会有这个项目](#为什么会有这个项目)
 - [它能做什么 / 不能做什么](#它能做什么--不能做什么)
+- [0.9.6 修复与实测](#096-修复与实测)
 - [0.9.5 速览：实测、边界与体检](#095-速览实测边界与体检)
 - [三分钟上手](#三分钟上手)
 - [5 分钟跑通](#5-分钟跑通)
@@ -109,6 +110,20 @@
 
 完整清单（25 条）见 [`LIMITS.md`](LIMITS.md) —— **每条都写了「为什么做不到」和「怎么验证的」**，
 不是凭感觉写的。
+
+---
+
+## 0.9.6 修复与实测（2026-12-25）
+
+- **`30804d7` 的 6 项修复（版本 0.9.6 准备中）**：
+  1. `screen/bin/mcp-server.mjs` 的 `initialize.serverInfo.version` 改从 `package.json` 动态读取（兜底 `0.0.0`），不再硬编码 `0.1.0`。
+  2. 浮窗被隐藏时的建议从 `com.android.settings` 改为 `com.android.calculator2` / `com.android.calendar` 等非桌面包。
+  3. `tool-spec.js` 的 `hwc` 描述与 `ProbeActivity` 过期注释改为：当前版本不再写全局 `debug.sf.enable_hwc_vds`，仅保留接口/记录；3D/SurfaceView 是否出画取决于 ROM 默认合成，不保证。
+  4. `vdisplay_open` 仅额外放行精确字面量 `about:blank`，继续拒绝 `file://` / `javascript:` / `content:`。
+  5. `vdisplay_launch` 支持安全 `extras`：键 `[A-Za-z0-9_.-]{1,64}`、值仅 string / 32 位整数 / boolean，拒绝 shell 元字符与控制字符并做单引号转义。
+  6. `overlay/build.sh --install` 安装失败只打印原因并退出，不再自动 `adb uninstall com.dsh.overlay`。
+- **红魔 NX809J / Android 16 单机实测**：`com.mojang.minecraftpe`（L0 单人）在 `debug.sf.enable_hwc_vds=0` 默认合成下，横屏 `1592×720` 虚拟屏直接渲染 3D 标题画面，约 **60.2 FPS**（ANGLE / Vulkan 1.4.295，0 条 EGL/Vulkan 报错）；冷启约 **10.31s**，截图约 **56ms**。
+- **边界与安全**：以上是这一台机型的单次实测，其他 3D / OpenGL / Vulkan 游戏仍取决于 ROM 默认合成，不保证兼容。带 `libanogs` / `libnesec` / `libtersafe` 等联机反作弊网游会暴露虚拟屏/ADB 特征且有封号风险，**仍不建议跑在虚拟屏**。
 
 ---
 

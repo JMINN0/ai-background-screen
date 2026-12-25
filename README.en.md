@@ -6,9 +6,15 @@ Three packages: a display you cannot see (runs any app), a browser controller (d
 
 English ｜ [中文](README.md)
 
-> **Status: experimental (v0.9.5).** The core pipeline works and has been measured, but the known issues at the bottom are still open. **Not recommended for general use yet.**
+> **Status: experimental (v0.9.6).** The core pipeline works and has been measured, but the known issues at the bottom are still open. **Not recommended for general use yet.**
 
 ---
+
+## 0.9.6 fixes and single-player 3D check (2026-12-25)
+
+- **Six fixes from `30804d7` (0.9.6 release prep)**: MCP `initialize.serverInfo.version` now reads `package.json` dynamically (fallback `0.0.0`); the hidden-overlay hint no longer suggests `com.android.settings` and uses `com.android.calculator2` / `com.android.calendar`; `hwc` descriptions and the stale `ProbeActivity` comment now state that the current build does not write global `debug.sf.enable_hwc_vds`; `vdisplay_open` additionally allows only the exact literal `about:blank` (still rejects `file://`, `javascript:`, `content:`); `vdisplay_launch` supports validated+escaped `extras`; `overlay/build.sh --install` exits on install failure without automatically uninstalling `com.dsh.overlay`.
+- **Measured on RedMagic NX809J / Android 16 (single-player, L0)**: `com.mojang.minecraftpe` rendered its 3D title screen directly on a landscape `1592×720` virtual display with `debug.sf.enable_hwc_vds=0` default composition: about **60.2 FPS** (ANGLE / Vulkan 1.4.295, **0** EGL/Vulkan errors), cold start about **10.31s**, screenshot about **56ms**.
+- **Limits**: this is one device's measurement; other 3D / OpenGL / Vulkan games still depend on the ROM's default composition and are not guaranteed. Online games with anti-cheat libraries such as `libanogs` / `libnesec` / `libtersafe` are **still not recommended** on the virtual display because virtual-display/ADB traits are exposed and account risk is real.
 
 ## 0.9.5 quick facts (measured on RedMagic NX809J, Android 16 / API 36)
 
@@ -114,7 +120,7 @@ Packages are split by **which subsystem they run in**:
 ### Install from npm (recommended)
 
 ```bash
-dsh plugin --profile web add ai-background-screen   # the virtual display (current 0.9.5)
+dsh plugin --profile web add ai-background-screen   # the virtual display (current 0.9.6)
 dsh plugin --profile web add android-adb-direct     # in-phone adb, optional (current 0.2.0)
 ```
 
@@ -124,7 +130,7 @@ dsh plugin --profile web add android-adb-direct     # in-phone adb, optional (cu
 >
 > **Do not install the repository root.** Its `package.json` is `offscreen-android@0.1.0`
 > with `"private": true` — it is only the pnpm workspace root and is never published.
-> The real published package is `ai-background-screen` (= `screen/`, 0.9.5).
+> The real published package is `ai-background-screen` (= `screen/`, 0.9.6).
 
 ### Install `screen/` from a local clone
 

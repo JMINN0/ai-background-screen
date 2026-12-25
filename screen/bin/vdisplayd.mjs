@@ -420,6 +420,12 @@ const ACTIONS = {
   async launch(args) {
     const pkg = String(args?.pkg || '').trim();
     if (!/^[a-z][\w.]*$/i.test(pkg)) return { hint: 'pkg 看起来不是合法包名。' };
+    /* 和 tools.js 的 launch 分支保持同一套参数校验/透传：
+     * extras 必须先严格校验（非法直接返回，不触发定级/投屏）；
+     * mode 之前在这里被静默丢弃，导致 MCP 的 mode:"fresh" 总变成 move。 */
+    const _extraRes = vd.buildLaunchExtraArgs(args?.extras);
+    if (!_extraRes.ok) return { ok: false, hint: 'extras 不合法：' + _extraRes.hint };
+    const mode = args?.mode === 'fresh' ? 'fresh' : 'move';
     /* ═══ 投屏时定级（2026-11-28 实测发现漏洞后补）══════════════
      *
      * **为什么在这里**：
@@ -458,7 +464,7 @@ const ACTIONS = {
         }
       }
     } catch { /* 定级失败不阻塞投屏 */ }
-    const _lr = await vd.launch(pkg, args?.activity ? String(args.activity).trim() : "");
+    const _lr = await vd.launch(pkg, args?.activity ? String(args.activity).trim() : "", mode, '', args?.extras);
     if (_lv && _lr && typeof _lr === "object") {
       _lr.riskLevel = _lv.level;
       _lr.riskSource = _lv.source;

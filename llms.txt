@@ -1,7 +1,7 @@
 # AI 虚拟屏 — 让 AI 在另一块屏上操作手机，你的手机还是你的
 
 > 仓库：https://github.com/JMINN0/ai-background-screen
-> npm 包名与 bundle id 都是 `ai-background-screen`（当前 `0.9.5`，`latest`）。
+> npm 包名与 bundle id 都是 `ai-background-screen`（当前 `0.9.6`，发布准备中）。
 > 旧包名 `offscreen-android`（`0.1.2`）已 deprecate，提示「已改名为 ai-background-screen」。
 > 配套的 adb 插件：`android-adb-direct`（`0.2.0`）。
 
@@ -132,6 +132,12 @@ bash framesrv/build.sh     # 重编 → screen/assets/framesrv.dex
 | 单帧编码 | ~10-20ms | 400px 宽 JPEG q70 |
 | OpenCV 模板匹配 | 5.7ms | 8 尺度金字塔，Pyramid + refine |
 
+## 0.9.6 修复与单机 3D 实测
+
+- **`30804d7` 的 6 项修复**：MCP `serverInfo.version` 动态读 `package.json`（兜底 `0.0.0`）；浮窗隐藏提示改用 `com.android.calculator2` / `com.android.calendar`；`hwc` 描述/`ProbeActivity` 注释明确当前版本不再写全局 `debug.sf.enable_hwc_vds`；`vdisplay_open` 仅额外放行精确 `about:blank`（仍拒 `file://`/`javascript:`/`content:`）；`vdisplay_launch` 支持严格校验+转义的 `extras`；`overlay/build.sh --install` 失败只报错退出，不自动卸载 `com.dsh.overlay`。
+- **红魔 NX809J / Android 16 实测**：`com.mojang.minecraftpe`（L0 单人）在 `debug.sf.enable_hwc_vds=0` 默认合成、横屏 `1592×720` 下直接渲染 3D 标题画面约 **60.2 FPS**（ANGLE / Vulkan 1.4.295，0 条 EGL/Vulkan 报错）；冷启约 **10.31s**，截图约 **56ms**。
+- **边界**：其他 3D/OpenGL/Vulkan 游戏取决于机型 ROM 默认合成，不保证；带 `libanogs` / `libnesec` / `libtersafe` 的联机反作弊网游因特征暴露与封号风险仍不建议跑在虚拟屏。
+
 ### 0.9.5 Batch 1 性能（红魔 NX809J / Android 16，仅 calculator2，CLI/daemon L0）
 
 | 场景 | 优化前 | Batch 1 后 |
@@ -153,6 +159,6 @@ bash framesrv/build.sh     # 重编 → screen/assets/framesrv.dex
 
 ## 许可证与状态
 
-- 状态：**实验性（v0.9.5）**，核心链路已跑通并实测，但多机型/发布态仍在完善；实测红魔 NX809J / Android 16
+- 状态：**实验性（v0.9.6）**，核心链路已跑通并实测，但多机型/发布态仍在完善；实测红魔 NX809J / Android 16
 - 平台：Android 12+（实测 Android 16 / 红魔 NX809J）
 - 许可证：见 [LICENSE](LICENSE)

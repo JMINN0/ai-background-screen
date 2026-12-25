@@ -3,7 +3,7 @@
 在手机上开一块**独立的虚拟屏**，App 跑在那块屏上，Agent 可以点击、滑动、输入、截图，你的主屏和键盘完全不受影响。不是镜像主屏 —— 是另一块真正独立的显示设备。
 
 ```bash
-# 从 npm 装（推荐，当前 0.9.5）
+# 从 npm 装（推荐，当前 0.9.6）
 dsh plugin --profile web add ai-background-screen
 
 # 或者从本地仓库装（要改源码时）
@@ -14,6 +14,12 @@ dsh plugin --profile web add ./screen
 
 本包的 npm 名就是 `ai-background-screen`（旧名 `offscreen-android` 已 deprecate，提示「已改名为
 ai-background-screen」）。装完**重启引擎**，工具才会出现。
+
+## 0.9.6 修复与单机 3D 实测
+
+- **`30804d7` 的 6 项修复（版本 0.9.6 准备中）**：MCP `serverInfo.version` 动态读 `package.json`（兜底 `0.0.0`）；隐藏浮窗建议改为 `com.android.calculator2` / `com.android.calendar`；`hwc` 描述/`ProbeActivity` 注释注明不再写全局 `debug.sf.enable_hwc_vds`；`vdisplay_open` 仅放行精确 `about:blank`（仍拒 `file://`/`javascript:`/`content:`）；`vdisplay_launch` 支持严格校验+转义的 `extras`；`overlay/build.sh --install` 失败不再自动卸载 `com.dsh.overlay`。
+- **红魔 NX809J / Android 16 实测**：`com.mojang.minecraftpe`（L0 单人）在 `debug.sf.enable_hwc_vds=0` 默认合成、横屏 `1592×720` 虚拟屏下直接渲染 3D 标题画面，约 **60.2 FPS**（ANGLE / Vulkan 1.4.295，0 条 EGL/Vulkan 报错）；冷启约 **10.31s**，截图约 **56ms**。
+- **边界**：其他 3D/OpenGL/Vulkan 游戏仍按机型 ROM 默认合成，不保证；带 `libanogs` / `libnesec` / `libtersafe` 的联机反作弊网游因特征暴露与封号风险仍不建议跑在虚拟屏。
 
 ## 0.9.5 能力与实测速览
 
@@ -227,7 +233,7 @@ FLAG_OWN_CONTENT_ONLY + FLAG_OWN_FOCUS  → 能托管，内容独立
 **当前版本不修改全局 `debug.sf.enable_hwc_vds`。** 早期文档写的“检测到 `vds_allow_hwc=1` 就自动置 1”已删除：
 该属性是全局 SurfaceFlinger 状态，普通 App 可读，且实测发现运行时修改对已启动的合成器不可靠。现在 `vdisplay_start` 的 `hwc` 参数只保留接口兼容/记录，`hwc:"off"` 也不写系统属性。
 
-因此：轻量 App（计算器、设置、浏览器、微信等）正常；依赖 HWC 的 3D 游戏/SurfaceView 是否出图**取决于机型 ROM 的默认合成策略**，不做保证，可能黑屏。先运行 `vdisplay doctor` 确认 `ADD_TRUSTED_DISPLAY` 与 SDK；游戏黑屏时请优先用普通视图 App 验证虚拟屏链路，不要把 HWC 当作已自动开启。实测机型：红魔 NX809J（Android 16）。
+因此：轻量 App（计算器、设置、浏览器、微信等）正常；依赖 HWC 的 3D 游戏/SurfaceView 是否出图**取决于机型 ROM 的默认合成策略**，不做保证，可能黑屏。先运行 `vdisplay doctor` 确认 `ADD_TRUSTED_DISPLAY` 与 SDK；游戏黑屏时请优先用普通视图 App 验证虚拟屏链路，不要把 HWC 当作已自动开启。实测机型：红魔 NX809J（Android 16）：`com.mojang.minecraftpe` 单人在 `debug.sf.enable_hwc_vds=0` 默认合成、横屏 `1592×720` 下可直接渲染 3D 标题画面（约 60.2 FPS，ANGLE/Vulkan 1.4.295，0 EGL/Vulkan 报错；冷启 10.31s、截图 56ms）；联机反作弊网游不建议在虚拟屏运行。
 
 ### 其他
 

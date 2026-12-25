@@ -7,13 +7,20 @@
 
 ## 一句话状态
 
-虚拟屏主链路全部跑通并实测过。**0.9.5 已发布**（GitHub `7efdd62` + npm `latest=0.9.5`）。0.9.5 含只读 `vdisplay doctor`、Batch 1 性能优化（shot 94.5ms、input 无连拍 453–601ms、自动 9 格 1.45s、冷启 9.33–11.46s）、shots 隔离/清理、human 边界文档、新浮窗、统一 `DSH_ADB_TARGET > ADB_TARGET`、overlay 签名口令环境变量化；单测 37/37 通过，发布记录 doctor 17✅/0⚠️/0❌，npm 54 文件、10 bin 完好。
+虚拟屏主链路全部跑通并实测过。**0.9.5 已发布**（GitHub `7efdd62` + npm `latest=0.9.5`），当前 **0.9.6 升版与兼容说明准备中**（本地未 commit/push/publish，修复提交 `30804d7` 已入）。0.9.5 含只读 `vdisplay doctor`、Batch 1 性能优化（shot 94.5ms、input 无连拍 453–601ms、自动 9 格 1.45s、冷启 9.33–11.46s）、shots 隔离/清理、human 边界文档、新浮窗、统一 `DSH_ADB_TARGET > ADB_TARGET`、overlay 签名口令环境变量化；单测 37/37 通过，发布记录 doctor 17✅/0⚠️/0❌，npm 54 文件、10 bin 完好。0.9.6 增 6 项修复并记录红魔 NX809J Android 16 单机 Minecraft 3D 实测。
 
 ```
 git   7efdd62（release: 0.9.5，已推送 origin/main）
 npm   ai-background-screen@0.9.5（latest=0.9.5，54 文件，shasum b2ec8eb26030b1dc13beed8d3350ab333503c6e9）
 设备  发布后已清理：0 虚拟屏 / 0 残留进程 / 0 daemon
 ```
+
+### 0.9.6 升版与兼容说明准备（2026-12-25，未发布）
+
+- **`30804d7` 的 6 项修复**：`screen/bin/mcp-server.mjs` 的 `initialize.serverInfo.version` 动态读 `package.json`（兜底 `0.0.0`）；隐藏浮窗建议改为 `com.android.calculator2` / `com.android.calendar`；`tool-spec.js` 的 `hwc` 描述与 `ProbeActivity.java` 过期注释改为当前版本不再写全局 `debug.sf.enable_hwc_vds`；`vdisplay_open` 仅额外放行精确 `about:blank`（仍拒 `file://`/`javascript:`/`content:`）；`vdisplay_launch` 支持严格校验+单引号转义的 `extras`（key `[A-Za-z0-9_.-]{1,64}`、值仅 string/32位整数/boolean、拒 shell 元字符）；`overlay/build.sh --install` 失败只打印原因并退出，不再自动 `adb uninstall com.dsh.overlay`。
+- **版本/文档**：`screen/package.json`、`screen/dsh.plugin.json` 升到 **0.9.6**；README.md、screen/README.md、README.en.md、llms.txt、HANDOFF.md、CHECKLIST.md 已补 0.9.6 条目；`.github/workflows/ci.yml`、`.github/` 原样保留。
+- **实测兼容结论（红魔 NX809J / Android 16）**：`com.mojang.minecraftpe`（L0 单人）在 `debug.sf.enable_hwc_vds=0` 默认合成、横屏 `1592×720` 下直接渲染 3D 标题画面约 **60.2 FPS**（ANGLE/Vulkan 1.4.295，0 EGL/Vulkan 报错），冷启约 **10.31s**、截图约 **56ms**。这是该机单次实测；其他 3D/OpenGL/Vulkan 游戏不保证；带 `libanogs`/`libnesec`/`libtersafe` 的联机反作弊网游因特征暴露与风控风险仍不建议跑在虚拟屏。
+- **验证**：`cd screen && node --test test/*.test.mjs` **41/41**；`node --check` 关键入口；`git diff --check`；`npm pack --dry-run` 确认 **0.9.6 / 54 文件**、无 `.jks`/`.OLD-LEAKED`。本轮未 commit/push/publish（待发布）。
 
 ### 0.9.5 发布与发布后体检（2026-12-25）
 
