@@ -142,9 +142,10 @@ export function touchKeepAwake() {
 }
 
 export async function adb(args, timeout = 30000) {
+  let target = '';
   try {
     // 目标地址每次现取：adb 插件会把 adbd 迁到别的端口并写在 state.json 里。
-    const target = await adbTarget();
+    target = await adbTarget();
     const { stdout, stderr } = await pexec(ADB, ['-s', target, ...args], { timeout, maxBuffer: 16 * 1024 * 1024 });
     return { ok: true, out: stdout || '', err: stderr || '' };
   } catch (e) {
@@ -153,6 +154,17 @@ export async function adb(args, timeout = 30000) {
     /* 只有真正的 adb/传输错误才清快缓存；grep 无匹配等正常非零退出不能误杀。
      * 例如 `... | grep x` 没命中会 exit 1 且 stderr 为空。 */
     const _emsg = `${err}\n${out}\n${String(e?.message || '')}`;
+    /* 引擎重启后 host 侧 adb server 可能是一个新进程，127.0.0.1:5555 的 transport 不会自动恢复
+     *（adb 只会把监听在 5555 的 adbd 自动认成 emulator-5554）。这里遇到明确的传输错误时
+     * 主动重现 connect 一次再重试命令，免得每次重启引擎都要人手动连。 */
+    if (target.includes(':') && /device\s+\S+\s+not found|device offline|no devices\/emulators found|protocol fault|connection refused|broken pipe/i.test(_emsg)) {
+      try {
+        await pexec(ADB, ['connect', target], { timeout: 10000, maxBuffer: 1024 * 1024 });
+        await new Promise((r) => setTimeout(r, 500));
+        const retry = await pexec(ADB, ['-s', target, ...args], { timeout, maxBuffer: 16 * 1024 * 1024 });
+        return { ok: true, out: retry.stdout || '', err: retry.stderr || '' };
+      } catch { /* 重连失败就返回原始错误 */ }
+    }
     if (e?.code === 'ENOENT' || e?.killed || e?.signal
         || /device\s+\S+\s+not found|device offline|unauthorized|no devices\/emulators found|protocol fault|cannot connect to daemon|failed to connect|connection refused|broken pipe|ECONN|ETIMEDOUT|timed out|\badb: error:/i.test(_emsg)) {
       invalidateFastReuse('adb-error');
@@ -5546,6 +5558,40 @@ export async function shot(dir, { width = 540, format = 'jpeg', cropPx = 0, regi
         + 'x/y 是设备像素，不是这张图里的像素（图被缩放过）；从图上量的坐标请先除以图宽/图高换成 nx/ny。',
     };
   };
+  /* Android 13/MIUI 的 screencap 不接受虚拟屏的 SF id（会返回 0 字节），
+   * DisplayManager 隐藏的 mirror createVirtualDisplay 也不存在，导致 ImageReader
+   * 取帧不可用。但 scrcpy 的 H.264 视频流是正常的，所以回退到视频流取一帧。 */
+  const _tryVideoShot = async () => {
+    if (region || (Number(cropPx) || 0) > 0) return null;
+    if (!state.videoReader) return null;
+    try {
+      const fr = await liveShot({ dir: dir ? String(dir) : undefined, width: 0 });
+      if (!fr.ok || !fr.path) return null;
+      const { readFile } = await import('node:fs/promises');
+      const { createHash } = await import('node:crypto');
+      const bytes = await readFile(fr.path);
+      const hash = createHash('sha1').update(bytes).digest('hex');
+      const imgW = Number(fr.width) || state.width || 720;
+      const imgH = Number(fr.height) || state.height || 1600;
+      state.lastShotHash = hash;
+      state.lastShotPath = fr.path;
+      state.lastShotCacheKey = `${hash}|video|-|-`;
+      state.lastShotRegion = null;
+      state.lastShotImgWidth = imgW;
+      state.lastShotImgHeight = imgH;
+      state.lastShotW = state.width;
+      state.lastShotH = state.height;
+      return {
+        ok: true, path: fr.path, displayId: state.displayId, unchanged: false, hash,
+        width: state.width, height: state.height, imageWidth: imgW, imageHeight: imgH,
+        croppedBottom: 0, regionUsed: null,
+        hint: `本图取自 scrcpy 视频流（${imgW}x${imgH}；显示逻辑尺寸 ${state.width}x${state.height}）。`
+          + 'x/y 是设备像素；从图上量的坐标请先除以图宽/图高换成 nx/ny。',
+      };
+    } catch {
+      return null;
+    }
+  };
   try {
     const fastShot = await _tryFramesrvShot();
     if (fastShot) return fastShot;
@@ -5554,7 +5600,11 @@ export async function shot(dir, { width = 540, format = 'jpeg', cropPx = 0, regi
   // **截图前先刷新 SF id**：转屏会让 SurfaceFlinger 重建虚拟屏并换新 id，
   // 拿旧 id 去 screencap 会报 "Display Id is not valid"（或静默截到别的屏）。
   await refreshSfId();
-  if (!state.sfId) return { ok: false, hint: '没拿到这块屏的 SurfaceFlinger id，无法截图。' };
+  if (!state.sfId) {
+    const videoShot = await _tryVideoShot();
+    if (videoShot) return videoShot;
+    return { ok: false, hint: '没拿到这块屏的 SurfaceFlinger id，无法截图。' };
+  }
 
   // 只截一次：以前先用 exec-out 算哈希、再 screencap 存文件，同一帧截了两次，
   // 复杂画面每张多花约 0.5 秒。现在截一次、哈希从本地文件算。
@@ -5576,6 +5626,8 @@ export async function shot(dir, { width = 540, format = 'jpeg', cropPx = 0, regi
       if (fresh) state.sfId = fresh;
       const cap2 = await shell(`screencap -p -d ${state.sfId} ${remotePng}`);
       if (/Failed|invalid/i.test(cap2)) {
+        const videoShot = await _tryVideoShot();
+        if (videoShot) return videoShot;
         return {
           ok: false,
           hint: `截图失败：${cap2}\n当前缓存的 SF id=${state.sfId}，重新解析${fresh ? '得到 ' + fresh : '失败（没有 scrcpy 屏，或同时存在多块分不清）'}。`

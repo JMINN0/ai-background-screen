@@ -29,6 +29,7 @@ const state = {
   child: null,
   ready: false,
   error: null,
+  lastStderr: null,
   buf: '',
   nextId: 1,
   pending: new Map(),   // id -> {resolve, timer}
@@ -49,6 +50,7 @@ function finishPending(err) {
 function spawnHelper() {
   if (state.child) return state.child;
   state.error = null;
+  state.lastStderr = null;
   state.ready = false;
   state.buf = '';
 
@@ -86,7 +88,9 @@ function spawnHelper() {
 
   child.stderr.on('data', (d) => {
     const s = d.toString().trim();
-    if (s && !state.error) state.error = s.slice(0, 200);
+    /* onnxruntime 在部分机型上会往 stderr 打 GPU 探测警告（Permission denied: /sys/class/drm），
+     * 这只是降级到 CPU，不是致命错误。真正的加载失败由 stdout 的 ready:false 或进程退出报告。 */
+    if (s) state.lastStderr = s.slice(0, 500);
   });
 
   child.on('exit', (code) => {

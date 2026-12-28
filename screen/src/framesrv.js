@@ -64,7 +64,7 @@ function findDex() {
    * framesrv.js 只找 ../framesrv/build/*.dex，而包的 files 里没有 framesrv/。
    * 现在 assets/framesrv.dex 是随包发布的构建产物，源码目录仍然保留给本地开发。
    */
-  for (const rel of ['../assets/framesrv.dex', '../framesrv/build/classes.dex', '../framesrv/classes.dex']) {
+  for (const rel of ['assets/framesrv.dex', '../assets/framesrv.dex', '../framesrv/build/classes.dex', '../framesrv/classes.dex']) {
     const p = join(root, rel);
     if (existsSync(p)) return p;
   }

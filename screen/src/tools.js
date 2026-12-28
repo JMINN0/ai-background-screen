@@ -1318,6 +1318,59 @@ export async function open(args) {
 }
 
 /**
+ * Android 13/MIUI 的 `dumpsys activity` 没有 -d 参数（会报 Unknown command: -d）。
+ * 这时退回全局 `dumpsys activity top`，按虚拟屏尺寸/焦点包名从多段 ACTIVITY 中
+ * 选出虚拟屏那一段，并在它的 ACTIVITY 行补上 displayId，交给 parseTopDump。
+ *
+ * @param {string} raw `dumpsys activity top` 的完整输出
+ * @param {number} disp 目标虚拟屏 id
+ * @param {{width?:number, height?:number, focusedApp?:string}|null} st vd.status() 结果
+ * @returns {string} 选中的 ACTIVITY 段；找不到返回空串
+ */
+export function selectVirtualActivityDump(raw, disp, st) {
+  const lines = String(raw || '').split('\n');
+  const heads = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const m = lines[i].match(/^\s*ACTIVITY\s+([\w.$]+\/[\w.$]+)/);
+    if (m) heads.push({ i, pkg: m[1] });
+  }
+  if (!heads.length) return '';
+
+  const W = Number(st?.width) || 0;
+  const H = Number(st?.height) || 0;
+  const fpkg = vd.parseFocusPkg(st?.focusedApp || '');
+
+  let best = null;
+  for (let k = 0; k < heads.length; k += 1) {
+    const h = heads[k];
+    const end = k + 1 < heads.length ? heads[k + 1].i : lines.length;
+    const seg = lines.slice(h.i, Math.min(end, h.i + 80)).join('\n');
+    if (W && H && !new RegExp(`mBounds=Rect\\(0, 0 - ${W}, ${H}\\)`).test(seg)) continue;
+    const resumed = /mResumed=true/.test(seg);
+    const pkgHit = fpkg && h.pkg.startsWith(fpkg + '/');
+    const score = (resumed ? 2 : 0) + (pkgHit ? 4 : 0);
+    if (!best || score > best.score) best = { ...h, end, score };
+  }
+  if (!best) return '';
+
+  const seg = lines.slice(best.i, best.end);
+  seg[0] += ` displayId=${disp}`;
+  return seg.join('\n');
+}
+
+async function activityTopForDisplay(disp, st) {
+  let raw = '';
+  try {
+    raw = await vd.shell(`dumpsys activity -d ${disp} top 2>/dev/null`);
+  } catch {
+    /* Android 13 的 dumpsys 会把它当未知参数；走下面的全局 dump 兜底 */
+  }
+  if (raw && !/Unknown command:\s*-d|Unknown argument:\s*-d|Bad activity command/i.test(raw)) return raw;
+  const all = await vd.shell('dumpsys activity top 2>/dev/null');
+  return selectVirtualActivityDump(all, disp, st);
+}
+
+/**
  * **读虚拟屏上 App 的控件树** —— 比截图+OCR 快一到两个数量级。
  *
  * 用户 2026-11-25 提到 CLI-Anything（港大 HKUDS），它的主张是
@@ -1347,7 +1400,7 @@ export async function ui(args = {}) {
      * `dumpsys activity -d N top` 才是按屏 dump，实测 606 行、ACTIVITY + View Hierarchy 齐全。
      * help 里的原话：`-d: limit output to given display.`
      */
-    raw = await vd.shell(`dumpsys activity -d ${disp} top 2>/dev/null`);
+    raw = await activityTopForDisplay(disp, st);
   } catch (e) {
     return { text: '读控件树失败：' + String(e?.message || e).slice(0, 80) };
   }
@@ -3316,7 +3369,7 @@ export async function tapId(args) {
 
   let raw = '';
   try {
-    raw = await vd.shell(`dumpsys activity -d ${disp} top 2>/dev/null`);
+    raw = await activityTopForDisplay(disp, st);
   } catch (e) {
     return { text: '读控件树失败：' + String(e?.message || e).slice(0, 80) };
   }
@@ -3389,7 +3442,7 @@ async function tapSymbolById(args) {
   const disp = Number(args?.displayId || (st && st.displayId) || 0);
   if (!disp) return null;
   let raw = '';
-  try { raw = await vd.shell(`dumpsys activity -d ${disp} top 2>/dev/null`); } catch { return null; }
+  try { raw = await activityTopForDisplay(disp, st); } catch { return null; }
   const U = await import('./ui-tree.js');
   const parsed = U.parseTopDump(raw, disp);
   if (!parsed.elements.length) return null;
@@ -5193,7 +5246,7 @@ export async function liveShot(args) {
       fallback: '用 vdisplay_shot（走 screencap，静止屏也能截）',
     };
   }
-  return {
+  return _cleanJson({
     // **text 必填**（out() 的 schema 要求），少了模型拿到空结果
     text: `从流里取到一帧：${r.path || '(无路径)'}（${r.bytes || 0} 字节）`,
     ok: true,
@@ -5204,7 +5257,7 @@ export async function liveShot(args) {
     frameAgeMs: r.frameAgeMs,
     fps: r.fps,
     displayId: r.displayId,
-  };
+  });
 }
 
 /**
